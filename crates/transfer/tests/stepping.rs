@@ -1,7 +1,7 @@
 //! A transfer taken one batch at a time, watched, and stopped.
 //!
-//! Two in-memory DuckDB connections again — see `transfer.rs` for why that is a
-//! real database-to-database transfer — and the same rule about what is
+//! Two SQLite databases in temporary files again — see `transfer.rs` for why that
+//! is a real database-to-database transfer — and the same rule about what is
 //! asserted: the target, not the number the transfer reported. A stepper that
 //! counted rows it never sent would pass every count assertion in this file if
 //! the target were not read back.
@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow::array::{Int32Array, Int64Array};
+use arrow::array::Int64Array;
 use async_trait::async_trait;
 use dbconn::{
     Browse, Capabilities, ColumnInfo, ConstraintInfo, Cursor, CursorCancel, DatabaseInfo, DbResult,
@@ -17,20 +17,34 @@ use dbconn::{
     ServerProcesses, TriggerInfo, TxStep, UniqueKeyInfo,
 };
 use dbtransfer::{Step, Transfer};
-use driver_duckdb::DuckSource;
+use driver_sqlite::SqliteSource;
 
-async fn pair() -> (DuckSource, Arc<DuckSource>) {
-    let source = DuckSource::connect(":memory:").await.unwrap();
-    let target = DuckSource::connect(":memory:").await.unwrap();
-    (source, Arc::new(target))
+/// An empty database file named `name` in `dir`, opened.
+///
+/// The file has to exist first: `SqliteSource::connect` is opened without
+/// `SQLITE_OPEN_CREATE`, so that a mistyped path is an error rather than a new
+/// empty database. A zero-byte file is a valid empty SQLite database.
+async fn open_new(dir: &tempfile::TempDir, name: &str) -> SqliteSource {
+    let path = dir.path().join(name);
+    std::fs::File::create(&path).expect("the temp database file must be creatable");
+    SqliteSource::connect(path.to_str().unwrap()).await.unwrap()
 }
 
-async fn run(conn: &DuckSource, statement: &str) {
+/// The directory is returned so the caller holds it: dropping it deletes both
+/// files while the connections are still open.
+async fn pair() -> (tempfile::TempDir, SqliteSource, Arc<SqliteSource>) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = open_new(&dir, "src.db").await;
+    let target = open_new(&dir, "dst.db").await;
+    (dir, source, Arc::new(target))
+}
+
+async fn run(conn: &SqliteSource, statement: &str) {
     let mut stream = conn.query(statement, 1).await.unwrap();
     while stream.next_batch().await.unwrap().is_some() {}
 }
 
-async fn count(conn: &DuckSource, sql: &str) -> i64 {
+async fn count(conn: &SqliteSource, sql: &str) -> i64 {
     let mut stream = conn.query(sql, 1).await.unwrap();
     let batch = stream
         .next_batch()
@@ -47,7 +61,7 @@ async fn count(conn: &DuckSource, sql: &str) -> i64 {
 
 /// The ids on the target, in order, so a partial transfer can be told from a
 /// scrambled one.
-async fn ids(conn: &DuckSource, table: &str) -> Vec<i32> {
+async fn ids(conn: &SqliteSource, table: &str) -> Vec<i64> {
     let mut stream = conn
         .query(&format!("SELECT id FROM {table} ORDER BY id"), 1)
         .await
@@ -57,7 +71,7 @@ async fn ids(conn: &DuckSource, table: &str) -> Vec<i32> {
         let column = batch
             .column(0)
             .as_any()
-            .downcast_ref::<Int32Array>()
+            .downcast_ref::<Int64Array>()
             .unwrap();
         out.extend((0..batch.num_rows()).map(|row| column.value(row)));
     }
@@ -67,7 +81,7 @@ async fn ids(conn: &DuckSource, table: &str) -> Vec<i32> {
 const ONE_COLUMN: &str = "CREATE TABLE t (id INTEGER)";
 
 /// Seeds `count` rows into `t` on both sides' shape, source only.
-async fn seed(source: &DuckSource, rows: i32) {
+async fn seed(source: &SqliteSource, rows: i32) {
     let values: Vec<String> = (0..rows).map(|i| format!("({i})")).collect();
     run(
         source,
@@ -81,7 +95,7 @@ async fn seed(source: &DuckSource, rows: i32) {
 /// watching a million rows move has nothing to read until it is over.
 #[tokio::test]
 async fn the_count_is_readable_between_batches() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, ONE_COLUMN).await;
     run(&target, ONE_COLUMN).await;
     seed(&source, 6).await;
@@ -92,7 +106,7 @@ async fn the_count_is_readable_between_batches() {
         .cursor("SELECT id FROM t ORDER BY id", 2)
         .await
         .unwrap();
-    let mut moving = Transfer::new(target.clone(), &dbsql::DUCKDB, "t".to_string());
+    let mut moving = Transfer::new(target.clone(), &dbsql::SQLITE, "t".to_string());
 
     let mut seen = Vec::new();
     loop {
@@ -123,7 +137,7 @@ async fn the_count_is_readable_between_batches() {
 /// table behind and call it clean.
 #[tokio::test]
 async fn a_stop_is_answered_at_the_next_step_and_leaves_what_arrived() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, ONE_COLUMN).await;
     run(&target, ONE_COLUMN).await;
     seed(&source, 10).await;
@@ -132,7 +146,7 @@ async fn a_stop_is_answered_at_the_next_step_and_leaves_what_arrived() {
         .cursor("SELECT id FROM t ORDER BY id", 2)
         .await
         .unwrap();
-    let mut moving = Transfer::new(target.clone(), &dbsql::DUCKDB, "t".to_string());
+    let mut moving = Transfer::new(target.clone(), &dbsql::SQLITE, "t".to_string());
     let stopper = moving.stopper(Arc::from(cursor.canceller()));
 
     assert_eq!(moving.step(&mut cursor).await.unwrap(), Step::Moved(2));
@@ -163,13 +177,13 @@ async fn a_stop_is_answered_at_the_next_step_and_leaves_what_arrived() {
 /// asked to check a flag it had not reached yet.
 #[tokio::test]
 async fn a_stop_before_the_first_batch_sends_nothing() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, ONE_COLUMN).await;
     run(&target, ONE_COLUMN).await;
     seed(&source, 4).await;
 
     let mut cursor = source.cursor("SELECT id FROM t", 2).await.unwrap();
-    let mut moving = Transfer::new(target.clone(), &dbsql::DUCKDB, "t".to_string());
+    let mut moving = Transfer::new(target.clone(), &dbsql::SQLITE, "t".to_string());
     moving
         .stopper(Arc::from(cursor.canceller()))
         .stop()
@@ -186,12 +200,12 @@ async fn a_stop_before_the_first_batch_sends_nothing() {
 /// first batch arrived fails here instead of writing nothing.
 #[tokio::test]
 async fn an_empty_result_is_done_at_the_first_step() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, ONE_COLUMN).await;
     run(&target, ONE_COLUMN).await;
 
     let mut cursor = source.cursor("SELECT id FROM t", 2).await.unwrap();
-    let mut moving = Transfer::new(target.clone(), &dbsql::DUCKDB, "t".to_string());
+    let mut moving = Transfer::new(target.clone(), &dbsql::SQLITE, "t".to_string());
 
     assert_eq!(moving.step(&mut cursor).await.unwrap(), Step::Done(0));
     assert_eq!(count(&target, "SELECT count(*) FROM t").await, 0);
@@ -204,7 +218,7 @@ async fn an_empty_result_is_done_at_the_first_step() {
 /// describe the target rather than the attempt.
 #[tokio::test]
 async fn a_refused_statement_fails_the_step() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, ONE_COLUMN).await;
     run(&target, "CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
     run(&target, "INSERT INTO t VALUES (99)").await;
@@ -214,7 +228,7 @@ async fn a_refused_statement_fails_the_step() {
         .cursor("SELECT id FROM t ORDER BY id", 1)
         .await
         .unwrap();
-    let mut moving = Transfer::new(target.clone(), &dbsql::DUCKDB, "t".to_string());
+    let mut moving = Transfer::new(target.clone(), &dbsql::SQLITE, "t".to_string());
 
     assert_eq!(moving.step(&mut cursor).await.unwrap(), Step::Moved(1));
     let error = moving
@@ -237,7 +251,7 @@ async fn a_refused_statement_fails_the_step() {
 ///
 /// Everything but `cancel` is unreachable, which is the point: this exists to
 /// witness one call. A real database cannot witness it — `Driver::cancel` on an
-/// idle DuckDB connection succeeds whether or not anything was listening, so a
+/// idle SQLite connection succeeds whether or not anything was listening, so a
 /// test against the real thing would pass with the target half deleted.
 struct Deaf {
     cancels: AtomicUsize,
@@ -343,7 +357,7 @@ async fn a_stop_reaches_the_target_as_well_as_the_source() {
         cancels: AtomicUsize::new(0),
     });
     let source_cancels = Arc::new(AtomicUsize::new(0));
-    let moving = Transfer::new(target.clone(), &dbsql::DUCKDB, "t".to_string());
+    let moving = Transfer::new(target.clone(), &dbsql::SQLITE, "t".to_string());
     let stopper = moving.stopper(Arc::new(Counted {
         cancels: source_cancels.clone(),
     }));

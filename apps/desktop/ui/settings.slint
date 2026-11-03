@@ -1,0 +1,444 @@
+import { Button, CheckBox, ComboBox, SpinBox, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One setting: its control (the children), one sentence of what it costs in `text-secondary`,
+// and, when there is one, a caveat in `semantic-warning`.
+component SettingRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> cost;
+    in property <string> warning;
+    spacing: 3px;
+
+    HorizontalLayout {
+        spacing: Theme.space-m;
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        @children
+    }
+
+    Text {
+        text: root.cost;
+        color: Theme.text-secondary;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+
+    if root.warning != "": Text {
+        text: root.warning;
+        color: Theme.semantic-warning;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}
+
+component PaneButton {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    height: 28px;
+
+    Rectangle {
+        background: root.active ? Theme.surface-overlay : (area.has-hover ? Theme.surface-raised : transparent);
+        border-radius: 6px;
+
+        Text {
+            x: Theme.space-m;
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: tab;
+            accessible-label: root.label;
+            accessible-checkable: true;
+            accessible-checked: root.active;
+            accessible-action-default => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// The Settings window (⌘,). A window of its own, so it has its own `Theme` and `Palette`:
+// Rust sets `Theme.appearance` on both windows. Rust owns the values (`store/settings.rs`);
+// every change goes out through `set-bool` / `set-int` with the setting's key, and Rust
+// answers by pushing the clamped value back.
+export component SettingsWindow inherits Window {
+    // 0 General, 1 Connections, 2 Grid, 3 Editor, 4 Sidebar, 5 MCP.
+    in-out property <int> pane: 0;
+
+    in property <bool> reopen-tabs;
+    in property <int> history-limit;
+    // 0 system, 1 light, 2 dark.
+    in property <int> appearance-choice;
+    in property <int> keep-alive-seconds;
+    in property <bool> confirm-deletions;
+    in property <int> font-size;
+    // 0 → 4 spaces, 1 → 8.
+    in property <int> tab-width-index;
+    in property <bool> indent-with-spaces;
+    in property <bool> show-system-schemas;
+    in property <bool> mcp-enabled;
+    in property <int> mcp-port;
+    in property <int> mcp-row-cap;
+    // What is actually running: empty endpoint and token when the server is off or failed.
+    in property <string> mcp-endpoint;
+    in property <string> mcp-token;
+    in property <string> mcp-status;
+
+    callback set-bool(string, bool);
+    callback set-int(string, int);
+    callback copy-text(string);
+
+    private property <bool> dark: Theme.dark;
+    function sync-palette() {
+        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        Theme.system-dark = Palette.color-scheme == ColorScheme.dark;
+        self.sync-palette();
+    }
+    changed dark => {
+        self.sync-palette();
+    }
+
+    title: "Settings";
+    preferred-width: 660px;
+    preferred-height: 420px;
+    min-width: 560px;
+    min-height: 360px;
+    background: Theme.surface-canvas;
+
+    HorizontalLayout {
+        Rectangle {
+            width: 150px;
+            background: Theme.surface-raised;
+
+            VerticalLayout {
+                padding: Theme.space-s;
+                spacing: 2px;
+                alignment: start;
+
+                PaneButton {
+                    label: "General";
+                    active: root.pane == 0;
+                    clicked => {
+                        root.pane = 0;
+                    }
+                }
+
+                PaneButton {
+                    label: "Connections";
+                    active: root.pane == 1;
+                    clicked => {
+                        root.pane = 1;
+                    }
+                }
+
+                PaneButton {
+                    label: "Grid";
+                    active: root.pane == 2;
+                    clicked => {
+                        root.pane = 2;
+                    }
+                }
+
+                PaneButton {
+                    label: "Editor";
+                    active: root.pane == 3;
+                    clicked => {
+                        root.pane = 3;
+                    }
+                }
+
+                PaneButton {
+                    label: "Sidebar";
+                    active: root.pane == 4;
+                    clicked => {
+                        root.pane = 4;
+                    }
+                }
+
+                PaneButton {
+                    label: "MCP";
+                    active: root.pane == 5;
+                    clicked => {
+                        root.pane = 5;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            width: 1px;
+            background: Theme.border-hairline;
+        }
+
+        VerticalLayout {
+            padding: Theme.space-l;
+            spacing: Theme.space-l;
+            alignment: start;
+            horizontal-stretch: 1;
+
+            if root.pane == 0: VerticalLayout {
+                spacing: Theme.space-l;
+
+                SettingRow {
+                    title: "Reopen tabs at launch";
+                    cost: "Your tabs, their query text and their selections are written to session.json when you quit (never a password), and nothing connects until you press Connect.";
+                    CheckBox {
+                        checked: root.reopen-tabs;
+                        accessible-label: "Reopen tabs at launch";
+                        toggled => {
+                            root.set-bool("reopen_tabs", self.checked);
+                        }
+                    }
+                }
+
+                SettingRow {
+                    title: "History limit";
+                    cost: "History keeps this many statements in history.json and trims the oldest beyond it; 0 keeps all of them.";
+                    warning: root.history-limit == 0 ? "Keeping everything lets history.json grow without bound." : "";
+                    SpinBox {
+                        minimum: 0;
+                        maximum: 100000;
+                        step-size: 50;
+                        value: root.history-limit;
+                        width: 120px;
+                        accessible-label: "History limit";
+                        edited(v) => {
+                            root.set-int("history_limit", v);
+                        }
+                    }
+                }
+
+                SettingRow {
+                    title: "Appearance";
+                    cost: "Applies at once; System uses the appearance the system had when the app started.";
+                    ComboBox {
+                        model: ["System", "Light", "Dark"];
+                        current-index: root.appearance-choice;
+                        width: 120px;
+                        accessible-label: "Appearance";
+                        selected => {
+                            root.set-int("appearance", self.current-index);
+                        }
+                    }
+                }
+            }
+
+            if root.pane == 1: VerticalLayout {
+                spacing: Theme.space-l;
+
+                SettingRow {
+                    title: "Keep-alive (seconds)";
+                    cost: "Each connected SQL tab sends a tiny request this often so a firewall or VPN does not drop it while idle; a saved connection's own value wins, and 0 turns it off.";
+                    warning: root.keep-alive-seconds == 0 ? "With keep-alive off, an idle connection can be dropped without any sign until you use it." : "";
+                    SpinBox {
+                        minimum: 0;
+                        maximum: 3600;
+                        step-size: 10;
+                        value: root.keep-alive-seconds;
+                        width: 120px;
+                        accessible-label: "Keep-alive seconds";
+                        edited(v) => {
+                            root.set-int("keep_alive_seconds", v);
+                        }
+                    }
+                }
+            }
+
+            if root.pane == 2: VerticalLayout {
+                spacing: Theme.space-l;
+
+                SettingRow {
+                    title: "Confirm deletions";
+                    cost: "Save asks first when rows are staged for deletion, because a deleted row cannot be brought back.";
+                    warning: !root.confirm-deletions ? "With this off, Save deletes the staged rows without asking." : "";
+                    CheckBox {
+                        checked: root.confirm-deletions;
+                        accessible-label: "Confirm deletions";
+                        toggled => {
+                            root.set-bool("confirm_deletions", self.checked);
+                        }
+                    }
+                }
+            }
+
+            if root.pane == 3: VerticalLayout {
+                spacing: Theme.space-l;
+
+                SettingRow {
+                    title: "Font size";
+                    cost: "The size of the Query editor's text, from 10 to 18 points.";
+                    SpinBox {
+                        minimum: 10;
+                        maximum: 18;
+                        value: root.font-size;
+                        width: 120px;
+                        accessible-label: "Editor font size";
+                        edited(v) => {
+                            root.set-int("font_size", v);
+                        }
+                    }
+                }
+
+                SettingRow {
+                    title: "Tab width";
+                    cost: "The Tab key inserts spaces up to the next multiple of this many columns.";
+                    warning: !root.indent-with-spaces ? "Real tab characters are drawn at a width the editor cannot change, so this has no effect while spaces are off." : "";
+                    ComboBox {
+                        model: ["4", "8"];
+                        current-index: root.tab-width-index;
+                        width: 120px;
+                        accessible-label: "Tab width";
+                        selected => {
+                            root.set-int("tab_width", self.current-index);
+                        }
+                    }
+                }
+
+                SettingRow {
+                    title: "Indent with spaces";
+                    cost: "Tab inserts spaces rather than a tab character, so the SQL looks the same in every other tool.";
+                    CheckBox {
+                        checked: root.indent-with-spaces;
+                        accessible-label: "Indent with spaces";
+                        toggled => {
+                            root.set-bool("indent_with_spaces", self.checked);
+                        }
+                    }
+                }
+            }
+
+            if root.pane == 4: VerticalLayout {
+                spacing: Theme.space-l;
+
+                SettingRow {
+                    title: "Show system schemas";
+                    cost: "The sidebar and completion also list the engine's own schemas (or databases), which makes every list longer.";
+                    CheckBox {
+                        checked: root.show-system-schemas;
+                        accessible-label: "Show system schemas";
+                        toggled => {
+                            root.set-bool("show_system_schemas", self.checked);
+                        }
+                    }
+                }
+            }
+
+            if root.pane == 5: VerticalLayout {
+                spacing: Theme.space-l;
+
+                SettingRow {
+                    title: "Enable MCP server";
+                    cost: "Lets an AI client read your connections that are marked as exposed, so it can run queries as you.";
+                    CheckBox {
+                        checked: root.mcp-enabled;
+                        accessible-label: "Enable MCP server";
+                        toggled => {
+                            root.set-bool("mcp_enabled", self.checked);
+                        }
+                    }
+                }
+
+                SettingRow {
+                    title: "Port";
+                    cost: "The local port the server will listen on; another program using it will stop the server starting.";
+                    SpinBox {
+                        minimum: 1024;
+                        maximum: 65535;
+                        step-size: 1;
+                        value: root.mcp-port;
+                        width: 120px;
+                        accessible-label: "MCP port";
+                        edited(v) => {
+                            root.set-int("mcp_port", v);
+                        }
+                    }
+                }
+
+                SettingRow {
+                    title: "Row cap";
+                    cost: "No query answers with more rows than this, which bounds what one request can pull into a conversation.";
+                    SpinBox {
+                        minimum: 1;
+                        maximum: 100000;
+                        step-size: 100;
+                        value: root.mcp-row-cap;
+                        width: 120px;
+                        accessible-label: "MCP row cap";
+                        edited(v) => {
+                            root.set-int("mcp_row_cap", v);
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.mcp-status;
+                    color: root.mcp-endpoint == "" ? Theme.semantic-warning : Theme.text-secondary;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+
+                if root.mcp-endpoint != "": SettingRow {
+                    title: "Endpoint";
+                    cost: "Point the AI client's MCP configuration here.";
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Text {
+                            text: root.mcp-endpoint;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Button {
+                            text: "Copy";
+                            accessible-label: "Copy MCP endpoint";
+                            clicked => {
+                                root.copy-text(root.mcp-endpoint);
+                            }
+                        }
+                    }
+                }
+
+                if root.mcp-endpoint != "": SettingRow {
+                    title: "Token";
+                    cost: "Sent as a Bearer token. A new one is made every time the server starts, and it is kept nowhere else.";
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Text {
+                            text: root.mcp-token;
+                            color: Theme.text-primary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Button {
+                            text: "Copy";
+                            accessible-label: "Copy MCP token";
+                            clicked => {
+                                root.copy-text(root.mcp-token);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

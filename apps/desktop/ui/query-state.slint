@@ -1,0 +1,150 @@
+// What the Query view shows and does. Rust owns the truth (`query.rs`, `state/query.rs`).
+// Split from querypane.slint so that the editor and the history panel can read it too.
+
+export struct BufferItem {
+    id: int,
+    name: string,
+    active: bool,
+}
+
+// One line of the Run Script outcome list.
+export struct OutcomeRow {
+    index: int,
+    text: string,
+    result: string,
+    millis: string,
+    failed: bool,
+    selected: bool,
+}
+
+// A run of text on one editor line and its colour class (see `editor::highlight::Class`).
+export struct RunItem {
+    text: string,
+    kind: int,
+}
+
+export struct LineItem {
+    runs: [RunItem],
+}
+
+export struct HistRow {
+    index: int,
+    text: string,
+    meta: string,
+    failed: bool,
+}
+
+export struct FavRow {
+    id: string,
+    name: string,
+    text: string,
+}
+
+// One step of a query plan, already flattened: `indent` is its depth.
+export struct PlanRow {
+    indent: int,
+    label: string,
+    detail: string,
+    figures: string,
+}
+
+export struct SuggestRow {
+    label: string,
+    detail: string,
+    kind: string,
+}
+
+export global QueryUi {
+    in property <[BufferItem]> buffers;
+    in property <bool> can-close-buffer;
+    // The buffer whose name is being edited, or -1.
+    in-out property <int> renaming-id: -1;
+    // The active buffer's text. Two-way bound to the editor: Rust writes it only when another
+    // buffer becomes active, never while somebody types.
+    in-out property <string> editor-text;
+
+    in property <bool> running;
+    in property <bool> can-run;
+    in property <[OutcomeRow]> outcomes;
+    in property <bool> has-result;
+    // Shown in place of the grid.
+    in property <string> message;
+    in property <bool> message-is-error;
+    // The line under the grid.
+    in property <string> footer;
+    in property <bool> footer-is-error;
+
+    // A caret request: byte offsets into `editor-text`, honoured when `select-serial` changes.
+    in property <int> select-serial;
+    in property <int> select-anchor;
+    in property <int> select-focus;
+
+    // The caret and the other end of the selection, in bytes into `editor-text`; written by the
+    // editor (`editor.slint`) from the TextInput's own properties.
+    in-out property <int> caret-byte;
+    in-out property <int> anchor-byte;
+
+    // Completion popup.
+    in property <[SuggestRow]> suggestions;
+    in property <bool> suggest-open;
+    in-out property <int> suggest-index;
+    callback complete-request();
+    callback suggest-accept(int);
+    callback suggest-close();
+
+    // Format / Explain / the plan.
+    in property <bool> can-explain;
+    in property <bool> can-format;
+    in property <bool> has-plan;
+    in-out property <bool> showing-plan;
+    in property <[PlanRow]> plan-rows;
+    callback format();
+    callback explain();
+
+    // The production-danger question.
+    in property <bool> danger-open;
+    in property <string> danger-title;
+    in property <string> danger-message;
+    callback danger-confirm();
+    callback danger-cancel();
+
+    // History and favorites (the bottom panel).
+    in-out property <bool> history-open;
+    // 0 History, 1 Favorites.
+    in-out property <int> panel-tab;
+    in property <[HistRow]> hist-rows;
+    in property <[FavRow]> fav-rows;
+    in property <string> fav-scheme;
+    // 0 nothing, 1 naming a new favorite, 2 renaming `fav-edit-id`.
+    in-out property <int> fav-mode;
+    in-out property <string> fav-edit-id;
+    in property <string> fav-default-name;
+    callback hist-filter-changed(string);
+    callback hist-insert(int);
+    callback fav-insert(string);
+    callback fav-begin-save();
+    callback fav-begin-rename(string);
+    // Returns false when the name was refused, so the field stays open.
+    callback fav-commit(string) -> bool;
+    callback fav-delete(string);
+    callback panel-toggled();
+
+    // The Editor settings: text size, and Tab / Shift+Tab (`true` for the outdent).
+    in property <length> editor-font-size: 13px;
+    callback indent(bool);
+
+    callback run();
+    callback run-script();
+    callback stop();
+    callback new-buffer();
+    callback close-buffer(int);
+    callback activate-buffer(int);
+    // Returns false when the name was refused (blank), so the field stays open.
+    callback rename-commit(int, string) -> bool;
+    callback outcome-selected(int);
+    callback text-edited(string);
+    // The user typed (as opposed to Rust replacing text), and the caret moved.
+    callback typed();
+    callback caret-moved();
+}
+

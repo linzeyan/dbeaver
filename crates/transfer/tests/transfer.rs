@@ -1,18 +1,35 @@
 //! One database's rows arriving in another.
 //!
-//! Two in-memory DuckDB connections are two independent databases, so these are
-//! real database-to-database transfers with no server to start. What they check
+//! Two SQLite databases, each in a file of its own in a temporary directory, are
+//! two independent databases, so these are real database-to-database transfers
+//! with no server to start. (Files rather than `:memory:`: each
+//! connection to `:memory:` is its own database, and files are what the
+//! application opens.) What they check
 //! is the target, never the number `transfer` returned: a writer that sent
 //! nothing and counted correctly would pass a count assertion.
 
-use arrow::array::{Array, Int32Array, Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use dbtransfer::transfer;
-use driver_duckdb::DuckSource;
+use driver_sqlite::SqliteSource;
 
-async fn pair() -> (DuckSource, DuckSource) {
-    let source = DuckSource::connect(":memory:").await.unwrap();
-    let target = DuckSource::connect(":memory:").await.unwrap();
-    (source, target)
+/// An empty database file named `name` in `dir`, opened.
+///
+/// The file has to exist first: `SqliteSource::connect` is opened without
+/// `SQLITE_OPEN_CREATE`, so that a mistyped path is an error rather than a new
+/// empty database. A zero-byte file is a valid empty SQLite database.
+async fn open_new(dir: &tempfile::TempDir, name: &str) -> SqliteSource {
+    let path = dir.path().join(name);
+    std::fs::File::create(&path).expect("the temp database file must be creatable");
+    SqliteSource::connect(path.to_str().unwrap()).await.unwrap()
+}
+
+/// The directory is returned so the caller holds it: dropping it deletes both
+/// files while the connections are still open.
+async fn pair() -> (tempfile::TempDir, SqliteSource, SqliteSource) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = open_new(&dir, "src.db").await;
+    let target = open_new(&dir, "dst.db").await;
+    (dir, source, target)
 }
 
 /// Runs a statement to completion.
@@ -20,13 +37,13 @@ async fn pair() -> (DuckSource, DuckSource) {
 /// Draining is what executes it: `query` returns once the statement is
 /// accepted, so a test that dropped the stream would seed nothing and then
 /// check an empty table against an empty table.
-async fn run(conn: &DuckSource, statement: &str) {
+async fn run(conn: &SqliteSource, statement: &str) {
     let mut stream = conn.query(statement, 1).await.unwrap();
     while stream.next_batch().await.unwrap().is_some() {}
 }
 
 /// Every `(id, note)` row in `table`, in id order.
-async fn rows_of(conn: &DuckSource, table: &str) -> Vec<(i32, Option<String>)> {
+async fn rows_of(conn: &SqliteSource, table: &str) -> Vec<(i64, Option<String>)> {
     let mut stream = conn
         .query(&format!("SELECT id, note FROM {table} ORDER BY id"), 1)
         .await
@@ -36,7 +53,7 @@ async fn rows_of(conn: &DuckSource, table: &str) -> Vec<(i32, Option<String>)> {
         let ids = batch
             .column(0)
             .as_any()
-            .downcast_ref::<Int32Array>()
+            .downcast_ref::<Int64Array>()
             .unwrap();
         let notes = batch
             .column(1)
@@ -52,7 +69,7 @@ async fn rows_of(conn: &DuckSource, table: &str) -> Vec<(i32, Option<String>)> {
 }
 
 /// The one number a `SELECT count(*)` answered with.
-async fn count(conn: &DuckSource, sql: &str) -> i64 {
+async fn count(conn: &SqliteSource, sql: &str) -> i64 {
     let mut stream = conn.query(sql, 1).await.unwrap();
     let batch = stream
         .next_batch()
@@ -67,17 +84,17 @@ async fn count(conn: &DuckSource, sql: &str) -> i64 {
         .value(0)
 }
 
-const TWO_COLUMNS: &str = "CREATE TABLE t (id INTEGER, note VARCHAR)";
+const TWO_COLUMNS: &str = "CREATE TABLE t (id INTEGER, note TEXT)";
 
 #[tokio::test]
 async fn rows_put_into_one_database_come_out_of_the_other() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, TWO_COLUMNS).await;
     run(&target, TWO_COLUMNS).await;
     run(&source, "INSERT INTO t VALUES (1, 'hello'), (2, 'world')").await;
 
     let mut cursor = source.cursor("SELECT id, note FROM t", 1).await.unwrap();
-    let rows = transfer(&mut cursor, &target, &dbsql::DUCKDB, "t".to_string())
+    let rows = transfer(&mut cursor, &target, &dbsql::SQLITE, "t".to_string())
         .await
         .unwrap();
 
@@ -90,13 +107,13 @@ async fn rows_put_into_one_database_come_out_of_the_other() {
 
 #[tokio::test]
 async fn an_apostrophe_survives_the_trip() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, TWO_COLUMNS).await;
     run(&target, TWO_COLUMNS).await;
     run(&source, "INSERT INTO t VALUES (1, 'O''Brien')").await;
 
     let mut cursor = source.cursor("SELECT id, note FROM t", 1).await.unwrap();
-    transfer(&mut cursor, &target, &dbsql::DUCKDB, "t".to_string())
+    transfer(&mut cursor, &target, &dbsql::SQLITE, "t".to_string())
         .await
         .unwrap();
 
@@ -111,13 +128,13 @@ async fn an_apostrophe_survives_the_trip() {
 
 #[tokio::test]
 async fn a_null_arrives_as_a_null_and_not_as_an_empty_string() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, TWO_COLUMNS).await;
     run(&target, TWO_COLUMNS).await;
     run(&source, "INSERT INTO t VALUES (1, NULL), (2, '')").await;
 
     let mut cursor = source.cursor("SELECT id, note FROM t", 1).await.unwrap();
-    transfer(&mut cursor, &target, &dbsql::DUCKDB, "t".to_string())
+    transfer(&mut cursor, &target, &dbsql::SQLITE, "t".to_string())
         .await
         .unwrap();
 
@@ -136,7 +153,7 @@ async fn a_null_arrives_as_a_null_and_not_as_an_empty_string() {
 
 #[tokio::test]
 async fn a_result_longer_than_one_statement_arrives_whole() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, TWO_COLUMNS).await;
     run(&target, TWO_COLUMNS).await;
 
@@ -150,7 +167,7 @@ async fn a_result_longer_than_one_statement_arrives_whole() {
     .await;
 
     let mut cursor = source.cursor("SELECT id, note FROM t", 1).await.unwrap();
-    let rows = transfer(&mut cursor, &target, &dbsql::DUCKDB, "t".to_string())
+    let rows = transfer(&mut cursor, &target, &dbsql::SQLITE, "t".to_string())
         .await
         .unwrap();
 
@@ -173,12 +190,12 @@ async fn a_result_longer_than_one_statement_arrives_whole() {
 
 #[tokio::test]
 async fn an_empty_result_sends_nothing_at_all() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, TWO_COLUMNS).await;
     run(&target, TWO_COLUMNS).await;
 
     let mut cursor = source.cursor("SELECT id, note FROM t", 1).await.unwrap();
-    let rows = transfer(&mut cursor, &target, &dbsql::DUCKDB, "t".to_string())
+    let rows = transfer(&mut cursor, &target, &dbsql::SQLITE, "t".to_string())
         .await
         .unwrap();
 
@@ -191,18 +208,18 @@ async fn an_empty_result_sends_nothing_at_all() {
 
 #[tokio::test]
 async fn a_statement_the_target_refuses_fails_the_transfer() {
-    let (source, target) = pair().await;
+    let (_dir, source, target) = pair().await;
     run(&source, TWO_COLUMNS).await;
     run(
         &target,
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, note VARCHAR)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
     )
     .await;
     run(&target, "INSERT INTO t VALUES (1, 'already here')").await;
     run(&source, "INSERT INTO t VALUES (1, 'duplicate')").await;
 
     let mut cursor = source.cursor("SELECT id, note FROM t", 1).await.unwrap();
-    let result = transfer(&mut cursor, &target, &dbsql::DUCKDB, "t".to_string()).await;
+    let result = transfer(&mut cursor, &target, &dbsql::SQLITE, "t".to_string()).await;
 
     // The statement is accepted and then refused, so this is what the drain in
     // `TargetWriter::write` is for. Without it the transfer reports the row as

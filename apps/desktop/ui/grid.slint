@@ -1,0 +1,457 @@
+import { ListView, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ContentState, GridColumn, GridRowData } from "content-state.slint";
+import { EditUi, ContentSel } from "editbar.slint";
+import { ViewUi } from "inspector.slint";
+
+export global GridMetrics {
+    out property <length> row-height: 24px;
+    out property <length> header-height: 40px;
+    // Rows within this many viewport heights of the end ask for the next page.
+    out property <float> prefetch-screens: 2;
+}
+
+component HeaderCell {
+    in property <GridColumn> column;
+    in property <int> index;
+    in property <length> cell-width;
+    in property <bool> sortable;
+
+    width: root.cell-width;
+    height: GridMetrics.header-height;
+
+    Rectangle {
+        background: Theme.surface-raised;
+
+        TouchArea {
+            mouse-cursor: root.sortable ? MouseCursor.pointer : MouseCursor.default;
+            clicked => {
+                if root.sortable {
+                    ContentState.sort-clicked(root.index);
+                }
+            }
+            accessible-role: button;
+            accessible-label: root.column.name;
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: 12px;
+            spacing: Theme.space-xs;
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: root.column.name;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.column.type-label;
+                    color: Theme.text-tertiary;
+                    font-size: 10px;
+                    overflow: elide;
+                }
+            }
+
+            Text {
+                text: root.column.sort == 1 ? "▲" : (root.column.sort == 2 ? "▼" : "");
+                color: Theme.accent-selection;
+                font-size: 10px;
+                vertical-alignment: center;
+            }
+        }
+
+        // Without a SQL dialect the header cannot sort; it says why instead of looking broken.
+        if !root.sortable: Rectangle {
+            Tooltip {
+                text: @markdown("\{ContentState.sort-tip}");
+            }
+        }
+
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            background: Theme.border-hairline;
+        }
+
+        // The drag handle on the right edge. Incremental: each move adds what the pointer has
+        // travelled relative to the handle, and the handle moves with the column, so the sum
+        // is the true drag distance.
+        handle := TouchArea {
+            x: parent.width - 5px;
+            width: 7px;
+            mouse-cursor: MouseCursor.col-resize;
+            moved => {
+                if self.pressed {
+                    ContentState.column-resized(root.index, root.cell-width + (self.mouse-x - self.pressed-x));
+                }
+            }
+        }
+    }
+}
+
+component GridRow {
+    in property <GridRowData> data;
+    in property <int> row-index;
+    in property <length> total-width;
+    callback cell-clicked(int);
+
+    height: GridMetrics.row-height;
+    width: root.total-width;
+
+    for text[c] in root.data.cells: cell := Rectangle {
+        x: ContentState.offsets[c];
+        width: ContentState.widths[c];
+        height: parent.height;
+        // Selected cell: the accent border. No row striping.
+        private property <bool> selected: ContentState.sel-row == root.row-index && ContentState.sel-col == c;
+        private property <bool> is-null: text == "\u{E000}";
+        private property <bool> edited: c < root.data.edited.length && root.data.edited[c];
+        private property <bool> editing: EditUi.open && EditUi.row == root.row-index && EditUi.col == c;
+        // Amber edited, red to delete, green new: each the status colour at ~25%.
+        background: root.data.state == 2 ? Theme.semantic-danger.with-alpha(0.25) : (root.data.state == 3 ? Theme.accent-execute.with-alpha(0.25) : (self.edited ? Theme.semantic-warning.with-alpha(0.25) : transparent));
+
+        Text {
+            x: Theme.space-s;
+            width: parent.width - 2 * Theme.space-s;
+            height: parent.height;
+            text: parent.is-null ? "NULL" : text;
+            color: parent.is-null ? Theme.text-data-muted : Theme.text-primary;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        Rectangle {
+            visible: parent.selected;
+            border-width: 2px;
+            border-color: Theme.accent-selection;
+        }
+
+        TouchArea {
+            clicked => {
+                root.cell-clicked(c);
+            }
+            double-clicked => {
+                EditUi.begin-edit(root.row-index, c);
+            }
+        }
+
+        ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: "Edit Cell";
+                    enabled: EditUi.editable && root.data.state != 2;
+                    activated => {
+                        EditUi.begin-edit(root.row-index, c);
+                    }
+                }
+                MenuItem {
+                    title: "Set NULL";
+                    enabled: EditUi.editable && root.data.state != 2;
+                    activated => {
+                        EditUi.set-null(root.row-index, c);
+                    }
+                }
+                MenuSeparator { }
+                MenuItem {
+                    title: "Add Row";
+                    enabled: EditUi.editable;
+                    activated => {
+                        EditUi.add-row();
+                    }
+                }
+                MenuItem {
+                    title: "Duplicate Row";
+                    enabled: EditUi.editable && root.data.state != 2;
+                    activated => {
+                        EditUi.duplicate-row(root.row-index);
+                    }
+                }
+                MenuItem {
+                    title: root.data.state == 3 ? "Remove New Row" : "Delete Row";
+                    enabled: EditUi.editable && root.data.state != 2;
+                    activated => {
+                        EditUi.delete-row(root.row-index);
+                    }
+                }
+                MenuItem {
+                    title: "Restore Row";
+                    enabled: EditUi.editable && root.data.state == 2;
+                    activated => {
+                        EditUi.restore-row(root.row-index);
+                    }
+                }
+                MenuSeparator { }
+                MenuItem {
+                    title: "Copy Value";
+                    activated => {
+                        ViewUi.copy-value(root.row-index, c);
+                    }
+                }
+                MenuItem {
+                    title: "Copy Row as CSV";
+                    activated => {
+                        ViewUi.copy-row(0, root.row-index);
+                    }
+                }
+                MenuItem {
+                    title: "Copy Row as TSV";
+                    activated => {
+                        ViewUi.copy-row(1, root.row-index);
+                    }
+                }
+                MenuItem {
+                    title: "Copy Row as INSERT";
+                    enabled: ViewUi.relation-mode;
+                    activated => {
+                        ViewUi.copy-row(2, root.row-index);
+                    }
+                }
+                MenuSeparator { }
+                MenuItem {
+                    title: "Filter by This Value";
+                    enabled: ViewUi.relation-mode && root.data.state != 3;
+                    activated => {
+                        ViewUi.filter-by-value(root.row-index, c);
+                    }
+                }
+                if ViewUi.fk-items[c].length > 0 || ViewUi.fk-subs[c].length > 0: MenuSeparator { }
+                for item in ViewUi.fk-items[c]: MenuItem {
+                    title: item.title;
+                    enabled: root.data.state != 3;
+                    activated => {
+                        ViewUi.fk-go(item.outbound, item.id, root.row-index);
+                    }
+                }
+                for sub in ViewUi.fk-subs[c]: Menu {
+                    title: sub.title;
+                    for label[i] in sub.labels: MenuItem {
+                        title: label;
+                        enabled: root.data.state != 3;
+                        activated => {
+                            ViewUi.fk-go(sub.outbound, sub.ids[i], root.row-index);
+                        }
+                    }
+                }
+            }
+        }
+
+        // The inline editor, over the cell. Return commits, Escape cancels, Tab commits and
+        // moves right.
+        if cell.editing: FocusScope {
+            width: cell.width;
+            height: cell.height;
+            capture-key-pressed(event) => {
+                if event.text == Key.Escape {
+                    EditUi.cancel-edit();
+                    return accept;
+                }
+                if event.text == Key.Tab {
+                    EditUi.tab-edit(le.text);
+                    return accept;
+                }
+                return reject;
+            }
+
+            le := LineEdit {
+                width: cell.width;
+                height: cell.height;
+                text: EditUi.text;
+                font-size: 12px;
+                accessible-label: "Cell value";
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted(value) => {
+                    EditUi.commit-edit(value);
+                }
+            }
+        }
+    }
+}
+
+export component ResultGrid {
+    private property <length> total-width: ContentState.offsets.length > 0 ? ContentState.offsets[ContentState.offsets.length - 1] : 0px;
+    private property <int> row-count: ContentState.rows.length;
+    function move-selection(dr: int, dc: int) {
+        if root.row-count == 0 || ContentState.columns.length == 0 {
+            return;
+        }
+        ContentState.sel-row = max(0, min(root.row-count - 1, max(ContentState.sel-row, 0) + dr));
+        ContentState.sel-col = max(0, min(ContentState.columns.length - 1, max(ContentState.sel-col, 0) + dc));
+        root.scroll-to-row(ContentState.sel-row);
+    }
+
+    function scroll-to-row(r: int) {
+        if r * GridMetrics.row-height + body.content-y < 0px {
+            body.content-y = -r * GridMetrics.row-height;
+        }
+        if (r + 1) * GridMetrics.row-height + body.content-y > body.visible-height {
+            body.content-y = body.visible-height - (r + 1) * GridMetrics.row-height;
+        }
+    }
+
+    function page-rows() -> int {
+        return max(1, round(body.visible-height / GridMetrics.row-height) - 1);
+    }
+
+    // Rust drives the viewport for `--bench-scroll` (`ContentState.scroll-y`).
+    // The viewport, reported to Rust whenever any of its three numbers moves. Rust decides
+    // whether the next page is wanted; the ListView's height changes as pages arrive, so an
+    // append that leaves the end close brings the next page by this same route.
+    private property <length> vp-y: body.content-y;
+    private property <length> vp-visible: body.visible-height;
+    private property <length> vp-content: body.content-height;
+    function report() {
+        ContentState.viewport-y = body.content-y;
+        ContentState.content-height = body.content-height;
+        ContentState.visible-height = body.visible-height;
+        ContentState.viewport-changed(body.content-y, body.visible-height, body.content-height);
+    }
+    changed vp-y => {
+        root.report();
+    }
+    changed vp-visible => {
+        root.report();
+    }
+    changed vp-content => {
+        root.report();
+    }
+    // Rust drives the viewport for `--bench-scroll` (`ContentState.scroll-y`).
+    private property <length> wanted-y: ContentState.scroll-y;
+    changed wanted-y => {
+        body.content-y = ContentState.scroll-y;
+    }
+    init => {
+        root.report();
+    }
+    // After the inline editor closes the grid takes the keys back (arrows, Return).
+    private property <bool> editor-open: EditUi.open;
+    changed editor-open => {
+        if !EditUi.open {
+            fs.focus();
+        }
+    }
+    // Rust brings a row into view (find): the serial changes on every request.
+    private property <int> reveal-serial: ViewUi.reveal-serial;
+    changed reveal-serial => {
+        root.scroll-to-row(ViewUi.reveal-row);
+    }
+    private property <bool> has-sel: ContentState.sel-row >= 0 && ContentState.sel-col >= 0;
+    changed has-sel => {
+        ContentSel.has-selection = root.has-sel;
+    }
+
+    VerticalLayout {
+        // Header: clipped, and shifted by the body's horizontal offset so the two scroll together.
+        Rectangle {
+            height: GridMetrics.header-height;
+            clip: true;
+
+            Rectangle {
+                x: body.content-x;
+                width: max(root.total-width, parent.width);
+                height: parent.height;
+
+                for col[i] in ContentState.columns: HeaderCell {
+                    x: ContentState.offsets[i];
+                    column: col;
+                    index: i;
+                    cell-width: ContentState.widths[i];
+                    sortable: ContentState.sort-enabled;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border-control;
+            }
+        }
+
+        fs := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(event) => {
+                // ⌘C copies the selected cell, ⌘F opens find, ⌘G / ⇧⌘G go to the next / previous hit.
+                if event.modifiers.control && event.text == "c" {
+                    ViewUi.copy-selected();
+                    return accept;
+                }
+                if event.modifiers.control && event.text == "f" {
+                    ViewUi.open-find();
+                    return accept;
+                }
+                if event.modifiers.control && (event.text == "g" || event.text == "G") {
+                    if ViewUi.find-text == "" {
+                        ViewUi.open-find();
+                    } else {
+                        ViewUi.find-run(ViewUi.find-text, ViewUi.find-scope, event.modifiers.shift);
+                    }
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.move-selection(-1, 0);
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.move-selection(1, 0);
+                    return accept;
+                }
+                if event.text == Key.LeftArrow {
+                    root.move-selection(0, -1);
+                    return accept;
+                }
+                if event.text == Key.RightArrow {
+                    root.move-selection(0, 1);
+                    return accept;
+                }
+                if event.text == Key.Return {
+                    if ContentState.sel-row >= 0 && ContentState.sel-col >= 0 {
+                        EditUi.begin-edit(ContentState.sel-row, ContentState.sel-col);
+                        return accept;
+                    }
+                }
+                if event.text == Key.PageUp {
+                    root.move-selection(-root.page-rows(), 0);
+                    return accept;
+                }
+                if event.text == Key.PageDown {
+                    root.move-selection(root.page-rows(), 0);
+                    return accept;
+                }
+                return reject;
+            }
+
+            body := ListView {
+                // A FocusScope is not a layout: without these the ListView keeps its 50px default.
+                width: parent.width;
+                height: parent.height;
+                content-width: root.total-width;
+                for data[r] in ContentState.rows: GridRow {
+                    data: data;
+                    row-index: r;
+                    total-width: root.total-width;
+                    cell-clicked(c) => {
+                        ContentState.sel-row = r;
+                        ContentState.sel-col = c;
+                        fs.focus();
+                    }
+                }
+            }
+        }
+    }
+}

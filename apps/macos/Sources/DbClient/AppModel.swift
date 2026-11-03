@@ -734,8 +734,8 @@ final class AppModel {
     ///
     /// One word, read by every sentence that names that level — the footer
     /// count, both empty states, the filter's placeholder and its tooltip, the
-    /// Refresh tooltip, the row's spoken label. On MySQL, ClickHouse, Mongo,
-    /// SQLite, Redis and Athena those rows *are* the server's databases, and
+    /// Refresh tooltip, the row's spoken label. On MySQL, Mongo,
+    /// SQLite and Redis those rows *are* the server's databases, and
     /// calling them schemas puts a word on screen that is in none of those
     /// engines' own documentation. See `Capabilities.schemaIsTheDatabase`, which
     /// is where the answer comes from — the scheme string cannot give it, since
@@ -1652,9 +1652,9 @@ final class AppModel {
     /// Moves this tab onto another database.
     ///
     /// Two ways of doing that, and `capabilities.switchesDatabase` is what says
-    /// which one this connection takes. Where it is true — DuckDB, whose
-    /// databases are catalogs attached to the connection that is already open —
-    /// the core moves the session and the tree is read again. Where it is false,
+    /// which one this connection takes. Where it is true — no driver in
+    /// this build says so today — the core moves the session and the tree is read
+    /// again. Where it is false,
     /// a database *is* a connection: PostgreSQL settles it at connect and SQL
     /// Server reads its catalog through a pool a `USE` would not reach, so the
     /// honest switch is to dial the same server again with the other name in the
@@ -2506,8 +2506,8 @@ final class AppModel {
     /// where a table lives, but prefers the one that opens by default.
     ///
     /// The qualified form cannot be split at a dot, in either direction. A
-    /// schema name may contain one — DuckDB's is `database.schema` and Trino's
-    /// is `catalog.schema` — so the first dot is wrong, and a relation name may
+    /// schema name may contain one — a driver may report `database.schema` — so the
+    /// first dot is wrong, and a relation name may
     /// contain one too, so the last dot is wrong as well. The schemas that
     /// actually exist are what settles it, which is a lookup this side has and
     /// a parser would only be guessing at.
@@ -3742,7 +3742,7 @@ final class AppModel {
     ///
     /// - `shape` is the *result's* claim, carried on the field the values came
     ///   on. It is the only source for a column no relation declares — MongoDB's
-    ///   `_extra`, a DuckDB `STRUCT` the driver rendered on the way out — and it
+    ///   `_extra`, or a nested value the driver rendered on the way out — and it
     ///   is the only one a statement in the Query tab has at all.
     /// - `declared` is the *relation's*, read from the catalogue, which is where
     ///   a PostgreSQL `jsonb` says what it is.
@@ -8021,10 +8021,9 @@ final class AppModel {
     ///
     /// `writesStatements` and not a narrower flag, because there is no narrower
     /// question to ask: every dialect this build renders DDL for writes a
-    /// `CREATE TABLE`, which is the one statement all six have in common. What
-    /// one of them will not do — ClickHouse stores a table in the order of its
-    /// primary key — comes back in place of the statement, where it is read
-    /// beside the checkbox that caused it.
+    /// `CREATE TABLE`, which is the one statement all four have in common. What
+    /// one of them will not do comes back in place of the statement, where it is
+    /// read beside the checkbox that caused it.
     var makesTables: Bool {
         capabilities.writesStatements && safety.writeRefusal == nil && !isBusy
     }

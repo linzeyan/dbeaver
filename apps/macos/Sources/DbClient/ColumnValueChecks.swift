@@ -182,7 +182,7 @@ enum ColumnValueChecks {
         expect(zoned.text(row: 0, column: 0), "2024-01-23 09:33:20", "a zoned timestamp")
         expect(zoned.columns[0].kind.label, "timestamptz", "a zone makes it an instant")
 
-        // `TIME_NS` is DuckDB's, and it is the reason `ttn` is here at all.
+        // `ttn` is Arrow's nanosecond time, which some engines send.
         let time = read(format: "ttn", values: [Int64(86_399) * 1_000_000_000])
         expect(time.text(row: 0, column: 0), "23:59:59", "the last second of a ttn day")
     }

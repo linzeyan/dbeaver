@@ -1,0 +1,118 @@
+import { LineEdit, ComboBox, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ViewUi } from "inspector.slint";
+
+// Find in the fetched rows (⌘F with the grid focused). Searches only when Return is pressed.
+export component FindBar inherits Rectangle {
+    height: 30px;
+    background: Theme.surface-raised;
+
+    private property <int> focus-serial: ViewUi.find-focus-serial;
+    changed focus-serial => {
+        field.focus();
+        field.select-all();
+    }
+
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border-hairline;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-s;
+        padding-right: Theme.space-s;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        spacing: Theme.space-xs;
+
+        keys := FocusScope {
+            width: 200px;
+            capture-key-pressed(event) => {
+                if event.text == Key.Escape {
+                    ViewUi.close-find();
+                    return accept;
+                }
+                if event.text == Key.Return && event.modifiers.shift {
+                    ViewUi.find-run(field.text, scope.current-index, true);
+                    return accept;
+                }
+                if (event.text == "g" || event.text == "G") && event.modifiers.control {
+                    ViewUi.find-run(field.text, scope.current-index, event.modifiers.shift);
+                    return accept;
+                }
+                return reject;
+            }
+
+            field := LineEdit {
+                width: parent.width;
+                placeholder-text: "Find in fetched rows";
+                accessible-label: "Find";
+                text: ViewUi.find-text;
+                init => {
+                    self.focus();
+                }
+                edited(text) => {
+                    ViewUi.find-text = text;
+                }
+                accepted(text) => {
+                    ViewUi.find-run(text, scope.current-index, false);
+                }
+            }
+        }
+
+        scope := ComboBox {
+            width: 130px;
+            model: ViewUi.find-columns;
+            current-index: ViewUi.find-scope;
+            accessible-label: "Column to search";
+            selected => {
+                ViewUi.find-scope = self.current-index;
+            }
+        }
+
+        Button {
+            text: "◀";
+            accessible-label: "Previous match";
+            clicked => {
+                ViewUi.find-run(field.text, scope.current-index, true);
+            }
+        }
+
+        Button {
+            text: "▶";
+            accessible-label: "Next match";
+            clicked => {
+                ViewUi.find-run(field.text, scope.current-index, false);
+            }
+        }
+
+        Text {
+            text: ViewUi.find-result;
+            color: ViewUi.find-failed ? Theme.semantic-danger-text : Theme.text-primary;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 60px;
+            max-width: 220px;
+            accessible-role: text;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: "searches fetched rows only";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Button {
+            text: "×";
+            accessible-label: "Close find";
+            clicked => {
+                ViewUi.close-find();
+            }
+        }
+    }
+}

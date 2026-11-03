@@ -23,7 +23,7 @@ final class ArrowTable {
         ///
         /// The result's claim rather than the relation's, and that is the whole
         /// point of it: a column a driver invented (MongoDB's `_extra`) or
-        /// rendered on the way out (a DuckDB `STRUCT`) is in no catalogue, so
+        /// rendered on the way out (a nested value flattened to text) is in no catalogue, so
         /// the declared type a browse reads has nothing to say about it. Empty
         /// for nearly every column, which is why it is a string rather than an
         /// enum — the reader compares it and does not switch on it.
@@ -45,11 +45,10 @@ final class ArrowTable {
     /// The scale a datetime column counts in.
     ///
     /// Arrow spells the unit into the format string and one column's unit is not
-    /// another's — DuckDB alone sends all four for timestamps, because
-    /// `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP` and `TIMESTAMP_NS` are four
-    /// types a person can declare. Measured, not assumed: a fixture holding one
-    /// of each comes back as `Second`, `Millisecond`, `Microsecond` and
-    /// `Nanosecond`, and `TIME_NS` comes back as `Time64(Nanosecond)`.
+    /// another's — an engine with `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP` and
+    /// `TIMESTAMP_NS` sends all four, and they come back as `Second`,
+    /// `Millisecond`, `Microsecond` and `Nanosecond`, with a nanosecond time as
+    /// `Time64(Nanosecond)`.
     ///
     /// This reader used to take microseconds for granted and send everything
     /// else to `unsupported`, which drew `<tsn:>` in every cell. Reading them as
@@ -197,14 +196,13 @@ final class ArrowTable {
     /// The shape of a column whose values live in its children.
     ///
     /// Four, and they are exactly the four a server on this side of the FFI has
-    /// been seen to send. Three drivers hand the server's own Arrow schema
-    /// straight over without a type table — Flight SQL, BigQuery and Databricks
-    /// each decode an IPC stream and keep what it describes — and the project's
-    /// Flight SQL subject, which is DuckDB behind the protocol, answers
-    /// `list<l: int32>`, `struct<qty: int32, unit: string>`, `map<string, int32>`
-    /// and `fixed_size_list<: string>[2]` for the four DuckDB spellings. The
-    /// twelve drivers that build Arrow a value at a time flatten their nesting to
-    /// text before it gets here and are not affected either way.
+    /// been seen to send: a driver that hands the server's own Arrow schema
+    /// straight over, without a type table, delivered `list<l: int32>`,
+    /// `struct<qty: int32, unit: string>`, `map<string, int32>` and
+    /// `fixed_size_list<: string>[2]` for four spellings of a nested column. Every
+    /// driver in this build builds Arrow a value at a time and flattens its
+    /// nesting to text before it gets here, so none of them produces these today;
+    /// the reader stays for a driver that does.
     ///
     /// Not `LargeList`, not `Union`, not `RunEndEncoded`, not `Dictionary`:
     /// nothing has sent one, and a reader for a type with no producer is a claim
@@ -237,8 +235,8 @@ final class ArrowTable {
 
         /// What to call this shape, in Arrow's spelling for the reason
         /// `Kind.label` gives: nothing behind a nested column has a SQL
-        /// declaration to borrow, and DuckDB's `STRUCT(qty INTEGER)` and
-        /// ClickHouse's `Tuple(qty Int32)` are not the same words.
+        /// declaration to borrow, and one engine's `STRUCT(qty INTEGER)` and
+        /// another's `Tuple(qty Int32)` are not the same words.
         var label: String {
             switch self {
             case .list(let element): return "list<\(element.kind.label)>"
@@ -999,8 +997,8 @@ private struct ColumnBatch {
     /// The entries struct is stepped over rather than written out: a map spelled
     /// as `[{"key":"x","value":1}]` would be this reader describing Arrow's
     /// layout, where `{"x":1}` is the value the database holds. A key that is not
-    /// a string is quoted anyway, because a JSON key has to be one — the same
-    /// answer Cassandra's driver gives for a map keyed by a number.
+    /// a string is quoted anyway, because a JSON key has to be one — which is what
+    /// JSON itself requires.
     private func writeEntries(
         _ entries: ColumnBatch, from start: Int, to end: Int, into sink: inout JSONSink
     ) {

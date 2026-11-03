@@ -106,11 +106,6 @@ enum DriverBadgeChecks {
             DriverBadge.familySymbol(forScheme: "postgres"), "cylinder",
             "a relational database over a socket is a cylinder")
         expect(
-            DriverBadge.familySymbol(forScheme: "sqlite"),
-            DriverBadge.familySymbol(forScheme: "duckdb"),
-            "the two file-backed engines share a shape, because the form asks them both for a path"
-        )
-        expect(
             DriverBadge.familySymbol(forScheme: "sqlite")
                 != DriverBadge.familySymbol(
                     forScheme: "postgres"), true,
@@ -121,13 +116,6 @@ enum DriverBadgeChecks {
         expect(
             DriverBadge.familySymbol(forScheme: "mongodb"), "curlybraces",
             "nor is a document store")
-        expect(
-            DriverBadge.familySymbol(forScheme: "trino"),
-            DriverBadge.familySymbol(forScheme: "flightsql"),
-            "the two engines that own none of what they read share a shape")
-        expect(
-            DriverBadge.familySymbol(forScheme: "snowflake"), "cloud",
-            "and the warehouses share theirs")
     }
 
     // MARK: - Fixture

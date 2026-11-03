@@ -240,9 +240,9 @@ pub async fn filter_columns(
 ///
 /// `LIKE` needs text *and* a dialect that takes an `ESCAPE` clause. Both halves
 /// are load-bearing — `LIKE` against an integer is an error on PostgreSQL, and
-/// on ClickHouse there is no clause to make the user's own `%` mean a per cent
-/// with. This is the one place either fact reaches a popup, so a column that
-/// cannot be asked simply is not offered it.
+/// a database with no clause has no way to make the user's own `%` mean a per
+/// cent. Every dialect in this build has one, but this is the one place either
+/// fact reaches a popup, so a column that cannot be asked simply is not offered it.
 fn operators(dialect: &Dialect, data_type: &str) -> Vec<FilterOp> {
     let mut out = vec![
         FilterOp::Equals,

@@ -273,13 +273,12 @@ let imageStatement: String? =
 /// The same kind of flag as `--view-image` and, unlike it, one this process
 /// cannot fake: a nested column is not something a statement can encode into a
 /// literal the way a picture is hex. The value has to arrive as Arrow children,
-/// which means a connection to one of the three drivers that pass the server's
-/// own schema across — Flight SQL, BigQuery, Databricks. The statement is
-/// DuckDB's spelling because the project's Flight SQL subject is DuckDB behind
-/// the protocol (`docker-compose.yml`, `DATABASE_BACKEND: duckdb`), which is the
-/// one of the three that `make db-up-flightsql` puts up. Pointed at anything
-/// else it is a syntax error, and the editor says so where it says so for any
-/// other statement.
+/// which means a connection to a driver that passes the server's own schema
+/// across. No driver in this build does — they flatten nesting to text — so the
+/// flag draws nesting only once one is added. The statement uses
+/// list, struct and map literals that none of the six remaining drivers' SQL
+/// reads, so against them it is a syntax error and the editor says so where it
+/// says so for any other statement.
 let nestedStatement: String? =
     CommandLine.arguments.contains("--view-nested")
     ? "SELECT [1, 2, 3] AS a_list, {'qty': 2, 'unit': 'kg'} AS a_struct, "
@@ -3848,8 +3847,9 @@ func switchDatabaseWhenReady(model: AppModel, to name: String) {
 
     /// The switch, once the list of databases has the name in it.
     ///
-    /// The refresh is not padding: on DuckDB the only way a second database
-    /// exists is an `ATTACH` sent on this connection, so a capture that opens a
+    /// The refresh is not padding: on a database that can switch within a
+    /// session, a second database may only exist after an `ATTACH`-like statement
+    /// sent on this connection, so a capture that opens a
     /// file and attaches beside it — the one arrangement this flag is useful for
     /// — has a list read before the database it is aiming at was there. A person
     /// hits Refresh at that point, and so does this, once.

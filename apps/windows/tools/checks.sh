@@ -9,8 +9,8 @@
 # What it does not do is build the staticlib, and that is not an omission. rustc
 # finds the MSVC linker by itself, and putting MSVC on PATH first breaks it: Git
 # ships a coreutils `link` in `/usr/bin` that wins the lookup, and cargo then
-# dies inside `libduckdb-sys` with `/usr/bin/link: extra operand`, which reads
-# like a DuckDB problem. So cargo runs before the compiler environment exists,
+# dies inside a build script with `/usr/bin/link: extra operand`, which reads
+# like a crate problem. So cargo runs before the compiler environment exists,
 # in the caller, and by the time this runs both of its inputs are already there.
 #
 # Expects, in the working directory:
@@ -43,7 +43,7 @@ echo "system libraries:$libs"
 #
 # `-MD` because the list above ends in `/defaultlib:msvcrt`: that is the dynamic
 # CRT, and it is also what the MSVC side of `.linkedLibrary("c++")` turns out to
-# be — DuckDB's C++ arrives with the CRT rather than as a library of its own. cl
+# be — any C++ arrives with the CRT rather than as a library of its own. cl
 # defaults to `-MT`, the static one, and a program this small links anyway; a
 # real front end linking two CRTs is where the duplicate symbols start.
 #

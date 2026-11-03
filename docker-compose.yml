@@ -3,7 +3,7 @@
 # These were fourteen hand-written `docker run` lines in the Makefile, plus an
 # SSH server that was not written down anywhere at all. The arguments are the
 # same ones; what is new is that each container now has a budget. Left to themselves they size their caches and heaps from the host, and
-# on a 16GB machine an idle Cassandra had taken 8.6GB of it — so bringing up two
+# on a 16GB machine one idle JVM server had taken 8.6GB of it — so bringing up two
 # or three servers to run one test suite could put the machine into swap and get
 # something unrelated killed.
 #
@@ -113,6 +113,52 @@ services:
     cpus: 2
     logging: *logging
 
+  # SingleStore, read by the MySQL driver. Commented out: the image publishes
+  # linux/amd64 only (`docker pull` on arm64 answers "no matching manifest"), and it
+  # wants a SINGLESTORE_LICENSE key. Uncomment on an amd64 host with a licence.
+  #
+  # singlestore:
+  #   image: ${SINGLESTORE_IMAGE}
+  #   container_name: ${SINGLESTORE_CONTAINER}
+  #   profiles: [singlestore]
+  #   platform: linux/amd64
+  #   environment:
+  #     ROOT_PASSWORD: ${SINGLESTORE_PASSWORD}
+  #     SINGLESTORE_LICENSE: ${SINGLESTORE_LICENSE:-}
+  #   ports:
+  #     - "${SINGLESTORE_PORT}:3306"
+  #   mem_limit: 4g
+  #   cpus: 2
+  #   logging: *logging
+
+  elasticsearch:
+    image: ${ELASTIC_IMAGE}
+    container_name: ${ELASTIC_CONTAINER}
+    profiles: [elastic]
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "${ELASTIC_PORT}:9200"
+    mem_limit: 1g
+    cpus: 2
+    logging: *logging
+
+  etcd:
+    image: ${ETCD_IMAGE}
+    container_name: ${ETCD_CONTAINER}
+    profiles: [etcd]
+    command:
+      - etcd
+      - --advertise-client-urls=http://0.0.0.0:2379
+      - --listen-client-urls=http://0.0.0.0:2379
+    ports:
+      - "${ETCD_PORT}:2379"
+    mem_limit: 512m
+    cpus: 1
+    logging: *logging
+
   redis:
     image: ${REDIS_IMAGE}
     container_name: ${REDIS_CONTAINER}
@@ -123,46 +169,50 @@ services:
     cpus: 1
     logging: *logging
 
-  # The heap is set here rather than left to the image because Cassandra sizes
-  # it from what `free` reports, and inside a memory-limited container on Docker
-  # Desktop that is still the host's total. So it would compute a heap several
-  # times the size of its own cgroup and be killed reaching for it — the limit
-  # has to be told to the JVM as well as to the kernel.
-  cassandra:
-    image: ${CASSANDRA_IMAGE}
-    container_name: ${CASSANDRA_CONTAINER}
-    profiles: [cassandra]
-    environment:
-      MAX_HEAP_SIZE: 1G
-      HEAP_NEWSIZE: 200M
+  mqtt:
+    image: ${MQTT_IMAGE}
+    container_name: ${MQTT_CONTAINER}
+    profiles: [mqtt]
+    volumes:
+      - ./tools/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     ports:
-      - "${CASSANDRA_PORT}:9042"
-    mem_limit: 2g
-    cpus: 2
+      - "${MQTT_PORT}:1883"
+    mem_limit: 128m
+    cpus: 1
     logging: *logging
 
-  trino:
-    image: ${TRINO_IMAGE}
-    container_name: ${TRINO_CONTAINER}
-    profiles: [trino]
-    ports:
-      - "${TRINO_PORT}:8080"
-    mem_limit: 2g
-    cpus: 2
-    logging: *logging
-
-  flightsql:
-    image: ${FLIGHTSQL_IMAGE}
-    container_name: ${FLIGHTSQL_CONTAINER}
-    profiles: [flightsql]
+  kafka:
+    image: ${KAFKA_IMAGE}
+    container_name: ${KAFKA_CONTAINER}
+    profiles: [kafka]
     environment:
-      FLIGHT_PASSWORD: ${FLIGHTSQL_PASSWORD}
-      TLS_ENABLED: "0"
-      DATABASE_BACKEND: duckdb
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:${KAFKA_PORT},CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:${KAFKA_PORT}
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
     ports:
-      - "${FLIGHTSQL_PORT}:31337"
+      - "${KAFKA_PORT}:${KAFKA_PORT}"
     mem_limit: 1g
     cpus: 2
+    logging: *logging
+
+  nats:
+    image: ${NATS_IMAGE}
+    container_name: ${NATS_CONTAINER}
+    profiles: [nats]
+    command: ["-js"]
+    ports:
+      - "${NATS_PORT}:4222"
+    mem_limit: 128m
+    cpus: 1
     logging: *logging
 
   cockroach:
@@ -242,23 +292,6 @@ services:
     ports:
       - "${MSSQL_PORT}:1433"
     mem_limit: 3g
-    cpus: 2
-    logging: *logging
-
-  clickhouse:
-    image: ${CLICKHOUSE_IMAGE}
-    container_name: ${CLICKHOUSE_CONTAINER}
-    profiles: [clickhouse]
-    environment:
-      CLICKHOUSE_PASSWORD: test
-    ulimits:
-      nofile:
-        soft: 262144
-        hard: 262144
-    ports:
-      - "${CLICKHOUSE_PORT}:8123"
-      - "${CLICKHOUSE_NATIVE_PORT}:9000"
-    mem_limit: 2g
     cpus: 2
     logging: *logging
 

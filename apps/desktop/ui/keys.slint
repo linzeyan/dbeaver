@@ -1,0 +1,32 @@
+// Shortcut modifiers: what `@keys(...)` means on each platform (Slint 1.18.1).
+//
+// Finding, read from the sources rather than assumed:
+//
+//   i-slint-backend-winit-1.18.1/winitwindowadapter.rs (KeyboardInput):
+//     "Match Qt's behavior of mapping command to control and control to meta"
+//     `swap_cmd_ctrl = i_slint_core::is_apple_platform()` swaps the winit
+//     `Control` and `Super` keys before Slint sees them.
+//   i-slint-core-1.18.1/input.rs (impl Display for Keys):
+//     "Slint remaps modifiers on macOS: control → Command, meta → Control";
+//     `modifiers.control` renders as ⌘ and `modifiers.meta` as ⌃ on Apple
+//     platforms; elsewhere `control` is "Ctrl" and `meta` is "Win"/"Super".
+//
+// So in `@keys(...)`:
+//
+//                 macOS      Windows / Linux
+//   Control   ->    ⌘            Ctrl
+//   Meta      ->    ⌃            Win / Super
+//   Alt       ->    ⌥            Alt
+//
+// `Control` therefore gives ⌘ on macOS and Ctrl elsewhere — the modifier every
+// "primary" shortcut here uses (New Connection Tab, Close Tab, Structure /
+// Content / Query).
+//
+// The exception is "Next / Previous Connection", which the spec writes as ⌃⇥ and
+// ⌃⇧⇥ — the *physical* Control key on a Mac, as in every browser. That is
+// `Meta` on macOS and `Control` elsewhere, and a `@keys` literal cannot say both,
+// so app.slint picks between two literals on `Platform.os`.
+//
+// This file holds no code: Slint has no way to share a `keys` value between
+// files except through a global, and a global would hide the one-line literals
+// that the menu bar is meant to make readable.

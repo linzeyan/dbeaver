@@ -1,9 +1,9 @@
-//! Where the six databases disagree about what the text means.
+//! Where the four SQL databases disagree about what the text means.
 //!
-//! One table, six rows. The exit criterion this exists for is that dialect
+//! One table, four rows. The exit criterion this exists for is that dialect
 //! differences are table-driven and not branched through the lexer, and the
 //! test of that is mechanical: the lexer below reads fields of `Dialect` and
-//! never names a database. Adding a seventh is adding a row.
+//! never names a database. Adding a fifth is adding a row.
 //!
 //! The fields are only the differences that change where a token *ends*. A
 //! dialect that spells `SUBSTRING` differently is a parser's problem; a dialect
@@ -36,7 +36,7 @@ pub struct Dialect {
     pub bracket_identifiers: bool,
     /// A backslash escapes the character after it inside an ordinary `'…'`.
     ///
-    /// True for MySQL and ClickHouse. False for PostgreSQL, where
+    /// True for MySQL. False for PostgreSQL, where
     /// `standard_conforming_strings` has been on by default since 9.1, so
     /// `'a\'` is a complete string ending in a backslash — reading it the other
     /// way leaves the scanner one quote out of step for the rest of the buffer.
@@ -56,11 +56,11 @@ pub struct Dialect {
     pub hash_line_comments: bool,
     /// `/* /* */ */` is one comment rather than one and a half.
     ///
-    /// PostgreSQL, SQL Server and DuckDB nest; MySQL and SQLite do not. A
+    /// PostgreSQL and SQL Server nest; MySQL and SQLite do not. A
     /// scanner that stops at the first `*/` where the server does not leaves
     /// the tail of a commented-out block being read as SQL.
     pub nested_block_comments: bool,
-    /// `$tag$ … $tag$` is a string. PostgreSQL, and DuckDB after it.
+    /// `$tag$ … $tag$` is a string. PostgreSQL only.
     pub dollar_quoting: bool,
     /// What a placeholder looks like, for the highlighter to leave alone rather
     /// than paint as an identifier.
@@ -79,12 +79,12 @@ pub struct Dialect {
     /// defaults, written after `INSERT INTO <table>`.
     ///
     /// A dialect fact for the reason `row_limit` is one: the standard's `DEFAULT
-    /// VALUES` is what PostgreSQL, SQL Server, SQLite and DuckDB take, and MySQL
+    /// VALUES` is what PostgreSQL, SQL Server and SQLite take, and MySQL
     /// takes an empty pair of column and value lists instead. `None` says the
     /// database has no spelling at all, which is a different answer from not
-    /// having been filled in — ClickHouse's `INSERT` takes values or a `SELECT`
-    /// and has no form meaning "a row of every default". A caller that guessed
-    /// there would hand somebody a statement that does not run.
+    /// having been filled in. No dialect in this build says it today, and the
+    /// field stays an `Option` because a caller that guessed for a database
+    /// with no such form would hand somebody a statement that does not run.
     pub default_row: Option<&'static str>,
     /// How this database asks for a query plan, written in front of a statement.
     ///
@@ -99,12 +99,11 @@ pub struct Dialect {
     /// after the pattern as `ESCAPE '<this>'`.
     ///
     /// A dialect fact for the reason `explain_prefix` is one, and `None` carries
-    /// the same meaning it does: ClickHouse's `LIKE` escapes with a backslash of
-    /// its own accord and has no `ESCAPE` clause to be told so. That makes it a
-    /// database this build cannot write a wildcard-safe `LIKE` for, rather than a
-    /// row nobody filled in — and a caller that guessed would hand somebody
-    /// either a statement that does not run or, worse, one where the `%` they
-    /// typed quietly matched anything.
+    /// the same meaning it does: a database whose `LIKE` has no `ESCAPE` clause is
+    /// one this build cannot write a wildcard-safe `LIKE` for, rather than a row
+    /// nobody filled in — and a caller that guessed would hand somebody either a
+    /// statement that does not run or, worse, one where the `%` they typed
+    /// quietly matched anything. No dialect in this build says `None` today.
     pub like_escape: Option<&'static str>,
     /// What this dialect calls a keyword beyond [`keywords::COMMON`].
     pub(crate) extra_keywords: &'static [&'static str],
@@ -183,7 +182,7 @@ impl Dialect {
     ///
     /// The quote is doubled everywhere, which is the SQL standard's own escape.
     /// The backslash is doubled only where the dialect says a backslash escapes
-    /// — MySQL and ClickHouse — because on PostgreSQL, where it does not, a
+    /// — MySQL — because on PostgreSQL, where it does not, a
     /// doubled backslash is two backslashes and the value comes back changed.
     pub fn string_literal(&self, value: &str) -> String {
         let escaped = if self.backslash_escapes {
@@ -284,42 +283,8 @@ pub const SQLITE: Dialect = Dialect {
     ..BASE
 };
 
-pub const DUCKDB: Dialect = Dialect {
-    name: "duckdb",
-    string_prefixes: &['b', 'x'],
-    nested_block_comments: true,
-    dollar_quoting: true,
-    parameters: &[
-        Parameter::Question,
-        Parameter::DollarNumber,
-        Parameter::ColonName,
-    ],
-    extra_keywords: keywords::DUCKDB,
-    ..BASE
-};
-
-pub const CLICKHOUSE: Dialect = Dialect {
-    name: "clickhouse",
-    backtick_identifiers: true,
-    backslash_escapes: true,
-    hash_line_comments: true,
-    parameters: &[Parameter::Question],
-    // ClickHouse has no spelling for it. `INSERT INTO t` must be followed by
-    // `VALUES`, a `FORMAT`, or a `SELECT`, and none of those can be empty — so a
-    // row of pure defaults is a thing this database cannot be asked for, rather
-    // than a thing this table has not been told how to ask for.
-    default_row: None,
-    // No `ESCAPE` clause exists here. ClickHouse's `LIKE` reads `\%` as a literal
-    // per cent already, so the escaping half is free — it is being told so in SQL
-    // that this database has no grammar for, and a client that appended the
-    // standard clause anyway would fail at the server on every filter.
-    like_escape: None,
-    extra_keywords: keywords::CLICKHOUSE,
-    ..BASE
-};
-
 /// Every dialect this build knows, in the order a list of them should read.
-pub const ALL: &[&Dialect] = &[&POSTGRES, &MYSQL, &MSSQL, &SQLITE, &DUCKDB, &CLICKHOUSE];
+pub const ALL: &[&Dialect] = &[&POSTGRES, &MYSQL, &MSSQL, &SQLITE];
 
 /// The dialect a connection scheme is written in.
 ///
@@ -345,11 +310,10 @@ pub fn for_scheme(scheme: &str) -> &'static Dialect {
 pub fn of_scheme(scheme: &str) -> Option<&'static Dialect> {
     match scheme {
         "postgres" | "postgresql" => Some(&POSTGRES),
-        "mysql" => Some(&MYSQL),
+        // SingleStore speaks MySQL's wire protocol and its SQL.
+        "mysql" | "singlestore" => Some(&MYSQL),
         "sqlserver" => Some(&MSSQL),
         "sqlite" => Some(&SQLITE),
-        "duckdb" => Some(&DUCKDB),
-        "clickhouse" | "clickhouses" => Some(&CLICKHOUSE),
         _ => None,
     }
 }
@@ -379,6 +343,11 @@ mod tests {
                 dialect.name
             );
         }
+    }
+
+    #[test]
+    fn singlestore_is_written_in_mysql() {
+        assert_eq!(of_scheme("singlestore").map(|d| d.name), Some(MYSQL.name));
     }
 
     #[test]
@@ -425,8 +394,8 @@ mod tests {
     /// into a string literal, so an empty answer writes `ESCAPE ''` and a
     /// two-character one writes an escape that is not a character — both of which
     /// fail at the server rather than here, and only on the filters that use a
-    /// wildcard. ClickHouse is asserted by name so that a row left unfilled
-    /// cannot pass as the one database that genuinely has no clause.
+    /// wildcard. Every dialect here has a clause, so a `None` is a row somebody
+    /// left unfilled rather than a database that genuinely lacks one.
     #[test]
     fn every_dialect_that_takes_an_escape_clause_says_what_it_escapes_with() {
         for dialect in ALL {
@@ -437,9 +406,8 @@ mod tests {
                     "{} escapes with {escape:?}, which is not one character",
                     dialect.name
                 ),
-                None => assert_eq!(
-                    dialect.name, "clickhouse",
-                    "{} has no escape clause and is not the one database without one",
+                None => panic!(
+                    "{} has no escape clause; no database in this build lacks one",
                     dialect.name
                 ),
             }

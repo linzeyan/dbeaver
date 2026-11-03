@@ -1959,13 +1959,13 @@ fn forgetting_the_names_of_no_connection_is_not_a_crash() {
 
 #[test]
 fn a_completion_stops_at_the_cap_however_many_names_the_schema_has() {
-    // DuckDB in memory rather than the benchmark database: the cap is a property
-    // of this layer, not of any server, and a schema with more names than the cap
+    // SQLite in a scratch file rather than the benchmark database: the cap is a
+    // property of this layer, not of any server, and a schema with more names than the cap
     // is something to build rather than something to find.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
-    assert!(!handle.is_null(), "duckdb in memory must open");
+    assert!(!handle.is_null(), "the scratch SQLite database must open");
 
     for i in 0..1_100 {
         let sql = CString::new(format!("CREATE TABLE cap_{i:04}(id INTEGER)")).unwrap();
@@ -1991,26 +1991,29 @@ fn a_completion_stops_at_the_cap_however_many_names_the_schema_has() {
 #[test]
 fn a_field_the_driver_annotated_still_carries_its_annotation_across_the_abi() {
     // Two features rest on the C data interface exporting a *field's* metadata
-    // and not just its type: DuckDB records what a column rendered as text used
-    // to be, and MySQL records that a column was declared NOT NULL so the grid
-    // can tell a substituted NULL from a real one. Neither has any other way to
-    // say it, and if the export ever dropped it both would degrade silently —
-    // the schema would still describe every column, just without the one fact
-    // the front end was reading.
+    // and not just its type: every driver records what a column was declared
+    // as, and MySQL records that a column was declared NOT NULL so the grid can
+    // tell a substituted NULL from a real one. Neither has any other way to say
+    // it, and if the export ever dropped it both would degrade silently — the
+    // schema would still describe every column, just without the one fact the
+    // front end was reading.
     //
-    // DuckDB in memory because it is the driver that annotates without a server:
-    // a LIST has no Arrow type this layer renders, so it arrives as text under
-    // `duckdb.rendered_from`.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    // SQLite in a scratch file because it annotates without a server: a column
+    // read straight from a table carries its declaration, as written, under
+    // `dbclient.declared_type`. `VARCHAR(64)` is the value because it is not
+    // what the Arrow type would say — a driver that filled the key in from the
+    // Utf8 type would be caught.
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
-    assert!(!handle.is_null(), "duckdb in memory must open");
+    assert!(!handle.is_null(), "the scratch SQLite database must open");
+    ran(handle, "CREATE TABLE annotated (items VARCHAR(64))");
 
-    let sql = CString::new("SELECT [1, 2, 3] AS items").unwrap();
+    let sql = CString::new("SELECT items FROM annotated").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let mut err_position: c_int = 0;
     let query = unsafe { db_query(handle, sql.as_ptr(), 1000, &mut err, &mut err_position) };
-    assert!(!query.is_null(), "a list literal must be accepted");
+    assert!(!query.is_null(), "a select from the table must be accepted");
 
     let mut schema = FFI_ArrowSchema::empty();
     let mut err: *mut c_char = ptr::null_mut();
@@ -2021,7 +2024,7 @@ fn a_field_the_driver_annotated_still_carries_its_annotation_across_the_abi() {
         .metadata()
         .expect("the exported field's metadata must be readable");
     assert!(
-        metadata.contains_key("duckdb.rendered_from"),
+        metadata.get("dbclient.declared_type").map(String::as_str) == Some("VARCHAR(64)"),
         "the driver's annotation must survive the export: got {metadata:?}"
     );
 
@@ -2165,6 +2168,35 @@ fn complaint(err: &mut *mut c_char) -> String {
     unsafe { db_string_free(*err) };
     *err = ptr::null_mut();
     message
+}
+
+/// A fresh, empty SQLite database in a directory of its own, as a connection
+/// string. The directory is returned so the caller holds it: dropping it deletes
+/// the file, so it has to outlive the handle.
+///
+/// Files, not `:memory:`, because `SqliteSource::connect` takes a path, and two
+/// of these are two independent databases. The file is created empty first —
+/// zero bytes is a valid SQLite database, and the driver refuses a path that is
+/// not already a file rather than creating one.
+fn sqlite_scratch() -> (tempfile::TempDir, CString) {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let conn = sqlite_in(&dir, "a.db");
+    (dir, conn)
+}
+
+/// Two independent SQLite databases, `a.db` and `b.db`, in one scratch
+/// directory: a source and a target.
+fn sqlite_pair() -> (tempfile::TempDir, CString, CString) {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let src = sqlite_in(&dir, "a.db");
+    let tgt = sqlite_in(&dir, "b.db");
+    (dir, src, tgt)
+}
+
+fn sqlite_in(dir: &tempfile::TempDir, name: &str) -> CString {
+    let path = dir.path().join(name);
+    std::fs::write(&path, b"").expect("scratch database file");
+    CString::new(format!("sqlite://{}", path.display())).unwrap()
 }
 
 fn ran(handle: *mut dbffi::DbHandle, sql: &str) -> i64 {
@@ -3939,12 +3971,12 @@ fn an_export_writes_every_row_the_cursor_had_not_only_the_first_page() {
     // size here is smaller than the row count on purpose: an exporter that
     // wrote one batch and stopped would pass a single-page test and fail every
     // real export.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
-    assert!(!handle.is_null(), "duckdb in memory must open");
+    assert!(!handle.is_null(), "the scratch SQLite database must open");
 
-    let sql = CString::new("SELECT i AS n FROM range(2500) t(i)").unwrap();
+    let sql = CString::new("WITH RECURSIVE t(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM t WHERE i < 2499) SELECT i AS n FROM t").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let cursor = unsafe { db_cursor(handle, sql.as_ptr(), 100, &mut err, ptr::null_mut()) };
     assert!(!cursor.is_null(), "cursor must open");
@@ -3970,7 +4002,7 @@ fn an_export_names_a_format_it_cannot_write_rather_than_writing_something_else()
     // Guessing here would produce a file with the name the user asked for and
     // the contents of some other format, which is the one failure they cannot
     // see until whatever they feed it refuses to open it.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4008,7 +4040,7 @@ fn an_export_to_a_location_it_cannot_open_fails_before_it_runs_the_query() {
     // Reported from the create rather than from the first write, so a bad
     // destination costs nothing: the alternative is streaming a large result
     // out of the server to discover at the end that it had nowhere to go.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4055,12 +4087,12 @@ fn a_parquet_export_is_a_parquet_file_and_not_merely_a_file() {
     // A direct Arrow write is this phase's exit criterion, and every wrong
     // implementation of it still produces a file of a plausible size. The magic
     // is what a reader checks first, at both ends, so it is what this checks.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
 
-    let sql = CString::new("SELECT i AS n FROM range(300) t(i)").unwrap();
+    let sql = CString::new("WITH RECURSIVE t(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM t WHERE i < 299) SELECT i AS n FROM t").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let cursor = unsafe { db_cursor(handle, sql.as_ptr(), 64, &mut err, ptr::null_mut()) };
     assert!(!cursor.is_null());
@@ -4088,12 +4120,12 @@ fn a_row_limit_stops_the_export_where_it_was_told_to_and_not_at_a_batch_edge() {
     // so rounding it to the batch size writes a file whose row count is not the
     // one they agreed to. A batch size that does not divide the limit is the
     // only arrangement that catches that, which is why 64 and 250.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
 
-    let sql = CString::new("SELECT i AS n FROM range(5000) t(i)").unwrap();
+    let sql = CString::new("WITH RECURSIVE t(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM t WHERE i < 4999) SELECT i AS n FROM t").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let cursor = unsafe { db_cursor(handle, sql.as_ptr(), 64, &mut err, ptr::null_mut()) };
     assert!(!cursor.is_null());
@@ -4117,12 +4149,12 @@ fn a_limit_larger_than_the_result_is_not_an_error() {
     // The count the panel offers comes from the grid, and a result can end
     // before it — a browse that stopped early, a table that shrank. Refusing
     // there would fail an export that had already written everything there was.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
 
-    let sql = CString::new("SELECT i AS n FROM range(10) t(i)").unwrap();
+    let sql = CString::new("WITH RECURSIVE t(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM t WHERE i < 9) SELECT i AS n FROM t").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let cursor = unsafe { db_cursor(handle, sql.as_ptr(), 64, &mut err, ptr::null_mut()) };
     assert!(!cursor.is_null());
@@ -4138,9 +4170,10 @@ fn a_limit_larger_than_the_result_is_not_an_error() {
 #[test]
 fn a_sql_export_writes_statements_the_source_database_would_accept() {
     // The dialect comes from the connection and not from a guess, so this also
-    // proves the handle is being read: DuckDB quotes with double quotes, and a
-    // build that reached for a default would still produce a plausible file.
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    // proves the handle is being read: a handle with no dialect refuses, and one
+    // with the wrong dialect would still produce a plausible file, which is why
+    // the literal below is checked character for character.
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4171,25 +4204,24 @@ fn a_sql_export_writes_statements_the_source_database_would_accept() {
 
 #[test]
 fn a_transfer_puts_the_source_rows_in_the_target_table() {
-    // `duckdb://:memory:` opened twice is two independent databases, so this is
-    // a real database-to-database transfer with no server to start.
-    let src = CString::new("duckdb://:memory:").unwrap();
+    // Two SQLite files are two independent databases, so this is a real
+    // database-to-database transfer with no server to start.
+    let (_dir, src, tgt) = sqlite_pair();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_src = unsafe { db_connect(src.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_src.is_null());
 
-    let tgt = CString::new("duckdb://:memory:").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_tgt = unsafe { db_connect(tgt.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_tgt.is_null());
 
-    ran(handle_tgt, "CREATE TABLE people (id INTEGER, name VARCHAR)");
+    ran(handle_tgt, "CREATE TABLE people (id INTEGER, name TEXT)");
 
     // An apostrophe and a NULL, because those are the two values that reach the
     // target as something other than themselves when the rendering is wrong —
     // one ends its own literal, the other becomes an empty string.
     let sql = CString::new(
-        "SELECT * FROM (VALUES (1, 'alice'), (2, 'O''Brien'), (3, NULL)) AS t(id, name)",
+        "WITH t(id, name) AS (VALUES (1, 'alice'), (2, 'O''Brien'), (3, NULL)) SELECT * FROM t",
     )
     .unwrap();
     let mut err: *mut c_char = ptr::null_mut();
@@ -4249,16 +4281,15 @@ fn a_transfer_puts_the_source_rows_in_the_target_table() {
 /// already written are not taken back. The concurrent case is the same flag.
 #[test]
 fn a_stopped_transfer_leaves_what_it_had_already_written() {
-    let src = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, src, tgt) = sqlite_pair();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_src = unsafe { db_connect(src.as_ptr(), ptr::null(), 10, &mut err) };
-    let tgt = CString::new("duckdb://:memory:").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_tgt = unsafe { db_connect(tgt.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_src.is_null() && !handle_tgt.is_null());
     ran(handle_tgt, "CREATE TABLE people (id INTEGER)");
 
-    let sql = CString::new("SELECT * FROM (VALUES (1), (2), (3), (4)) AS t(id)").unwrap();
+    let sql = CString::new("WITH t(id) AS (VALUES (1), (2), (3), (4)) SELECT * FROM t").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let cursor = unsafe { db_cursor(handle_src, sql.as_ptr(), 1, &mut err, ptr::null_mut()) };
     let table = CString::new("people").unwrap();
@@ -4304,7 +4335,7 @@ fn a_stopped_transfer_leaves_what_it_had_already_written() {
 // A null cursor, a null target, and a null table each answer null and set err.
 #[test]
 fn a_transfer_without_a_cursor_says_so_instead_of_crashing() {
-    let tgt = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, tgt) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_tgt = unsafe { db_connect(tgt.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_tgt.is_null());
@@ -4321,7 +4352,7 @@ fn a_transfer_without_a_cursor_says_so_instead_of_crashing() {
 
 #[test]
 fn a_transfer_without_a_target_says_so_instead_of_crashing() {
-    let src = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, src) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_src = unsafe { db_connect(src.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_src.is_null());
@@ -4344,7 +4375,7 @@ fn a_transfer_without_a_target_says_so_instead_of_crashing() {
 
 #[test]
 fn a_transfer_without_a_table_name_says_so_instead_of_crashing() {
-    let src = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, src, tgt) = sqlite_pair();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_src = unsafe { db_connect(src.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_src.is_null());
@@ -4354,7 +4385,6 @@ fn a_transfer_without_a_table_name_says_so_instead_of_crashing() {
     let cursor = unsafe { db_cursor(handle_src, sql.as_ptr(), 64, &mut err, ptr::null_mut()) };
     assert!(!cursor.is_null());
 
-    let tgt = CString::new("duckdb://:memory:").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_tgt = unsafe { db_connect(tgt.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_tgt.is_null());
@@ -4373,7 +4403,7 @@ fn a_transfer_without_a_table_name_says_so_instead_of_crashing() {
 // the INSERT is refused by the server.
 #[test]
 fn a_transfer_into_a_table_that_is_not_there_reports_the_servers_refusal() {
-    let src = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, src, tgt) = sqlite_pair();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_src = unsafe { db_connect(src.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_src.is_null());
@@ -4383,7 +4413,6 @@ fn a_transfer_into_a_table_that_is_not_there_reports_the_servers_refusal() {
     let cursor = unsafe { db_cursor(handle_src, sql.as_ptr(), 64, &mut err, ptr::null_mut()) };
     assert!(!cursor.is_null());
 
-    let tgt = CString::new("duckdb://:memory:").unwrap();
     let mut err: *mut c_char = ptr::null_mut();
     let handle_tgt = unsafe { db_connect(tgt.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle_tgt.is_null());
@@ -4427,7 +4456,7 @@ fn a_transfer_into_a_table_that_is_not_there_reports_the_servers_refusal() {
 /// file — those differ the moment a statement is refused.
 #[test]
 fn a_csv_files_rows_arrive_in_the_table_it_was_imported_into() {
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4436,7 +4465,7 @@ fn a_csv_files_rows_arrive_in_the_table_it_was_imported_into() {
     std::fs::write(&path, "id,name\n1,alice\n2,O'Brien\n3,\n").expect("write csv");
 
     let table = CString::new("people").unwrap();
-    ran(handle, "CREATE TABLE people (id INTEGER, name VARCHAR)");
+    ran(handle, "CREATE TABLE people (id INTEGER, name TEXT)");
 
     let format = CString::new("csv").unwrap();
     let path_c = CString::new(path.to_str().unwrap()).unwrap();
@@ -4499,7 +4528,7 @@ fn a_csv_files_rows_arrive_in_the_table_it_was_imported_into() {
 /// pass this test by finishing before the cancel could matter.
 #[test]
 fn an_import_stopped_between_batches_keeps_what_had_already_arrived() {
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4572,7 +4601,7 @@ fn an_import_stopped_between_batches_keeps_what_had_already_arrived() {
 /// would be a window reporting progress against a file that is not there.
 #[test]
 fn an_import_that_cannot_start_says_so_instead_of_handing_back_a_handle() {
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4678,7 +4707,7 @@ fn an_import_that_cannot_start_says_so_instead_of_handing_back_a_handle() {
 /// lands. A test of only the mapping would pass on a build that ignored it.
 #[test]
 fn a_mapping_decides_which_column_of_the_file_goes_where() {
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4688,7 +4717,7 @@ fn a_mapping_decides_which_column_of_the_file_goes_where() {
     let path_c = CString::new(path.to_str().unwrap()).unwrap();
     let format = CString::new("csv").unwrap();
     let table = CString::new("people").unwrap();
-    ran(handle, "CREATE TABLE people (id INTEGER, name VARCHAR)");
+    ran(handle, "CREATE TABLE people (id INTEGER, name TEXT)");
 
     // What the panel draws its rows from.
     let mut err: *mut c_char = ptr::null_mut();
@@ -4776,7 +4805,7 @@ fn a_mapping_decides_which_column_of_the_file_goes_where() {
 /// a missing value rather than as text.
 #[test]
 fn a_table_made_from_a_file_is_a_table_that_file_reads_into() {
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());
@@ -4813,12 +4842,12 @@ fn a_table_made_from_a_file_is_a_table_that_file_reads_into() {
     assert_eq!(
         statement,
         "CREATE TABLE landed (
-    id BIGINT,
-    note VARCHAR,
-    seen_at TIMESTAMP,
-    ratio DOUBLE
+    id INTEGER,
+    note TEXT,
+    seen_at TEXT,
+    ratio REAL
 );",
-        "the four kinds a delimited file can be read as, in DuckDB's words"
+        "the four kinds a delimited file can be read as, in SQLite's words"
     );
 
     ran(handle, &statement);
@@ -4844,7 +4873,7 @@ fn a_table_made_from_a_file_is_a_table_that_file_reads_into() {
     assert_eq!(
         ran(
             handle,
-            "SELECT id FROM landed              WHERE id = 1 AND note = 'hello' AND ratio = 2.5              AND seen_at = TIMESTAMP '2026-08-24 09:08:19'"
+            "SELECT id FROM landed              WHERE id = 1 AND note = 'hello' AND ratio = 2.5              AND seen_at = '2026-08-24 09:08:19'"
         ),
         1,
         "every value landed in a column of the right type"
@@ -4869,7 +4898,7 @@ fn a_table_made_from_a_file_is_a_table_that_file_reads_into() {
 /// was null every time.
 #[test]
 fn a_table_cannot_be_written_for_a_null_anything() {
-    let conn_str = CString::new("duckdb://:memory:").unwrap();
+    let (_dir, conn_str) = sqlite_scratch();
     let mut err: *mut c_char = ptr::null_mut();
     let handle = unsafe { db_connect(conn_str.as_ptr(), ptr::null(), 10, &mut err) };
     assert!(!handle.is_null());

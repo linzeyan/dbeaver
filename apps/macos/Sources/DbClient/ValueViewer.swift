@@ -60,8 +60,7 @@ enum ValueRendering {
 
     /// Whether a declared type is one whose values are JSON.
     ///
-    /// `json` and `jsonb` are PostgreSQL's, and MySQL, ClickHouse and DuckDB all
-    /// spell theirs `json` too. Every one of them is a SQL type a column was
+    /// `json` and `jsonb` are PostgreSQL's, and MySQL spells its own `json` too. Every one of them is a SQL type a column was
     /// declared with, which is what makes a name safe to match on here.
     ///
     /// MongoDB is deliberately not in this list, though it once was under the
@@ -69,8 +68,8 @@ enum ValueRendering {
     /// `shape.rs` puts it there for every nested column — and the case above
     /// reads that before this one is reached, so a document was never being
     /// recognised by its name in practice. Matching MongoDB's names here would
-    /// now mean matching `object` and `array`, and `array` is a word DuckDB
-    /// already uses for a column whose text is not JSON.
+    /// now mean matching `object` and `array`, and `array` is a word other engines
+    /// already use for a column whose text is not JSON.
     ///
     /// The list is of types, never of what a value looks like. A `text` column
     /// holding `{}` is text, and the day one holds something that is nearly JSON

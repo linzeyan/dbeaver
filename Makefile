@@ -104,29 +104,26 @@ PG_CONN := postgres://bench:bench@127.0.0.1:$(PG_PORT)/bench
 # those started running their tests out of a prebuilt archive. Left as it was,
 # `db-up-mssql`'s readiness loop alone spent ten minutes compiling this before
 # the first connection attempt.
-DBCHECK ?= cargo run -q -p dbffi --bin dbcheck --
+DBCHECK ?= cargo run -q -p dbengine --bin dbcheck --
 DBCHECK_TIMEOUT := 10
 
 # One URL per server, beside the port it is built from. Written here rather than
 # in each target so that the address a gate checks and the address the tests use
 # have one place to disagree, and so moving a port moves both.
 #
-# These are the strings the registry parses, which are not always the strings the
-# drivers' own tests pass: ClickHouse and Trino are reached as `clickhouse://`
-# and `trino://` here and rewritten to HTTP inside the registry, while those
-# tests build their sources directly and hand them `http://`.
+# These are the strings the registry parses.
 PG_URL         := $(PG_CONN)
 PGTLS_URL      := postgres://bench:bench@127.0.0.1:$(PGTLS_PORT)/bench?sslmode=require
 MONGO_URL      := mongodb://127.0.0.1:$(MONGO_PORT)
 REDIS_URL      := redis://127.0.0.1:$(REDIS_PORT)/0
-CASSANDRA_URL  := cassandra://127.0.0.1:$(CASSANDRA_PORT)
+MQTT_URL       := mqtt://127.0.0.1:$(MQTT_PORT)
+KAFKA_URL      := kafka://127.0.0.1:$(KAFKA_PORT)
+NATS_URL       := nats://127.0.0.1:$(NATS_PORT)
 # The password is percent-encoded because it holds a `!`; which database it
 # names is explained where it is checked. Here rather than written out at each
 # use, now that starting this server and checking it both need it: two copies of
 # a login string are two places for it to drift.
 MSSQL_URL      := sqlserver://sa:Str0ng%21Passw0rd@127.0.0.1:$(MSSQL_PORT)/master?TrustServerCertificate=true
-TRINO_URL      := trino://127.0.0.1:$(TRINO_PORT)
-FLIGHTSQL_URL  := flightsql://flight_username:$(FLIGHTSQL_PASSWORD)@127.0.0.1:$(FLIGHTSQL_PORT)/
 
 TOOLS := tools
 BASELINE := $(TOOLS)/baseline
@@ -214,10 +211,10 @@ test: ## Unit tests (no database required)
 #
 # `cargo nextest` rather than `cargo test`, for one property `cargo test` does
 # not have: it can compile the test binaries once and hand them around. CI
-# builds an archive in its gate job and the ten container jobs run out of that,
+# builds an archive in its gate job and the six container jobs run out of that,
 # instead of each of them repeating the same twenty minutes of compilation —
 # which, measured, was most of what those jobs were doing. Redis, whose
-# container is ready in a second, took the same twenty-one minutes as Cassandra.
+# container is ready in a second, still spent twenty-one minutes compiling.
 #
 # One command either way. A developer's shell sets no UNPACKED and nextest
 # builds from source, as `cargo test` did; CI unpacks the archive once per job
@@ -285,7 +282,7 @@ test-unpack: ## Unpack a test archive once: make test-unpack UNPACKED=dir [ARCHI
 # under a minute to become ready, and about as much memory as MySQL. Its image is
 # five gigabytes, which is a download to do once rather than a cost per run.
 .PHONY: test-integration
-test-integration: db-check db-check-compatible db-check-mongo db-check-clickhouse db-check-mysql db-check-mssql db-check-tidb db-check-starrocks db-check-redis db-check-cassandra db-check-trino db-check-flightsql ## Tests requiring a database server
+test-integration: db-check db-check-compatible db-check-mongo db-check-mysql db-check-mssql db-check-tidb db-check-starrocks db-check-redis ## Tests requiring a database server
 	$(NEXTEST) --run-ignored=only
 
 # The same suite, split by which server has to be up. CI runs these as separate
@@ -312,7 +309,8 @@ test-integration: db-check db-check-compatible db-check-mongo db-check-clickhous
 # connections.
 #
 # The exclusions are not tidiness. `package(=dbffi)` sweeps every target in that
-# package, and three of its tests open a connection through an SSH server — one
+# package (and `package(=dbengine)` holds the two registry tests that open a
+# connection through a bastion or straight to PostgreSQL), and three of its tests open a connection through an SSH server — one
 # this target has no reason to start, and one `test-tunnel` does start.
 #
 # Listed one by one, having been tried as a filter on `bastion` in between. That
@@ -349,27 +347,21 @@ POSTGRES_ELSEWHERE = \
 .PHONY: test-postgres
 test-postgres: db-check db-check-compatible db-check-pgtls ## Integration tests behind PostgreSQL and the servers read through its driver
 	$(NEXTEST) --run-ignored=only \
-		-E '(package(=driver-postgres) + package(=dbffi) + package(=dbtransfer)) $(POSTGRES_ELSEWHERE)'
+		-E '(package(=driver-postgres) + package(=dbffi) + package(=dbengine) + package(=dbtransfer)) $(POSTGRES_ELSEWHERE)'
 	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbddl::postgres)'
 	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and (test(=postgres_satisfies_the_contract) + test(=cockroachdb_reads_and_writes_through_the_postgres_driver) + test(=greptimedb_reads_data_through_the_postgres_driver))'
 
 .PHONY: test-mysql
-test-mysql: db-check-mysql db-check-tidb db-check-starrocks ## Integration tests behind MySQL and the servers read through its driver
+test-mysql: db-check-mysql db-check-tidb db-check-starrocks db-check-singlestore ## Integration tests behind MySQL and the servers read through its driver
 	$(NEXTEST) --run-ignored=only -E 'package(=driver-mysql)'
 	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbddl::mysql)'
-	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and (test(=mysql_satisfies_the_contract) + test(=tidb_reads_and_writes_through_the_mysql_driver) + test(=starrocks_reads_and_writes_through_the_mysql_driver))'
+	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and (test(=mysql_satisfies_the_contract) + test(=tidb_reads_and_writes_through_the_mysql_driver) + test(=starrocks_reads_and_writes_through_the_mysql_driver) + test(=singlestore_reads_and_writes_through_the_mysql_driver))'
 
 .PHONY: test-mssql
 test-mssql: db-check-mssql ## Integration tests behind SQL Server
 	$(NEXTEST) --run-ignored=only -E 'package(=driver-mssql)'
 	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbddl::mssql)'
 	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and test(=mssql_satisfies_the_contract)'
-
-.PHONY: test-clickhouse
-test-clickhouse: db-check-clickhouse ## Integration tests behind ClickHouse
-	$(NEXTEST) --run-ignored=only -E 'package(=driver-clickhouse)'
-	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbddl::clickhouse)'
-	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and test(=clickhouse_satisfies_the_contract)'
 
 .PHONY: test-mongodb
 test-mongodb: db-check-mongo ## Integration tests behind MongoDB
@@ -379,6 +371,18 @@ test-mongodb: db-check-mongo ## Integration tests behind MongoDB
 # No `dbddl` line: Redis has no DDL to generate. Its container is the cheapest
 # of the lot, so this job is the one to add a second small server to if another
 # ever needs a home.
+.PHONY: test-mqtt
+test-mqtt: db-check-mqtt ## Integration tests behind the MQTT broker
+	MQTT_PORT=$(MQTT_PORT) $(NEXTEST) --run-ignored=only -E 'package(=driver-mqtt)'
+
+.PHONY: test-kafka
+test-kafka: db-check-kafka ## Integration tests behind Kafka
+	KAFKA_PORT=$(KAFKA_PORT) $(NEXTEST) --run-ignored=only -E 'package(=driver-kafka)'
+
+.PHONY: test-nats
+test-nats: db-check-nats ## Integration tests behind NATS (with JetStream)
+	NATS_PORT=$(NATS_PORT) $(NEXTEST) --run-ignored=only -E 'package(=driver-nats)'
+
 .PHONY: test-redis
 test-redis: db-check-redis ## Integration tests behind Redis
 	$(NEXTEST) --run-ignored=only -E 'package(=driver-redis)'
@@ -386,26 +390,6 @@ test-redis: db-check-redis ## Integration tests behind Redis
 	# The FFI's only connection without a dialect, which is the one that shows
 	# db_edit_sql_json taking its other branch.
 	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbffi::conformance) and test(=a_connection_with_no_dialect_still_edits_rows_where_its_driver_writes_them)'
-
-# Slowest container of the lot to become ready — a minute or so before it will
-# answer — which is why it is its own job rather than a passenger on another.
-.PHONY: test-cassandra
-test-cassandra: db-check-cassandra ## Integration tests behind Cassandra
-	$(NEXTEST) --run-ignored=only -E 'package(=driver-cassandra)'
-	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and test(=cassandra_satisfies_the_contract)'
-
-# The driver's own suite and the contract subject seed different schemas of the
-# `memory` catalog, so the two halves of this target do not collide when
-# `make test-integration` runs them at once.
-.PHONY: test-trino
-test-trino: db-check-trino ## Integration tests behind Trino
-	$(NEXTEST) --run-ignored=only -E 'package(=driver-trino)'
-	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and test(=trino_satisfies_the_contract)'
-
-.PHONY: test-flightsql
-test-flightsql: db-check-flightsql ## Integration tests behind Arrow Flight SQL
-	$(NEXTEST) --run-ignored=only -E 'package(=driver-flightsql)'
-	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and test(=flightsql_satisfies_the_contract)'
 
 # The SQL statement splitter's checks live behind a flag on the app binary
 # rather than in a test target: Package.swift declares one executable target and
@@ -559,11 +543,57 @@ test-import: release db-check ## Read a large file into a table, then stop one p
 # SQLite file the script writes, which is also what keeps a credential store
 # out of the middle of a check about the wire.
 .PHONY: test-mcp
-test-mcp: release ## Talk to the MCP server over a real socket
+test-mcp: ## Talk to the MCP server over a real socket (Slint app)
+	cargo build -q -p dbclient-desktop
+	bash $(TOOLS)/mcp-smoke.sh ./target/debug/dbclient $(or $(PORT),8791)
+
+.PHONY: test-mcp-swift
+test-mcp-swift: release ## Talk to the MCP server over a real socket (Swift app; until Phase 25)
 	bash $(TOOLS)/mcp-smoke.sh ./$(APP_BIN) $(or $(PORT),8791)
 
 .PHONY: test-all
 test-all: test test-integration test-swift ffi-check test-plan test-preferences test-history test-sessions test-transfer test-import test-mcp ## Every test
+
+##@ Desktop
+
+.PHONY: desktop
+desktop: ## Debug build of the Slint app
+	cargo build -p dbclient-desktop
+
+.PHONY: desktop-release
+desktop-release: ## Release build of the Slint app (target/release/dbclient)
+	cargo build --release -p dbclient-desktop
+
+.PHONY: desktop-package
+desktop-package: desktop-release ## Bundle + code-sign dist/DbClient.app from the Slint binary (ad-hoc; CODESIGN_IDENTITY=... for Developer ID)
+	bash apps/desktop/scripts/package.sh
+
+.PHONY: desktop-run-app
+desktop-run-app: desktop-package ## Build, bundle and launch dist/DbClient.app (Slint)
+	open dist/DbClient.app
+
+.PHONY: desktop-run
+desktop-run: ## Launch the Slint app
+	cargo run -p dbclient-desktop
+
+# Not part of `check`: CI's Linux runners have no display to open a window on.
+.PHONY: desktop-smoke
+desktop-smoke: ## Open the Slint window (fresh: no session restore), close it after 1.5 s, fail on panic
+	cargo run -q -p dbclient-desktop -- --smoke --fresh
+
+# Connects, loads the databases, the schemas and the first schema's relations the way the
+# sidebar does, with no window, and prints `schemas=<n> relations=<n>`. `db-check` first, so
+# a database that is not up fails as that and not as a refused connection from the probe.
+.PHONY: desktop-probe-nav
+desktop-probe-nav: db-check ## Load the navigator tree headless from $(PG_CONN) and print the counts
+	cargo run -q -p dbclient-desktop -- --probe-navigator "$(PG_CONN)"
+
+# Software renderer, no window and no display: safe on CI and under test runs.
+# SHOT is the output path; SHOT_ARGS adds `--size WxH` and/or `--appearance light|dark`.
+SHOT ?= target/desktop-shot.png
+.PHONY: desktop-shot
+desktop-shot: ## Render the Slint window off-screen to $(SHOT) (PNG)
+	cargo run -q -p dbclient-desktop -- --screenshot $(SHOT) $(SHOT_ARGS)
 
 ##@ Quality
 
@@ -652,7 +682,7 @@ test-tunnel: db-up-ssh db-up ## Run the SSH tunnel tests against that container
 # this process was started under. Left alone, that is the developer's own — and
 # their agent's keys are ones this fixture's server has never been told about,
 # so the check would fail on a machine where everything works.
-	SSH_AUTH_SOCK=$(SSH_AGENT_SOCK) $(NEXTEST) --run-ignored=all -E 'package(=dbffi) and kind(lib)'
+	SSH_AUTH_SOCK=$(SSH_AGENT_SOCK) $(NEXTEST) --run-ignored=all -E '(package(=dbffi) + package(=dbengine)) and kind(lib)'
 
 .PHONY: db-up-mongo
 db-up-mongo: ## Start the MongoDB test container
@@ -668,6 +698,48 @@ db-up-mongo: ## Start the MongoDB test container
 .PHONY: db-down-mongo
 db-down-mongo: ## Stop and remove the MongoDB test container
 	-docker rm -f $(MONGO_CONTAINER)
+
+.PHONY: db-up-mqtt
+db-up-mqtt: ## Start the Mosquitto (MQTT) test container
+	@docker compose up -d mqtt
+	@$(DBCHECK) "$(MQTT_URL)" 30
+
+.PHONY: db-down-mqtt
+db-down-mqtt: ## Stop and remove the MQTT container
+	-docker rm -f $(MQTT_CONTAINER)
+
+.PHONY: db-up-kafka
+db-up-kafka: ## Start the Kafka (KRaft, single node) test container
+	@docker compose up -d kafka
+	@$(DBCHECK) "$(KAFKA_URL)" 90
+
+.PHONY: db-down-kafka
+db-down-kafka: ## Stop and remove the Kafka container
+	-docker rm -f $(KAFKA_CONTAINER)
+
+.PHONY: db-check-kafka
+db-check-kafka: ## Fail unless the Kafka test container is reachable
+	@$(DBCHECK) "$(KAFKA_URL)" $(DBCHECK_TIMEOUT) \
+		|| { echo "kafka not running; run 'make db-up-kafka'"; exit 1; }
+
+.PHONY: db-up-nats
+db-up-nats: ## Start the NATS (JetStream) test container
+	@docker compose up -d nats
+	@$(DBCHECK) "$(NATS_URL)" 30
+
+.PHONY: db-down-nats
+db-down-nats: ## Stop and remove the NATS container
+	-docker rm -f $(NATS_CONTAINER)
+
+.PHONY: db-check-nats
+db-check-nats: ## Fail unless the NATS test container is reachable
+	@$(DBCHECK) "$(NATS_URL)" $(DBCHECK_TIMEOUT) \
+		|| { echo "nats not running; run 'make db-up-nats'"; exit 1; }
+
+.PHONY: db-check-mqtt
+db-check-mqtt: ## Fail unless the MQTT test container is reachable
+	@$(DBCHECK) "$(MQTT_URL)" $(DBCHECK_TIMEOUT) \
+		|| { echo "mqtt not running; run 'make db-up-mqtt'"; exit 1; }
 
 .PHONY: db-up-redis
 db-up-redis: ## Start the Redis test container
@@ -690,80 +762,6 @@ db-check-redis: ## Fail unless the Redis test container is reachable
 		>/dev/null 2>&1 \
 		|| { echo "redis not running; run 'make db-up-redis'"; exit 1; }
 	@$(DBCHECK) "$(REDIS_URL)" $(DBCHECK_TIMEOUT)
-
-.PHONY: db-up-cassandra
-db-up-cassandra: ## Start the Cassandra test container
-	@docker compose up -d cassandra
-	@echo "waiting for cassandra (this takes a while)..."
-	@for i in $$(seq 1 120); do \
-		docker exec $(CASSANDRA_CONTAINER) cqlsh -e "describe keyspaces" \
-			>/dev/null 2>&1 && break; \
-		sleep 2; \
-	done
-	@docker exec $(CASSANDRA_CONTAINER) cqlsh -e "describe keyspaces"
-
-.PHONY: db-down-cassandra
-db-down-cassandra: ## Stop and remove the Cassandra test container
-	-docker rm -f $(CASSANDRA_CONTAINER)
-
-.PHONY: db-check-cassandra
-db-check-cassandra: ## Fail unless the Cassandra test container is reachable
-	@docker exec $(CASSANDRA_CONTAINER) cqlsh -e "describe keyspaces" \
-		>/dev/null 2>&1 \
-		|| { echo "cassandra not running; run 'make db-up-cassandra'"; exit 1; }
-	@$(DBCHECK) "$(CASSANDRA_URL)" $(DBCHECK_TIMEOUT)
-
-# Readiness is asked over HTTP rather than through a client in the image,
-# because the thing being waited for is the coordinator answering requests —
-# which is what the driver does and what `/v1/info` reports with `starting`.
-.PHONY: db-up-trino
-db-up-trino: ## Start the Trino test container
-	@docker compose up -d trino
-	@echo "waiting for trino..."
-	@for i in $$(seq 1 120); do \
-		curl -sf http://127.0.0.1:$(TRINO_PORT)/v1/info \
-			| grep -q '"starting":false' && break; \
-		sleep 2; \
-	done
-	@curl -sf http://127.0.0.1:$(TRINO_PORT)/v1/info
-
-.PHONY: db-down-trino
-db-down-trino: ## Stop and remove the Trino test container
-	-docker rm -f $(TRINO_CONTAINER)
-
-.PHONY: db-check-trino
-db-check-trino: ## Fail unless the Trino test container is reachable
-	@curl -sf http://127.0.0.1:$(TRINO_PORT)/v1/info | grep -q '"starting":false' \
-		|| { echo "trino not running; run 'make db-up-trino'"; exit 1; }
-	@$(DBCHECK) "$(TRINO_URL)" $(DBCHECK_TIMEOUT)
-
-.PHONY: db-up-flightsql
-db-up-flightsql: ## Start the Arrow Flight SQL test container
-	@docker compose up -d flightsql
-	@echo "waiting for flight sql..."
-	@for i in $$(seq 1 60); do \
-		docker exec $(FLIGHTSQL_CONTAINER) flight_sql_client --command Execute \
-			--query 'SELECT 1' --username flight_username \
-			--password $(FLIGHTSQL_PASSWORD) --host localhost --port 31337 \
-			>/dev/null 2>&1 && break; \
-		sleep 2; \
-	done
-	@docker exec $(FLIGHTSQL_CONTAINER) flight_sql_client --command Execute \
-		--query 'SELECT count(*) FROM lineitem' --username flight_username \
-		--password $(FLIGHTSQL_PASSWORD) --host localhost --port 31337
-
-.PHONY: db-down-flightsql
-db-down-flightsql: ## Stop and remove the Arrow Flight SQL test container
-	-docker rm -f $(FLIGHTSQL_CONTAINER)
-
-.PHONY: db-check-flightsql
-db-check-flightsql: ## Fail unless the Arrow Flight SQL test container is reachable
-	@docker exec $(FLIGHTSQL_CONTAINER) flight_sql_client --command Execute \
-		--query 'SELECT 1' --username flight_username \
-		--password $(FLIGHTSQL_PASSWORD) --host localhost --port 31337 \
-		>/dev/null 2>&1 \
-		|| { echo "flight sql not running; run 'make db-up-flightsql'"; exit 1; }
-	@$(DBCHECK) "$(FLIGHTSQL_URL)" $(DBCHECK_TIMEOUT)
 
 .PHONY: db-up-compatible
 db-up-compatible: ## Start the PostgreSQL-compatible databases (CockroachDB, GreptimeDB)
@@ -867,6 +865,45 @@ db-check-starrocks: ## Fail unless the StarRocks test container is reachable
 		|| { echo "starrocks not running; run 'make db-up-starrocks'"; exit 1; }
 	@$(DBCHECK) "mysql://root@127.0.0.1:$(STARROCKS_PORT)/" $(DBCHECK_TIMEOUT)
 
+.PHONY: db-up-singlestore
+db-up-singlestore: ## Start the SingleStore test container (service is commented out in docker-compose.yml)
+	@docker compose up -d singlestore
+	@echo "waiting for singlestore..."
+	@for i in $$(seq 1 120); do \
+		nc -z 127.0.0.1 $(SINGLESTORE_PORT) >/dev/null 2>&1 && break; \
+		sleep 2; \
+	done
+
+.PHONY: db-check-singlestore
+db-check-singlestore: ## Fail unless the SingleStore test container is reachable
+	@nc -z 127.0.0.1 $(SINGLESTORE_PORT) >/dev/null 2>&1 \
+		|| { echo "singlestore not running; run 'make db-up-singlestore'"; exit 1; }
+	@$(DBCHECK) "singlestore://root:$(SINGLESTORE_PASSWORD)@127.0.0.1:$(SINGLESTORE_PORT)/" $(DBCHECK_TIMEOUT)
+
+.PHONY: db-up-elastic
+db-up-elastic: ## Start the Elasticsearch test container
+	@docker compose up -d elasticsearch
+	@echo "waiting for elasticsearch..."
+	@for i in $$(seq 1 90); do \
+		curl -fs http://127.0.0.1:$(ELASTIC_PORT)/_cluster/health?wait_for_status=yellow\&timeout=1s >/dev/null 2>&1 && break; \
+		sleep 2; \
+	done
+
+.PHONY: db-down-elastic
+db-down-elastic: ## Stop and remove the Elasticsearch test container
+	-docker rm -f $(ELASTIC_CONTAINER)
+
+.PHONY: db-check-elastic
+db-check-elastic: ## Fail unless the Elasticsearch test container is reachable
+	@curl -fs http://127.0.0.1:$(ELASTIC_PORT)/ >/dev/null 2>&1 \
+		|| { echo "elasticsearch not running; run 'make db-up-elastic'"; exit 1; }
+	@$(DBCHECK) "elasticsearch://127.0.0.1:$(ELASTIC_PORT)/" $(DBCHECK_TIMEOUT)
+
+.PHONY: test-elastic
+test-elastic: db-check-elastic ## Integration tests behind Elasticsearch
+	$(NEXTEST) --run-ignored=only -E 'package(=driver-elasticsearch) + package(=dbhttp)'
+	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and test(=elasticsearch_satisfies_the_contract)'
+
 .PHONY: db-up-mysql
 db-up-mysql: ## Start the MySQL test container
 	@docker compose up -d mysql
@@ -922,34 +959,6 @@ db-check-mssql: ## Fail unless the SQL Server test container is reachable
 # see the note on `db-check-mysql`. Reaching for it on a fresh container did not
 # even fail clearly — the missing database surfaced as a TDS read error.
 	@$(DBCHECK) "$(MSSQL_URL)" $(DBCHECK_TIMEOUT)
-
-# Alone among these targets this one only starts a server, because ClickHouse's
-# HTTP interface refuses a body holding more than one statement. seed.sql can
-# only be applied a statement per request, which is what the integration test
-# already does with it.
-.PHONY: db-up-clickhouse
-db-up-clickhouse: ## Start the ClickHouse test container
-	@docker compose up -d clickhouse
-	@echo "waiting for clickhouse..."
-	@for i in $$(seq 1 60); do \
-		curl -sf "http://default:test@127.0.0.1:$(CLICKHOUSE_PORT)/?query=SELECT+1" \
-			>/dev/null 2>&1 && break; \
-		sleep 1; \
-	done
-	@curl -sf "http://default:test@127.0.0.1:$(CLICKHOUSE_PORT)/?query=SELECT+1" \
-		|| { echo "$(CLICKHOUSE_CONTAINER) never answered; see 'docker logs $(CLICKHOUSE_CONTAINER)'"; exit 1; }
-
-.PHONY: db-down-clickhouse
-db-down-clickhouse: ## Stop and remove the ClickHouse test container
-	-docker rm -f $(CLICKHOUSE_CONTAINER)
-
-.PHONY: db-check-clickhouse
-db-check-clickhouse: ## Fail unless the ClickHouse test container is reachable
-	@curl -sf "http://default:test@127.0.0.1:$(CLICKHOUSE_PORT)/?query=SELECT+1" >/dev/null 2>&1 \
-		|| { echo "clickhouse not running; run 'make db-up-clickhouse'"; exit 1; }
-# `default` rather than `bench`, which the seed script creates: see the note on
-# `db-check-mysql` for why a readiness gate must not also ask for a fixture.
-	@$(DBCHECK) "clickhouse://default:test@127.0.0.1:$(CLICKHOUSE_PORT)/default" $(DBCHECK_TIMEOUT)
 
 .PHONY: db-check
 db-check: ## Fail unless the benchmark database is reachable
@@ -1199,3 +1208,29 @@ baseline-startup: ## Startup time of a GUI binary: make baseline-startup EXE=/pa
 clean: ## Remove build artifacts
 	cargo clean
 	rm -rf $(APP_DIR)/.build dist
+
+# etcd, through its JSON gateway. `/health` answers once the member is serving.
+.PHONY: db-up-etcd
+db-up-etcd: ## Start the etcd test container
+	@docker compose up -d etcd
+	@echo "waiting for etcd..."
+	@for i in $$(seq 1 60); do \
+		curl -fs http://127.0.0.1:$(ETCD_PORT)/health >/dev/null 2>&1 && break; \
+		sleep 1; \
+	done
+	@curl -fs http://127.0.0.1:$(ETCD_PORT)/health >/dev/null; echo
+
+.PHONY: db-down-etcd
+db-down-etcd: ## Stop and remove the etcd test container
+	-docker rm -f $(ETCD_CONTAINER)
+
+.PHONY: db-check-etcd
+db-check-etcd: ## Fail unless the etcd test container is reachable
+	@curl -fs http://127.0.0.1:$(ETCD_PORT)/health >/dev/null 2>&1 \
+		|| { echo "etcd not running; run 'make db-up-etcd'"; exit 1; }
+	@$(DBCHECK) "etcd://127.0.0.1:$(ETCD_PORT)" $(DBCHECK_TIMEOUT)
+
+.PHONY: test-etcd
+test-etcd: db-check-etcd ## Integration tests behind etcd
+	$(NEXTEST) --run-ignored=only -E 'package(=driver-etcd)'
+	$(NEXTEST) --run-ignored=only -E 'binary_id(=dbconn::contract) and test(=etcd_satisfies_the_contract)'

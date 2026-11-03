@@ -192,9 +192,9 @@ pub fn complete(text: &str, caret: u32, dialect: &Dialect) -> Completion {
 
 /// The words after which a relation is named.
 ///
-/// Deliberately not read from the dialect table. These are the same in all six
+/// Deliberately not read from the dialect table. These are the same in all four
 /// — a database that spelled `FROM` differently would not be reached by a SQL
-/// editor at all — and a per-dialect copy would be five chances to leave one
+/// editor at all — and a per-dialect copy would be four chances to leave one
 /// out.
 const RELATION_LEADS: &[&str] = &[
     "from", "join", "into", "update", "table", "truncate", "describe", "analyze", "vacuum",

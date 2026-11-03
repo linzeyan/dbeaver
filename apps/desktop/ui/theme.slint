@@ -1,0 +1,94 @@
+import { Palette } from "std-widgets.slint";
+
+// Semantic colour and spacing tokens. Every colour in the app comes from here;
+// no component writes a hex literal of its own.
+export global Theme {
+    // 0 follow the system, 1 light, 2 dark. Rust sets it from the Appearance setting
+    // (and from `--appearance light|dark`).
+    in-out property <int> appearance: 0;
+    // What the system said when the window was built. `AppWindow` fixes it in `init`, before it
+    // tells `Palette` which scheme to use: once `Palette` has been written it no longer reports
+    // the system's, so "System" would otherwise answer with whatever was chosen last.
+    in-out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+    out property <bool> dark: appearance == 2 || (appearance == 0 && system-dark);
+
+    out property <color> surface-canvas: dark ? #0F172A : #FFFFFF;
+    out property <color> surface-raised: dark ? #1E293B : #F1F5F9;
+    out property <color> surface-overlay: dark ? #27334A : #E2E8F0;
+
+    out property <color> border-hairline: dark ? #FFFFFF14 : #0F172A1A;
+    out property <color> border-control: dark ? #475569 : #CBD5E1;
+
+    out property <color> text-primary: dark ? #F8FAFC : #0F172A;
+    out property <color> text-secondary: dark ? #94A3B8 : #475569;
+    out property <color> text-tertiary: dark ? #74839A : #64748B;
+    out property <color> text-data-muted: dark ? #7C8AA0 : #51607A;
+    out property <color> text-data-faint: dark ? #64758B : #6B7A93;
+
+    out property <color> accent-selection: dark ? #6366F1 : #4F46E5;
+    out property <color> accent-execute: dark ? #22C55E : #15803D;
+
+    out property <color> semantic-warning: dark ? #FBBF24 : #B45309;
+    out property <color> semantic-danger: dark ? #EF4444 : #DC2626;
+    out property <color> semantic-danger-text: dark ? #F87171 : #B91C1C;
+
+    // The seven connection colours (index 0 is "none", which draws nothing). Same tones
+    // as `Theme.Connection` in the Swift app.
+    public pure function connection-color(index: int) -> color {
+        if index == 1 {
+            return dark ? #F87171 : #B91C1C;
+        }
+        if index == 2 {
+            return dark ? #FB923C : #C2410C;
+        }
+        if index == 3 {
+            return dark ? #FACC15 : #A16207;
+        }
+        if index == 4 {
+            return dark ? #4ADE80 : #15803D;
+        }
+        if index == 5 {
+            return dark ? #60A5FA : #1D4ED8;
+        }
+        if index == 6 {
+            return dark ? #C084FC : #7E22CE;
+        }
+        if index == 7 {
+            return dark ? #94A3B8 : #475569;
+        }
+        return transparent;
+    }
+
+    // The editor's token colours, from `Theme.Editor` in apps/macos/Sources/DbClient/Theme.swift.
+    // `plain` is the Swift `text` tone; identifiers take the plain tone there, quoted ones the cool one.
+    out property <color> editor-plain: dark ? #E2E8F0 : #1E293B;
+    out property <color> editor-keyword: dark ? #A78BFA : #7C3AED;
+    out property <color> editor-string: dark ? #FDBA74 : #B45309;
+    out property <color> editor-number: dark ? #5EEAD4 : #0F766E;
+    out property <color> editor-comment: dark ? #7C8FA6 : #64748B;
+    out property <color> editor-identifier: dark ? #93C5FD : #1D4ED8;
+    // By `editor::highlight::Class`: 0 plain, 1 keyword, 2 string, 3 number, 4 comment, 5 identifier.
+    public pure function editor-color(class: int) -> color {
+        if class == 1 {
+            return editor-keyword;
+        }
+        if class == 2 {
+            return editor-string;
+        }
+        if class == 3 {
+            return editor-number;
+        }
+        if class == 4 {
+            return editor-comment;
+        }
+        if class == 5 {
+            return editor-identifier;
+        }
+        return editor-plain;
+    }
+
+    out property <length> space-xs: 4px;
+    out property <length> space-s: 8px;
+    out property <length> space-m: 12px;
+    out property <length> space-l: 16px;
+}

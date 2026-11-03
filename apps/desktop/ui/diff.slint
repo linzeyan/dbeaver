@@ -1,0 +1,170 @@
+import { Button, ListView, ComboBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ToolFrame } from "sheet.slint";
+
+export struct DiffRow {
+    marker: string,
+    table: string,
+    object: string,
+    kind: string,
+    left: string,
+    right: string,
+}
+
+// Database ▸ Compare Schemas…. Left is a schema of this tab; right is any open tab's.
+export global DiffUi {
+    in property <bool> can-open;
+    in property <bool> open;
+    in property <[string]> left-choices;
+    in-out property <int> left-picked;
+    in property <[string]> right-choices;
+    in-out property <int> right-picked;
+    in property <[DiffRow]> rows;
+    in property <string> summary;
+    in property <bool> busy;
+    in property <string> failure;
+
+    callback show();
+    callback compare();
+    callback close();
+}
+
+export component DiffSheet inherits ToolFrame {
+    title: "Compare Schemas";
+    card-width: 760px;
+    card-height: 460px;
+    close => {
+        DiffUi.close();
+    }
+
+    Text {
+        text: "Lists what differs. It does not write migration SQL.";
+        color: Theme.text-secondary;
+        font-size: 12px;
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        Text {
+            text: "Left";
+            color: Theme.text-tertiary;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        ComboBox {
+            horizontal-stretch: 1;
+            model: DiffUi.left-choices;
+            current-index: DiffUi.left-picked;
+            accessible-label: "Left schema";
+            selected => {
+                DiffUi.left-picked = self.current-index;
+            }
+        }
+
+        Text {
+            text: "Right";
+            color: Theme.text-tertiary;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        ComboBox {
+            horizontal-stretch: 1;
+            model: DiffUi.right-choices;
+            current-index: DiffUi.right-picked;
+            accessible-label: "Right schema";
+            selected => {
+                DiffUi.right-picked = self.current-index;
+            }
+        }
+
+        Button {
+            text: DiffUi.busy ? "Comparing…" : "Compare";
+            primary: true;
+            enabled: !DiffUi.busy;
+            clicked => {
+                DiffUi.compare();
+            }
+        }
+    }
+
+    ListView {
+        vertical-stretch: 1;
+        for row in DiffUi.rows: Rectangle {
+            height: 24px;
+            HorizontalLayout {
+                padding-left: Theme.space-s;
+                spacing: Theme.space-s;
+                Text {
+                    width: 16px;
+                    text: row.marker;
+                    color: row.marker == "≠" ? Theme.semantic-warning : Theme.text-primary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    width: 150px;
+                    text: row.table;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    width: 150px;
+                    text: row.object;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    width: 90px;
+                    text: row.kind;
+                    color: Theme.text-tertiary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: row.marker == "≠" ? row.left + "  →  " + row.right : (row.marker == "<" ? row.left : row.right);
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if DiffUi.failure != "": Text {
+        text: DiffUi.failure;
+        color: Theme.semantic-danger-text;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        Text {
+            horizontal-stretch: 1;
+            text: DiffUi.summary;
+            color: Theme.text-tertiary;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        Button {
+            text: "Close";
+            clicked => {
+                DiffUi.close();
+            }
+        }
+    }
+}

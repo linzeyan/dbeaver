@@ -896,7 +896,7 @@ impl RedisSource {
     /// not claimed is a promise Redis has never made.
     ///
     /// For any other statement the reply is read whole and handed out in pages,
-    /// which satisfies both properties for the reason ClickHouse's does: there is
+    /// which satisfies both properties for the reason a single-reply protocol does: there is
     /// only ever one read.
     pub async fn cursor(&self, statement: &str, batch_rows: usize) -> Result<Cursor, RedisError> {
         let lines = parse_statement(statement)?;

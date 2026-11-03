@@ -1,0 +1,136 @@
+import { LineEdit, ComboBox, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ContentState } from "content-state.slint";
+
+component Label {
+    in property <string> text;
+    width: 48px;
+    Text {
+        text: root.text;
+        color: Theme.text-tertiary;
+        font-size: 11px;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+    }
+}
+
+component FilterRow {
+    in property <int> index;
+    in property <bool> first;
+
+    HorizontalLayout {
+        spacing: Theme.space-xs;
+
+        Label {
+            text: root.first ? "WHERE" : "AND";
+        }
+
+        ComboBox {
+            min-width: 140px;
+            model: ContentState.filter-columns;
+            current-index: ContentState.filter-rows[root.index].column;
+            selected => {
+                ContentState.filter-column-changed(root.index, self.current-index);
+            }
+        }
+
+        ComboBox {
+            min-width: 120px;
+            model: ContentState.filter-ops[ContentState.filter-rows[root.index].column];
+            current-index: ContentState.filter-rows[root.index].op;
+            selected => {
+                ContentState.filter-op-changed(root.index, self.current-index);
+            }
+        }
+
+        if ContentState.filter-rows[root.index].needs-value: LineEdit {
+            horizontal-stretch: 1;
+            min-width: 80px;
+            text: ContentState.filter-rows[root.index].value;
+            placeholder-text: "value";
+            edited(text) => {
+                ContentState.filter-value-edited(root.index, text);
+            }
+            accepted => {
+                ContentState.filter-apply();
+            }
+        }
+
+        if ContentState.filter-rows[root.index].needs-second: LineEdit {
+            horizontal-stretch: 1;
+            min-width: 80px;
+            text: ContentState.filter-rows[root.index].second;
+            placeholder-text: "and";
+            edited(text) => {
+                ContentState.filter-second-edited(root.index, text);
+            }
+            accepted => {
+                ContentState.filter-apply();
+            }
+        }
+
+        if !ContentState.filter-rows[root.index].needs-value: Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        Button {
+            text: "−";
+            accessible-label: "Remove this condition";
+            clicked => {
+                ContentState.filter-remove(root.index);
+            }
+        }
+
+        Button {
+            text: "+";
+            accessible-label: "Add a condition";
+            clicked => {
+                ContentState.filter-add();
+            }
+        }
+    }
+}
+
+export component FilterBar {
+    VerticalLayout {
+        padding: Theme.space-s;
+        spacing: Theme.space-xs;
+
+        for row[i] in ContentState.filter-rows: FilterRow {
+            index: i;
+            first: i == 0;
+        }
+
+        // The Custom field: the database's own language, sent as typed. While condition rows
+        // exist it shows what they compose and is read-only.
+        HorizontalLayout {
+            spacing: Theme.space-xs;
+
+            Label {
+                text: ContentState.filter-rows.length == 0 ? "WHERE" : "→";
+            }
+
+            LineEdit {
+                horizontal-stretch: 1;
+                text: ContentState.custom;
+                enabled: !ContentState.custom-read-only;
+                read-only: ContentState.custom-read-only;
+                placeholder-text: ContentState.custom-hint != "" ? ContentState.custom-hint : (ContentState.custom-only ? "Filter document or key pattern" : "Custom, e.g. amount > 100");
+                edited(text) => {
+                    ContentState.custom-edited(text);
+                }
+                accepted => {
+                    ContentState.filter-apply();
+                }
+            }
+
+            if ContentState.filter-rows.length == 0 && !ContentState.custom-only: Button {
+                text: "+";
+                accessible-label: "Add a condition";
+                clicked => {
+                    ContentState.filter-add();
+                }
+            }
+        }
+    }
+}

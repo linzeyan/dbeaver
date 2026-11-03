@@ -1,0 +1,81 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ContentState } from "content-state.slint";
+import { ViewUi } from "inspector.slint";
+
+// The selected row, one column per line: replaces the grid while Record View is on.
+// Up and Down move to the previous and next row; the inspector stays.
+export component RecordView inherits Rectangle {
+    background: Theme.surface-canvas;
+
+    fs := FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.UpArrow {
+                ContentState.sel-row = max(0, ContentState.sel-row - 1);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                ContentState.sel-row = max(0, min(ContentState.rows.length - 1, ContentState.sel-row + 1));
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            Rectangle {
+                height: 26px;
+                background: Theme.surface-raised;
+
+                Text {
+                    x: Theme.space-m;
+                    width: parent.width - 2 * Theme.space-m;
+                    text: ContentState.sel-row >= 0 ? "Row " + (ContentState.sel-row + 1) + " of " + ContentState.rows.length : "Select a row";
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+
+            ListView {
+                vertical-stretch: 1;
+                for r in ViewUi.record-rows: Rectangle {
+                    height: 26px;
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-m;
+                        padding-right: Theme.space-m;
+                        spacing: Theme.space-m;
+
+                        Text {
+                            width: 200px;
+                            text: r.name;
+                            color: Theme.text-tertiary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: r.is-null ? "NULL" : r.value;
+                            color: r.is-null ? Theme.text-data-muted : Theme.text-primary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border-hairline;
+                    }
+                }
+            }
+        }
+    }
+}

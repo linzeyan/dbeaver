@@ -781,11 +781,12 @@ enum AppModelConnectionChecks {
     /// instead of failing when a button is pressed.
     ///
     /// The defect this is about was visible and cost nothing until it was
-    /// pressed: a Cassandra connection drew Set, NULL, Delete Row, Add Row and
-    /// Duplicate Row over a browsed table — every condition for editing held,
+    /// pressed: a connection to a database with no dialect and no writer of its
+    /// own drew Set, NULL, Delete Row, Add Row and Duplicate Row over a
+    /// browsed table — every condition for editing held,
     /// because the core really can name one row — and the first press came back
     /// with the core's own refusal. Nothing between the grid and the wire knew
-    /// that this build carries no grammar to write CQL in, because the fact
+    /// that this build carries no grammar to write its statements in, because the fact
     /// belongs to neither: the driver does not know which dialects were compiled
     /// in, and `dbsql` does not know which connection is open. The FFI knows
     /// both, which is why it is the layer that answers.
@@ -803,7 +804,11 @@ enum AppModelConnectionChecks {
             model.sessions[0].selected = rows
             model.sessions[0].activeTab = .content
             model.sessions[0].rowIdentity = RowIdentity(columns: ["id"], obstacle: nil)
-            model.sessions[0].connString = "cassandra://127.0.0.1:9042/app"
+            // A scheme no driver registers, so the bar names "this database".
+            // The capabilities below are constructed directly, standing in for
+            // a driver with neither a dialect nor a writer — a case no driver
+            // in this build is.
+            model.sessions[0].connString = "neo4j://127.0.0.1:7687/app"
 
             // A real row under a real cursor, because `canEditCell` reads both
             // and a fixture that set them by hand would leave the flag as the
@@ -845,7 +850,7 @@ enum AppModelConnectionChecks {
             }
             model.sessions[0].capabilities = saying(false, false)
 
-            expect(model.canEditCell, false, "no cell of a Cassandra table is editable")
+            expect(model.canEditCell, false, "no cell of a table with no writer is editable")
             expect(
                 model.editObstacle?.contains("writes no statements"), true,
                 "and the bar says so where the controls would have been")

@@ -1,0 +1,181 @@
+import { ScrollView, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { QueryUi } from "query-state.slint";
+
+// The SQL editor: a multi-line `TextInput` (so the platform's input method works as in any
+// Slint text field) in a `ScrollView`, built like `TextEdit` but exposing the two byte offsets
+// `TextEdit` does not forward. Draws the completion popup under the caret. See
+// `src/editor/mod.rs` for why it is not coloured.
+export component SqlEditor inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> font-family;
+    // Bytes. Mirrored into `QueryUi.caret-byte` / `anchor-byte` by the handlers below.
+    out property <int> caret: input.cursor-position-byte-offset;
+    out property <int> anchor: input.anchor-position-byte-offset;
+    callback edited(string);
+
+    public function set-selection-offsets(anchor: int, focus: int) {
+        input.set-selection-offsets(anchor, focus);
+    }
+    public function focus-editor() {
+        input.focus();
+    }
+
+    background: Theme.surface-canvas;
+    forward-focus: input;
+
+    private property <int> caret-now: input.cursor-position-byte-offset;
+    changed caret-now => {
+        QueryUi.caret-byte = self.caret-now;
+        QueryUi.caret-moved();
+    }
+    private property <int> anchor-now: input.anchor-position-byte-offset;
+    changed anchor-now => {
+        QueryUi.anchor-byte = self.anchor-now;
+    }
+
+    private property <length> line-height: input.font-metrics.ascent - input.font-metrics.descent;
+    private property <length> popup-x: scroll.x + input.cursor-x + scroll.content-x;
+    private property <length> popup-y: scroll.y + input.cursor-y + scroll.content-y;
+    scroll := ScrollView {
+        x: Theme.space-s;
+        y: Theme.space-xs;
+        width: parent.width - 2 * Theme.space-s;
+        height: parent.height - 2 * Theme.space-xs;
+        content-width: max(self.visible-width, input.preferred-width);
+        content-height: max(self.visible-height, input.preferred-height);
+
+        input := TextInput {
+            single-line: false;
+            wrap: no-wrap;
+            font-size: QueryUi.editor-font-size;
+            font-family: root.font-family;
+            color: Theme.editor-plain;
+            selection-background-color: Theme.accent-selection.with-alpha(0.32);
+            selection-foreground-color: Theme.editor-plain;
+            page-height: scroll.visible-height;
+            accessible-role: none;
+
+            property <length> cursor-x;
+            property <length> cursor-y;
+
+            edited => {
+                root.edited(self.text);
+            }
+
+            key-pressed(event) => {
+                if QueryUi.suggest-open {
+                    if event.text == Key.UpArrow {
+                        QueryUi.suggest-index = max(0, QueryUi.suggest-index - 1);
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow {
+                        QueryUi.suggest-index = min(QueryUi.suggestions.length - 1, QueryUi.suggest-index + 1);
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == Key.Tab {
+                        QueryUi.suggest-accept(QueryUi.suggest-index);
+                        return accept;
+                    }
+                    if event.text == Key.Escape {
+                        QueryUi.suggest-close();
+                        return accept;
+                    }
+                }
+                // Tab and Shift+Tab indent (Rust knows the Editor settings and the selection).
+                if event.text == Key.Tab || event.text == Key.Backtab {
+                    QueryUi.indent(event.text == Key.Backtab || event.modifiers.shift);
+                    return accept;
+                }
+                // ⌃Space: the physical Control key, which Slint reports as `meta` on macOS (keys.slint).
+                if event.text == " " && (Platform.os == OperatingSystemType.macos ? event.modifiers.meta : event.modifiers.control) {
+                    QueryUi.complete-request();
+                    return accept;
+                }
+                return reject;
+            }
+
+            cursor-position-changed(cpos) => {
+                self.cursor-x = cpos.x;
+                self.cursor-y = cpos.y;
+                if (cpos.x + scroll.content-x < 0px) {
+                    scroll.content-x = min(0px, max(scroll.visible-width - self.width, -cpos.x));
+                } else if (cpos.x + scroll.content-x > scroll.visible-width) {
+                    scroll.content-x = min(0px, max(scroll.visible-width - self.width, scroll.visible-width - cpos.x));
+                }
+                if (cpos.y + scroll.content-y < 0px) {
+                    scroll.content-y = min(0px, max(scroll.visible-height - self.height, -cpos.y));
+                } else if (cpos.y + scroll.content-y > scroll.visible-height - root.line-height) {
+                    scroll.content-y = min(0px, max(scroll.visible-height - self.height, scroll.visible-height - cpos.y - root.line-height));
+                }
+            }
+        }
+    }
+
+    // The completion popup: an overlay under the caret (not a PopupWindow: a popup would have to
+    // be given the keyboard back after every keystroke, and the editor must keep it for the IME).
+    if QueryUi.suggest-open: Rectangle {
+        private property <length> row-h: 22px;
+        private property <length> w: min(360px, root.width - 2 * Theme.space-s);
+        private property <length> h: min(QueryUi.suggestions.length * row-h, 8 * row-h) + 2px;
+        private property <bool> above: root.popup-y + root.line-height + h > root.height && root.popup-y > h;
+        x: max(0px, min(root.popup-x, root.width - w));
+        y: above ? root.popup-y - h : root.popup-y + root.line-height;
+        width: w;
+        height: h;
+        background: Theme.surface-raised;
+        border-width: 1px;
+        border-color: Theme.border-control;
+        border-radius: 4px;
+        clip: true;
+
+        private property <int> shown: QueryUi.suggest-index;
+        changed shown => {
+            if self.shown * row-h < -list.content-y {
+                list.content-y = -self.shown * row-h;
+            } else if (self.shown + 1) * row-h > -list.content-y + list.visible-height {
+                list.content-y = -((self.shown + 1) * row-h - list.visible-height);
+            }
+        }
+
+        list := ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            for s[i] in QueryUi.suggestions: Rectangle {
+                height: row-h;
+                background: i == QueryUi.suggest-index ? Theme.accent-selection.with-alpha(0.28) : (area.has-hover ? Theme.surface-overlay : transparent);
+                area := TouchArea {
+                    clicked => {
+                        QueryUi.suggest-accept(i);
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: Theme.space-s;
+                    padding-right: Theme.space-s;
+                    spacing: Theme.space-s;
+                    Text {
+                        text: s.label;
+                        color: Theme.text-primary;
+                        font-size: 12px;
+                        font-family: root.font-family;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    Text {
+                        text: s.detail != "" ? s.detail : s.kind;
+                        color: Theme.text-tertiary;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        max-width: 140px;
+                    }
+                }
+            }
+        }
+    }
+}

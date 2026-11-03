@@ -89,7 +89,7 @@ echo "→ sending $(git rev-parse --short HEAD) to $VM"
 git push --quiet --force "$VM:$ROOT" "HEAD:refs/vm/head"
 
 # clean without -x: `target/` is ignored, and wiping it turns every run into a
-# cold build of DuckDB's C++. The guest's tree is disposable in every other
+# cold build of every bundled C and C++ dependency. The guest's tree is disposable in every other
 # respect.
 ssh "$VM" "git -C $ROOT reset --quiet --hard refs/vm/head && git -C $ROOT clean -qfd"
 

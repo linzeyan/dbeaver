@@ -36,17 +36,17 @@ struct Capabilities: Codable, Hashable {
 
     /// Whether Cancel reaches the statement, or only this side's reading of it.
     ///
-    /// False for Cassandra and Flight SQL, where there is nowhere to deliver the
-    /// request: the fetch in flight resolves as cancelled and the server goes on
-    /// assembling a page nobody will read. The window says so rather than
-    /// claiming the work stopped.
+    /// False where there is nowhere to deliver the request: the
+    /// fetch in flight resolves as cancelled and the server goes on assembling a
+    /// page nobody will read. The window says so rather than claiming the work
+    /// stopped. No driver in this build answers false today.
     let cancelStopsTheStatement: Bool
 
     /// Whether an entry of `databases()` is another container on this
     /// connection, rather than somewhere to open a new one.
     ///
-    /// True for DuckDB, where the entries are attached catalogs and often have
-    /// no file the connection string could name. False for PostgreSQL, which
+    /// No driver in this build says true; it is for an engine whose entries are
+    /// attached catalogs with nothing the connection string could name. False for PostgreSQL, which
     /// settles its database at connect, and for SQL Server, whose driver reads
     /// its catalog through a pool a `USE` would not reach — so both of those are
     /// moved by opening a connection with the other name in the string, which is
@@ -56,7 +56,7 @@ struct Capabilities: Codable, Hashable {
     /// Whether the core can write statements for this database, as opposed to
     /// running the ones somebody typed.
     ///
-    /// False for Redis, MongoDB, Cassandra and every other connection whose
+    /// False for Redis, MongoDB and every other connection whose
     /// dialect this build does not carry. It does not mean the connection is
     /// read-only or half-working — a Query pane runs whatever is typed into it —
     /// it means the controls that *compose* a statement have nothing to compose
@@ -73,8 +73,8 @@ struct Capabilities: Codable, Hashable {
     /// MongoDB says it in a command document and Redis in a command, and both
     /// are written by their own driver.
     ///
-    /// Still false for Cassandra, which has neither — and false is the answer
-    /// the editing row draws its sentence from, because a Set button that hands
+    /// False for a driver that has neither — none in this build — and false is the
+    /// answer the editing row draws its sentence from, because a Set button that hands
     /// back `ERR unknown command 'UPDATE'` after it is pressed is worse than a
     /// row that says why it is not there.
     let editsRows: Bool
@@ -82,7 +82,7 @@ struct Capabilities: Codable, Hashable {
     /// Whether the level `schemas()` reports is what this engine calls a
     /// database.
     ///
-    /// True for MySQL, ClickHouse, MongoDB, SQLite, Redis and Athena, where
+    /// True for MySQL, MongoDB, SQLite and Redis, where
     /// there is one level of container and the engine's own word for it is
     /// "database" — a MySQL `SCHEMA` is a `DATABASE`, and Redis's are numbered.
     /// The tree draws the same level either way; this decides the icon on it and
@@ -93,7 +93,7 @@ struct Capabilities: Codable, Hashable {
     ///
     /// False covers two unrelated cases and the navigator must not tell them
     /// apart by guessing: Redis and MongoDB have no such object, while SQL
-    /// Server and Snowflake have plenty and this build has not been taught to
+    /// Server has plenty and this build has not been taught to
     /// read them. Either way the group is not drawn — an empty `Routines` node
     /// under a schema full of them is a claim, not a blank.
     let reportsRoutines: Bool
@@ -334,7 +334,7 @@ enum TableChange: String, Codable, Hashable, CaseIterable {
 /// Seven kinds and not a free-text type field, which is what most tools offer.
 /// A type typed by hand is SQL, and spelling SQL for a database this side does
 /// not know is the mistake the whole boundary exists to avoid: `nvarchar(max)`
-/// on SQL Server is `text` on PostgreSQL is `String` on ClickHouse. What crosses
+/// on SQL Server is `text` on PostgreSQL is `String` on others. What crosses
 /// is the kind, and the core writes the word its own server reads.
 ///
 /// The cost is the ceiling — no `varchar(64)`, no `uuid`, no `jsonb` — which is
@@ -926,9 +926,8 @@ enum VariableScope: String, Codable, Hashable {
 
 /// One database on the server this connection reached.
 ///
-/// Only three engines have this level: SQL Server puts databases above schemas,
-/// PostgreSQL can list them but cannot switch within a session, and DuckDB's are
-/// catalogs attached to the open connection. The absence is `nil` rather than an
+/// Only two engines have this level: SQL Server puts databases above schemas, and
+/// PostgreSQL can list them but cannot switch within a session. The absence is `nil` rather than an
 /// empty array, so the navigator can tell "no such level here" from "this login
 /// can see none of them".
 ///

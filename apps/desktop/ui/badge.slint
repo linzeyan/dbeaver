@@ -1,0 +1,23 @@
+import { Theme } from "theme.slint";
+
+// The two-letter family label in front of a connection: PG, My, MS, SL, Mo, Rd.
+export component DriverBadge {
+    in property <string> text;
+
+    width: 22px;
+    height: 16px;
+
+    Rectangle {
+        background: Theme.surface-overlay;
+        border-radius: 3px;
+
+        Text {
+            text: root.text;
+            color: Theme.text-secondary;
+            font-size: 10px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

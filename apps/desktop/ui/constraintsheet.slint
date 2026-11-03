@@ -1,0 +1,167 @@
+import { Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DdlUi, DdlSheetBase, FormRow, FormError } from "sheet.slint";
+import { KeyRow } from "indexsheet.slint";
+
+export global ConstraintUi {
+    // 0 foreign key, 1 check, 2 unique, 3 drop.
+    in property <int> mode;
+    in property <string> name;
+    in property <string> expression;
+    in property <[string]> column-choices;
+    in property <[KeyRow]> rows;
+    in property <bool> can-add;
+    in property <bool> can-remove;
+    in property <string> other-schema;
+    in property <string> other-table;
+    in property <[string]> action-names;
+    in property <int> on-delete;
+    in property <int> on-update;
+    in property <string> form-error;
+
+    callback name-edited(string);
+    callback expression-edited(string);
+    callback row-column-picked(int, int);
+    callback row-other-edited(int, string);
+    callback add-row();
+    callback remove-row(int);
+    callback other-schema-edited(string);
+    callback other-table-edited(string);
+    callback on-delete-picked(int);
+    callback on-update-picked(int);
+}
+
+export component ConstraintSheet inherits DdlSheetBase {
+    if ConstraintUi.mode < 3: VerticalLayout {
+        spacing: Theme.space-s;
+
+        FormRow {
+            label: "Name";
+            LineEdit {
+                placeholder-text: "constraint name";
+                text: ConstraintUi.name;
+                accessible-label: "Constraint name";
+                init => {
+                    self.focus();
+                }
+                edited(t) => {
+                    ConstraintUi.name-edited(t);
+                }
+            }
+        }
+
+        if ConstraintUi.mode == 1: FormRow {
+            label: "Condition";
+            LineEdit {
+                placeholder-text: "price > 0";
+                text: ConstraintUi.expression;
+                accessible-label: "Check condition";
+                edited(t) => {
+                    ConstraintUi.expression-edited(t);
+                }
+            }
+        }
+
+        if ConstraintUi.mode != 1: Text {
+            text: ConstraintUi.mode == 0 ? "Columns of this table, and the referenced column beside each" : "Columns, in order";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+        }
+
+        if ConstraintUi.mode != 1: ListView {
+            height: min(160px, ConstraintUi.rows.length * 32px + 4px);
+            for row[i] in ConstraintUi.rows: HorizontalLayout {
+                height: 32px;
+                spacing: Theme.space-xs;
+                ComboBox {
+                    model: ConstraintUi.column-choices;
+                    current-index: row.column;
+                    accessible-label: "Column";
+                    selected(v) => {
+                        ConstraintUi.row-column-picked(i, self.current-index);
+                    }
+                }
+
+                if ConstraintUi.mode == 0: LineEdit {
+                    placeholder-text: "referenced column";
+                    text: row.other;
+                    accessible-label: "Referenced column";
+                    edited(t) => {
+                        ConstraintUi.row-other-edited(i, t);
+                    }
+                }
+
+                Button {
+                    text: "−";
+                    width: 28px;
+                    enabled: ConstraintUi.can-remove;
+                    accessible-label: "Remove row";
+                    clicked => {
+                        ConstraintUi.remove-row(i);
+                    }
+                }
+            }
+        }
+
+        if ConstraintUi.mode != 1: HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Add Column";
+                enabled: ConstraintUi.can-add;
+                clicked => {
+                    ConstraintUi.add-row();
+                }
+            }
+        }
+
+        if ConstraintUi.mode == 0: FormRow {
+            label: "References";
+            LineEdit {
+                width: 120px;
+                placeholder-text: "schema";
+                text: ConstraintUi.other-schema;
+                accessible-label: "Referenced schema";
+                edited(t) => {
+                    ConstraintUi.other-schema-edited(t);
+                }
+            }
+
+            LineEdit {
+                placeholder-text: "table";
+                text: ConstraintUi.other-table;
+                accessible-label: "Referenced table";
+                edited(t) => {
+                    ConstraintUi.other-table-edited(t);
+                }
+            }
+        }
+
+        if ConstraintUi.mode == 0: FormRow {
+            label: "On delete";
+            ComboBox {
+                model: ConstraintUi.action-names;
+                current-index: ConstraintUi.on-delete;
+                accessible-label: "On delete";
+                selected(v) => {
+                    ConstraintUi.on-delete-picked(self.current-index);
+                }
+            }
+        }
+
+        if ConstraintUi.mode == 0: FormRow {
+            label: "On update";
+            ComboBox {
+                model: ConstraintUi.action-names;
+                current-index: ConstraintUi.on-update;
+                accessible-label: "On update";
+                selected(v) => {
+                    ConstraintUi.on-update-picked(self.current-index);
+                }
+            }
+        }
+
+        if ConstraintUi.form-error != "": FormError {
+            text: ConstraintUi.form-error;
+        }
+    }
+}

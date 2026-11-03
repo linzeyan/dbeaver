@@ -1,0 +1,201 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DriverBadge } from "badge.slint";
+
+// `pre` + `hit` + `post` is the name with the matched characters in the middle.
+export struct QoRow {
+    pre: string,
+    hit: string,
+    post: string,
+    detail: string,
+    connection: string,
+    badge: string,
+    tag: string,
+}
+
+// ⇧⌘O: relations of every open tab, the other tabs, and the front tab's favorites.
+export global QuickOpenUi {
+    in property <bool> open;
+    in property <[QoRow]> rows;
+    in property <int> selected;
+    in property <string> footer;
+    // Bumped each time the palette opens, to put the focus in the field and clear it.
+    in property <int> serial;
+
+    callback show();
+    callback query-edited(string);
+    callback move(int);
+    callback accept(int);
+    callback close();
+}
+
+export component QuickOpen inherits Rectangle {
+    background: #00000066;
+
+    TouchArea {
+        clicked => {
+            QuickOpenUi.close();
+        }
+    }
+
+    private property <int> serial: QuickOpenUi.serial;
+    changed serial => {
+        field.text = "";
+        field.focus();
+    }
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                QuickOpenUi.close();
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                QuickOpenUi.move(1);
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                QuickOpenUi.move(-1);
+                return accept;
+            }
+            if event.text == Key.Return {
+                QuickOpenUi.accept(QuickOpenUi.selected);
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            y: 64px;
+            width: min(560px, parent.width - 48px);
+            height: min(card.preferred-height, parent.height - 96px);
+            background: Theme.surface-raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-control;
+
+            TouchArea { }
+
+            card := VerticalLayout {
+                padding: Theme.space-m;
+                spacing: Theme.space-s;
+
+                field := LineEdit {
+                    placeholder-text: "Go to a table, connection or favorite";
+                    accessible-label: "Quick Open";
+                    init => {
+                        self.focus();
+                    }
+                    edited(t) => {
+                        QuickOpenUi.query-edited(t);
+                    }
+                }
+
+                Flickable {
+                    height: min(360px, max(QuickOpenUi.rows.length, 1) * 28px);
+                    content-height: QuickOpenUi.rows.length * 28px;
+                    // Keeps the selected row visible while arrowing.
+                    private property <length> want: QuickOpenUi.selected * 28px;
+                    changed want => {
+                        if self.want < -self.content-y {
+                            self.content-y = -self.want;
+                        } else if self.want + 28px > -self.content-y + self.height {
+                            self.content-y = -(self.want + 28px - self.height);
+                        }
+                    }
+
+                    for row[i] in QuickOpenUi.rows: Rectangle {
+                        y: i * 28px;
+                        height: 28px;
+                        width: parent.width;
+                        background: i == QuickOpenUi.selected ? Theme.surface-overlay : (area.has-hover ? Theme.surface-canvas : transparent);
+
+                        area := TouchArea {
+                            clicked => {
+                                QuickOpenUi.accept(i);
+                            }
+                            accessible-role: button;
+                            accessible-label: row.pre + row.hit + row.post;
+                            accessible-action-default => {
+                                QuickOpenUi.accept(i);
+                            }
+                        }
+
+                        // The 3px selection edge.
+                        Rectangle {
+                            x: 0px;
+                            width: 3px;
+                            background: i == QuickOpenUi.selected ? Theme.accent-selection : transparent;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: Theme.space-m;
+                            padding-right: Theme.space-s;
+                            spacing: 0px;
+                            Text {
+                                text: row.pre;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            if row.hit != "": Rectangle {
+                                background: Theme.semantic-warning;
+                                width: hit-text.preferred-width;
+                                hit-text := Text {
+                                    text: row.hit;
+                                    color: Theme.surface-canvas;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Text {
+                                text: row.post;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: row.detail == "" ? "" : "   " + row.detail;
+                                color: Theme.text-tertiary;
+                                font-size: 11px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            if row.tag != "": Text {
+                                text: row.tag + " ";
+                                color: Theme.text-tertiary;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+
+                            if row.connection != "": Text {
+                                text: row.connection + " ";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+
+                            if row.badge != "": DriverBadge {
+                                text: row.badge;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: QuickOpenUi.footer;
+                    color: Theme.text-tertiary;
+                    font-size: 11px;
+                }
+            }
+        }
+    }
+}

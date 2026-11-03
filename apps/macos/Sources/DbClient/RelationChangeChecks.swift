@@ -67,9 +67,9 @@ enum RelationChangeChecks {
     /// else.
     ///
     /// Its own capability rather than `writesStatements`: every dialect the core
-    /// carries can have a `SELECT` composed for it and only three of the six have
+    /// carries can have a `SELECT` composed for it and only three of the four have
     /// had a drop written, so a menu keyed on the wider flag would put three
-    /// items on a ClickHouse table that refuse whichever is clicked.
+    /// items on a table that refuse whichever is clicked.
     ///
     /// A read-only connection loses them too. That mark is the one thing in this
     /// window that says "this connection is not for changing", and a Drop item

@@ -1,0 +1,263 @@
+import { Button, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One block of the pane. A table (`headers` + `rows`, or `rows` alone for label/value facts),
+// a read-only text (`has-text`), or just `message` ("Loading…", an error, "none").
+// `selected` is the row kept in state (-1 none); `selectable` is true for Columns and Indexes.
+export struct SectionRow {
+    id: string,
+    title: string,
+    headers: [string],
+    rows: [[string]],
+    has-text: bool,
+    text: string,
+    message: string,
+    selected: int,
+    selectable: bool,
+    copyable: bool,
+    // The context menu: 0 none, 1 Columns, 2 Indexes, 3 Constraints / Foreign Keys.
+    menu: int,
+    // Edit Column… exists only where the database alters a column (not SQLite).
+    menu-alter: bool,
+    // The selected row may be dropped (false on the primary-key index).
+    drop-ok: bool,
+}
+
+export global StructureState {
+    in property <string> heading;
+    in property <string> subheading;
+    in property <[SectionRow]> sections;
+    // In place of the pane: "Select a table…" and the like.
+    in property <string> message;
+
+    // (section index, row index)
+    callback row-clicked(int, int);
+    callback copy-ddl();
+    // A context-menu item: "add-column", "rename-column", "drop-column", "edit-column",
+    // "new-index", "drop-index", "new-foreign-key", "new-check", "new-unique",
+    // "drop-constraint", "drop-foreign-key". The row is the selected one.
+    callback menu-action(string);
+}
+
+component Cell {
+    in property <string> text;
+    in property <bool> header;
+    in property <length> fixed-width: 0px;
+
+    horizontal-stretch: root.fixed-width > 0px ? 0 : 1;
+    min-width: root.fixed-width > 0px ? root.fixed-width : 60px;
+    max-width: root.fixed-width > 0px ? root.fixed-width : 100000px;
+    preferred-width: root.fixed-width > 0px ? root.fixed-width : 120px;
+
+    Text {
+        x: 0px;
+        width: parent.width - Theme.space-s;
+        text: root.text;
+        color: root.header ? Theme.text-secondary : Theme.text-primary;
+        font-size: root.header ? 11px : 12px;
+        font-weight: root.header ? 600 : 400;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component SectionBlock inherits Rectangle {
+    in property <SectionRow> section;
+    in property <int> index;
+
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+
+    // Width of the first cell: fixed for label/value facts (no headers) and for the key-badge column.
+    private property <length> first-width: root.section.headers.length == 0 ? 160px : (root.section.headers[0] == "" ? 28px : 0px);
+
+    body := VerticalLayout {
+        spacing: 2px;
+
+        HorizontalLayout {
+            spacing: Theme.space-s;
+            Text {
+                text: root.section.title;
+                color: Theme.text-primary;
+                font-size: 13px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            if root.section.copyable: Button {
+                text: "Copy DDL";
+                accessible-label: "Copy DDL";
+                clicked => {
+                    StructureState.copy-ddl();
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        if root.section.headers.length > 0 && root.section.rows.length > 0: HorizontalLayout {
+            height: 22px;
+            for h[i] in root.section.headers: Cell {
+                text: h;
+                header: true;
+                fixed-width: i == 0 ? root.first-width : 0px;
+            }
+        }
+
+        for row[r] in root.section.rows: Rectangle {
+            height: 24px;
+            background: r == root.section.selected ? Theme.accent-selection.with-alpha(0.25) : (area.has-hover && root.section.selectable ? Theme.surface-raised : transparent);
+
+            area := TouchArea {
+                clicked => {
+                    if root.section.selectable {
+                        StructureState.row-clicked(root.index, r);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                for cell[c] in row: Cell {
+                    text: cell;
+                    fixed-width: c == 0 ? root.first-width : 0px;
+                }
+            }
+        }
+
+        if root.section.has-text: TextEdit {
+            height: 220px;
+            read-only: true;
+            wrap: no-wrap;
+            text: root.section.text;
+            font-size: 12px;
+            font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+            accessible-label: root.section.title;
+        }
+
+        if root.section.message != "": Text {
+            text: root.section.message;
+            color: Theme.text-data-faint;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+
+    // Declared after the rows so it is on top; it answers only the right button, so row
+    // clicks still reach the TouchAreas below.
+    if root.section.menu != 0: ContextMenuArea {
+        Menu {
+            if root.section.menu == 1: MenuItem {
+                title: "Add Column…";
+                activated => {
+                    StructureState.menu-action("add-column");
+                }
+            }
+            if root.section.menu == 1 && root.section.selected >= 0: MenuItem {
+                title: "Rename Column…";
+                activated => {
+                    StructureState.menu-action("rename-column");
+                }
+            }
+            if root.section.menu == 1 && root.section.menu-alter && root.section.selected >= 0: MenuItem {
+                title: "Edit Column…";
+                activated => {
+                    StructureState.menu-action("edit-column");
+                }
+            }
+            if root.section.menu == 1 && root.section.selected >= 0: MenuItem {
+                title: "Drop Column…";
+                activated => {
+                    StructureState.menu-action("drop-column");
+                }
+            }
+            if root.section.menu == 2: MenuItem {
+                title: "New Index…";
+                activated => {
+                    StructureState.menu-action("new-index");
+                }
+            }
+            if root.section.menu == 2: MenuItem {
+                title: "Drop Index…";
+                enabled: root.section.drop-ok;
+                activated => {
+                    StructureState.menu-action("drop-index");
+                }
+            }
+            if root.section.menu == 3: MenuItem {
+                title: "New Foreign Key…";
+                activated => {
+                    StructureState.menu-action("new-foreign-key");
+                }
+            }
+            if root.section.menu == 3: MenuItem {
+                title: "New Check…";
+                activated => {
+                    StructureState.menu-action("new-check");
+                }
+            }
+            if root.section.menu == 3: MenuItem {
+                title: "New Unique…";
+                activated => {
+                    StructureState.menu-action("new-unique");
+                }
+            }
+            if root.section.menu == 3: MenuItem {
+                title: root.section.id == "foreign_keys" ? "Drop Foreign Key…" : "Drop Constraint…";
+                enabled: root.section.drop-ok;
+                activated => {
+                    StructureState.menu-action(root.section.id == "foreign_keys" ? "drop-foreign-key" : "drop-constraint");
+                }
+            }
+        }
+    }
+}
+
+export component StructurePane {
+    if StructureState.message != "": Text {
+        text: StructureState.message;
+        color: Theme.text-data-faint;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+
+    if StructureState.message == "": ScrollView {
+        width: parent.width;
+        height: parent.height;
+
+        VerticalLayout {
+            padding: Theme.space-m;
+            spacing: Theme.space-l;
+
+            HorizontalLayout {
+                spacing: Theme.space-s;
+                Text {
+                    text: StructureState.heading;
+                    color: Theme.text-primary;
+                    font-size: 16px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: StructureState.subheading;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    vertical-alignment: bottom;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+
+            for section[i] in StructureState.sections: SectionBlock {
+                section: section;
+                index: i;
+            }
+        }
+    }
+}

@@ -1,0 +1,243 @@
+import { Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { PreviewApplySheet, FormRow } from "sheet.slint";
+
+// One row of the import mapping: a column of the file and the table column it feeds.
+// `pick` is the ComboBox index: 0 is "(skip)", n is the table's column n - 1.
+export struct ImportRow {
+    file: string,
+    pick: int,
+    matched: bool,
+}
+
+// Export, import, create-table-from-file and transfer. Rust owns the sheet; this is a projection.
+export global TransferUi {
+    in property <bool> can-export;
+    in property <bool> can-export-sql;
+    in property <bool> can-import;
+    in property <bool> can-create-table;
+    in property <bool> can-transfer;
+
+    // 0 closed, 1 SQL table name, 2 import mapping, 3 create table, 4 transfer target.
+    in property <int> sheet;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> failure;
+    in property <bool> can-apply;
+    in property <string> apply-label;
+    in property <string> name;
+    in property <string> schema;
+    in property <string> sql;
+    in property <[string]> choices;
+    in property <int> picked;
+    in property <[ImportRow]> rows;
+
+    callback export(int);
+    callback import();
+    callback create-table();
+    callback transfer();
+    callback name-edited(string);
+    callback schema-edited(string);
+    callback picked-changed(int);
+    callback row-picked(int, int);
+    callback apply();
+    callback cancel();
+}
+
+// Sheets 1, 2 and 4: a form, the reason Apply is waiting, Cancel and the action.
+export component TransferSheet inherits Rectangle {
+    background: #00000066;
+
+    TouchArea { }
+
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                TransferUi.cancel();
+                return accept;
+            }
+            if event.text == Key.Return && TransferUi.can-apply && TransferUi.sheet != 2 {
+                TransferUi.apply();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        width: min(560px, parent.width - 48px);
+        height: min(card.preferred-height, parent.height - 48px);
+        background: Theme.surface-raised;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.border-control;
+
+        card := VerticalLayout {
+            padding: Theme.space-l;
+            spacing: Theme.space-m;
+
+            Text {
+                text: TransferUi.title;
+                color: Theme.text-primary;
+                font-size: 14px;
+                font-weight: 600;
+            }
+
+            if TransferUi.subtitle != "": Text {
+                text: TransferUi.subtitle;
+                color: Theme.text-secondary;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            if TransferUi.sheet == 1: FormRow {
+                label: "Table";
+                LineEdit {
+                    text: TransferUi.name;
+                    placeholder-text: "table name";
+                    accessible-label: "Table name";
+                    edited(t) => {
+                        TransferUi.name-edited(t);
+                    }
+                }
+            }
+
+            if TransferUi.sheet == 2: ListView {
+                height: min(240px, max(TransferUi.rows.length, 1) * 36px);
+                for r[i] in TransferUi.rows: Rectangle {
+                    height: 36px;
+                    HorizontalLayout {
+                        spacing: Theme.space-s;
+                        alignment: stretch;
+                        Rectangle {
+                            width: 10px;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: r.matched ? transparent : Theme.semantic-warning;
+                                accessible-role: none;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: r.file;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            width: 220px;
+                            model: TransferUi.choices;
+                            current-index: r.pick;
+                            accessible-label: "Target for " + r.file;
+                            selected(v) => {
+                                TransferUi.row-picked(i, self.current-index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if TransferUi.sheet == 4: VerticalLayout {
+                spacing: Theme.space-s;
+                FormRow {
+                    label: "Connection";
+                    ComboBox {
+                        model: TransferUi.choices;
+                        current-index: TransferUi.picked;
+                        accessible-label: "Target connection";
+                        selected(v) => {
+                            TransferUi.picked-changed(self.current-index);
+                        }
+                    }
+                }
+                FormRow {
+                    label: "Table";
+                    LineEdit {
+                        text: TransferUi.name;
+                        placeholder-text: "target table";
+                        accessible-label: "Target table";
+                        edited(t) => {
+                            TransferUi.name-edited(t);
+                        }
+                    }
+                }
+            }
+
+            if TransferUi.failure != "": Text {
+                text: TransferUi.failure;
+                color: Theme.semantic-danger-text;
+                font-size: 12px;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-s;
+                alignment: end;
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        TransferUi.cancel();
+                    }
+                }
+                Button {
+                    text: TransferUi.apply-label;
+                    primary: true;
+                    enabled: TransferUi.can-apply;
+                    clicked => {
+                        TransferUi.apply();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Sheet 3: the statement for the file, with only the schema and table name editable.
+export component CreateTableSheet inherits PreviewApplySheet {
+    title: TransferUi.title;
+    what-kind: "File";
+    what-name: TransferUi.subtitle;
+    sql: TransferUi.sql;
+    consequence: "Creates the table; the next step maps the file's columns into it.";
+    failure: TransferUi.failure;
+    can-apply: TransferUi.can-apply;
+    apply-label: TransferUi.apply-label;
+    apply => {
+        TransferUi.apply();
+    }
+    cancel => {
+        TransferUi.cancel();
+    }
+
+    VerticalLayout {
+        spacing: Theme.space-s;
+        FormRow {
+            label: "Schema";
+            LineEdit {
+                text: TransferUi.schema;
+                accessible-label: "Schema";
+                edited(t) => {
+                    TransferUi.schema-edited(t);
+                }
+            }
+        }
+        FormRow {
+            label: "Table";
+            LineEdit {
+                text: TransferUi.name;
+                placeholder-text: "table name";
+                accessible-label: "Table name";
+                edited(t) => {
+                    TransferUi.name-edited(t);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,57 @@
+import { TextEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ViewUi } from "inspector.slint";
+
+// The selected cell's stored value, at the right of the grid. Text, JSON (pretty-printed) or
+// binary (a hex dump); Rust decides which and says so in `pane-mode`.
+export component ValuePane inherits Rectangle {
+    width: 220px;
+    background: Theme.surface-canvas;
+
+    Rectangle {
+        x: 0px;
+        width: 1px;
+        background: Theme.border-hairline;
+    }
+
+    VerticalLayout {
+        padding-left: 1px;
+
+        Rectangle {
+            height: 26px;
+            background: Theme.surface-raised;
+
+            HorizontalLayout {
+                padding-left: Theme.space-s;
+                padding-right: Theme.space-s;
+                spacing: Theme.space-s;
+
+                Text {
+                    text: ViewUi.pane-mode == 1 ? "JSON" : (ViewUi.pane-mode == 2 ? "Binary" : "Text");
+                    color: Theme.text-primary;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: ViewUi.pane-note;
+                    color: Theme.text-tertiary;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        TextEdit {
+            vertical-stretch: 1;
+            text: ViewUi.pane-text;
+            read-only: true;
+            font-size: 11px;
+            wrap: ViewUi.pane-mode == 2 ? TextWrap.no-wrap : TextWrap.word-wrap;
+            accessible-label: "Value";
+        }
+    }
+}

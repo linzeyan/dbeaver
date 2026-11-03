@@ -1,0 +1,25 @@
+[package]
+name = "driver-etcd"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+async-trait.workspace = true
+base64 = "0.22"
+dbconn = { path = "../../conn" }
+dbhttp = { path = "../../http" }
+dbstream = { path = "../../stream" }
+http = "1"
+serde_json = "1"
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { workspace = true, features = ["full"] }

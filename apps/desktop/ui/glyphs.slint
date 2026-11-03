@@ -1,0 +1,61 @@
+import { Theme } from "theme.slint";
+
+// Drawn rather than typed: a lock or a warning sign as a character depends on which
+// emoji font the machine has, and the software renderer used for `--screenshot` may have none.
+
+// Read-only.
+export component LockGlyph {
+    in property <color> tint: Theme.text-secondary;
+    width: 10px;
+    height: 12px;
+
+    // Shackle.
+    Rectangle {
+        x: 2px;
+        y: 0px;
+        width: 6px;
+        height: 7px;
+        border-width: 1.5px;
+        border-color: root.tint;
+        border-radius: 3px;
+    }
+
+    // Body.
+    Rectangle {
+        y: 5px;
+        height: 7px;
+        background: root.tint;
+        border-radius: 1.5px;
+    }
+}
+
+// Production.
+export component WarnGlyph {
+    width: 12px;
+    height: 11px;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 12;
+        viewbox-height: 11;
+        commands: "M 6 0.5 L 11.5 10.5 L 0.5 10.5 Z";
+        fill: Theme.semantic-danger;
+    }
+
+    Rectangle {
+        x: 5.4px;
+        y: 4px;
+        width: 1.2px;
+        height: 3.5px;
+        background: Theme.surface-canvas;
+    }
+
+    Rectangle {
+        x: 5.4px;
+        y: 8.2px;
+        width: 1.2px;
+        height: 1.2px;
+        background: Theme.surface-canvas;
+    }
+}

@@ -1,0 +1,115 @@
+import { Button, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { MessageLine, BrokerMsgRow } from "broker.slint";
+
+// What the Watch pane (etcd) shows and does. Rust owns the truth (`live_ui.rs`); this is its projection.
+// The rows are `BrokerMsgRow`s and the table is the broker pane's own `MessageLine`: a watch event is
+// a message with a key as its topic, the value as its payload and the revision in the meta column.
+export global LiveUi {
+    in property <bool> open;
+    in property <string> title;
+    in property <string> count-text;
+    in property <string> notice;
+    in property <bool> notice-is-error;
+    in property <bool> paused;
+    in property <[BrokerMsgRow]> messages;
+
+    callback stop();
+    callback clear();
+    callback toggle-pause();
+}
+
+// A bottom pane: a toolbar, the column heads, then the newest events first.
+export component LivePane inherits Rectangle {
+    background: Theme.surface-canvas;
+
+    VerticalLayout {
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            padding-top: Theme.space-xs;
+            padding-bottom: Theme.space-xs;
+            spacing: Theme.space-s;
+
+            Text {
+                horizontal-stretch: 1;
+                text: LiveUi.title + " · " + LiveUi.count-text;
+                overflow: elide;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                vertical-alignment: center;
+                accessible-role: text;
+            }
+
+            Button {
+                text: LiveUi.paused ? "Resume" : "Pause";
+                accessible-label: LiveUi.paused ? "Resume watch" : "Pause watch";
+                clicked => {
+                    LiveUi.toggle-pause();
+                }
+            }
+
+            Button {
+                text: "Clear";
+                accessible-label: "Clear events";
+                clicked => {
+                    LiveUi.clear();
+                }
+            }
+
+            Button {
+                text: "Stop";
+                primary: true;
+                accessible-label: "Stop watching";
+                clicked => {
+                    LiveUi.stop();
+                }
+            }
+        }
+
+        if LiveUi.notice != "": Rectangle {
+            background: LiveUi.notice-is-error ? Theme.semantic-danger.with-alpha(0.12) : Theme.surface-raised;
+            height: notice-text.preferred-height + 2 * Theme.space-xs;
+
+            notice-text := Text {
+                x: Theme.space-s;
+                y: Theme.space-xs;
+                width: parent.width - 2 * Theme.space-s;
+                text: LiveUi.notice;
+                color: LiveUi.notice-is-error ? Theme.semantic-danger-text : Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+        }
+
+        Rectangle {
+            height: 20px;
+            background: Theme.surface-raised;
+
+            HorizontalLayout {
+                padding-left: Theme.space-s;
+                padding-right: Theme.space-s;
+                spacing: Theme.space-s;
+
+                Text { width: 92px; text: "Time (UTC)"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { width: 190px; text: "Key"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { width: 110px; text: "Revision"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { width: 80px; text: "Event"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: "Value"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for entry in LiveUi.messages: MessageLine {
+                entry: entry;
+            }
+        }
+    }
+}

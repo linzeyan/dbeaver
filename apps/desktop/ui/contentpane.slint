@@ -1,0 +1,141 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ContentState } from "content-state.slint";
+import { ResultGrid } from "grid.slint";
+import { FilterBar } from "filterbar.slint";
+import { LivePane, LiveUi } from "live.slint";
+import { EditUi, EditBar } from "editbar.slint";
+import { ViewUi, InspectorStrip } from "inspector.slint";
+import { ValuePane } from "valuepane.slint";
+import { RecordView } from "record.slint";
+import { FindBar } from "findbar.slint";
+
+// The grid (or the record view in its place), the value pane at its right, and under them the
+// inspector strip and the find bar. The Content tab and the Query result both draw this.
+export component GridArea {
+    // The inspector, the value pane and the record view follow the selected cell, however it
+    // moved (a click, the arrows in either view, find). Here and not in the grid, which is not
+    // built while the record view is showing.
+    private property <int> sel-r: ContentState.sel-row;
+    private property <int> sel-c: ContentState.sel-col;
+    changed sel-r => {
+        ViewUi.selection-changed();
+    }
+    changed sel-c => {
+        ViewUi.selection-changed();
+    }
+    init => {
+        ViewUi.selection-changed();
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            Rectangle {
+                horizontal-stretch: 1;
+
+                if !ViewUi.record-open: ResultGrid {
+                    width: parent.width;
+                    height: parent.height;
+                }
+
+                if ViewUi.record-open: RecordView {
+                    width: parent.width;
+                    height: parent.height;
+                }
+            }
+
+            if ViewUi.pane-open: ValuePane { }
+        }
+
+        InspectorStrip { }
+
+        if ViewUi.find-open: FindBar { }
+    }
+}
+
+// The Content tab: filter bar above the grid, the grid below.
+export component ContentPane {
+    VerticalLayout {
+        if ContentState.filter-visible: FilterBar { }
+
+        if ContentState.watch-available && ContentState.filter-visible: HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            padding-bottom: Theme.space-xs;
+            alignment: end;
+
+            Button {
+                text: "Watch";
+                accessible-label: "Watch this key prefix";
+                clicked => {
+                    ContentState.watch();
+                }
+            }
+        }
+
+        if ContentState.filter-visible: Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+
+            if ContentState.has-result: GridArea {
+                // Children of a plain Rectangle are not stretched by anything: say it.
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if ContentState.message != "": Text {
+                text: ContentState.message;
+                color: ContentState.message-is-error ? Theme.semantic-danger-text : Theme.text-data-faint;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+
+            // Covers the grid while the first page is on its way, and says how to give up.
+            if ContentState.veil: Rectangle {
+                background: Theme.surface-canvas.with-alpha(0.85);
+
+                TouchArea { }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: Theme.space-m;
+
+                    Text {
+                        text: ContentState.busy-label + "…";
+                        color: Theme.text-secondary;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Button {
+                            text: "Stop";
+                            accessible-label: "Stop";
+                            clicked => {
+                                ContentState.stop();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if EditUi.has-staged: EditBar { }
+
+        // etcd's Watch: events as they happen, below the grid, until Stop.
+        if LiveUi.open: LivePane {
+            height: 240px;
+        }
+    }
+}

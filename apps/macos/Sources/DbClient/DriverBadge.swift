@@ -10,7 +10,7 @@ import Foundation
 ///
 /// So: a **shape** for the family, and an **abbreviation** for the product. The
 /// shape answers the question that decides the tree's levels and the pane set —
-/// relational, document, wide-column, key-value, warehouse, engine — and the
+/// relational, document, wide-column, key-value — and the
 /// abbreviation answers which of them this is. Neither is the only signal:
 /// wherever these are drawn the full name is on the same row.
 ///
@@ -26,27 +26,17 @@ enum DriverBadge {
         switch scheme {
         // Relational, over a socket. The cylinder is the disk-stack every
         // database drawing has used since before any of these existed.
-        case "postgres", "postgresql", "mysql", "sqlserver", "clickhouse":
+        case "postgres", "postgresql", "mysql", "sqlserver":
             return "cylinder"
         // Relational, and a file on this machine. The distinction earns its own
         // shape because it is the one that changes what the connection form
         // asks for — a path, not a host (`DriverInfo.Shape.file`).
-        case "sqlite", "duckdb":
+        case "sqlite":
             return "externaldrive"
         case "mongodb", "mongodb+srv":
             return "curlybraces"
-        case "cassandra":
-            return "tablecells"
         case "redis":
             return "key"
-        // Warehouses: the thing they have in common is that the data is not
-        // where you are.
-        case "snowflake", "bigquery", "databricks", "athena":
-            return "cloud"
-        // Query engines over somebody else's storage. Neither of these owns a
-        // byte of what it reads, which is why they are not cylinders.
-        case "trino", "flightsql":
-            return "bolt.horizontal"
         default:
             return "cylinder"
         }
@@ -62,18 +52,15 @@ enum DriverBadge {
         case "postgres", "postgresql": return "Pg"
         case "mysql": return "My"
         case "sqlserver": return "MS"
-        case "clickhouse": return "CH"
         case "sqlite": return "Li"
-        case "duckdb": return "Du"
         case "mongodb", "mongodb+srv": return "Mo"
-        case "cassandra": return "Ca"
         case "redis": return "Re"
-        case "snowflake": return "Sf"
-        case "bigquery": return "BQ"
-        case "databricks": return "Db"
-        case "athena": return "At"
-        case "trino": return "Tr"
-        case "flightsql": return "FS"
+        case "singlestore": return "SS"
+        case "elasticsearch": return "ES"
+        case "etcd": return "Ed"
+        case "mqtt", "mqtts": return "Mq"
+        case "kafka": return "Kf"
+        case "nats": return "NT"
         default: return scheme
         }
     }

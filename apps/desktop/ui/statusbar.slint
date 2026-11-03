@@ -1,0 +1,120 @@
+import { Theme } from "theme.slint";
+
+export component StatusBar {
+    in property <string> left-text;
+    in property <string> right-text;
+    // A load is running: a Stop button appears at the right.
+    in property <bool> busy;
+    callback stop();
+    // The tab's connection stopped answering: this sentence replaces the left text (it wins over
+    // whatever a pane would say there) and Reconnect appears beside it.
+    in property <string> down-text;
+    in property <bool> can-reconnect;
+    callback reconnect();
+
+    height: 24px;
+
+    Rectangle {
+        background: Theme.surface-raised;
+
+        // A child of a plain Rectangle is centred unless it is given a position:
+        // without `y` this line sat in the middle of the bar, through the text.
+        Rectangle {
+            y: 0px;
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        HorizontalLayout {
+            // 1px for the line above; the labels centre in what is left.
+            padding-top: 1px;
+            padding-left: Theme.space-m;
+            padding-right: Theme.space-m;
+            spacing: Theme.space-m;
+
+            Text {
+                text: root.down-text != "" ? root.down-text : root.left-text;
+                color: root.down-text != "" ? Theme.semantic-danger-text : Theme.text-secondary;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: text;
+            }
+
+            if root.can-reconnect: Rectangle {
+                width: 76px;
+
+                Rectangle {
+                    x: 0px;
+                    y: 3px;
+                    height: parent.height - 6px;
+                    border-radius: 4px;
+                    background: reconnect-area.has-hover ? Theme.surface-overlay : transparent;
+                    border-width: 1px;
+                    border-color: Theme.border-control;
+
+                    Text {
+                        text: "Reconnect";
+                        color: Theme.text-primary;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    reconnect-area := TouchArea {
+                        clicked => {
+                            root.reconnect();
+                        }
+                        accessible-role: button;
+                        accessible-label: "Reconnect";
+                        accessible-action-default => {
+                            root.reconnect();
+                        }
+                    }
+                }
+            }
+
+            if root.busy: Rectangle {
+                width: 44px;
+
+                Rectangle {
+                    x: 0px;
+                    y: 3px;
+                    height: parent.height - 6px;
+                    border-radius: 4px;
+                    background: stop-area.has-hover ? Theme.surface-overlay : transparent;
+                    border-width: 1px;
+                    border-color: Theme.border-control;
+
+                    Text {
+                        text: "Stop";
+                        color: Theme.text-primary;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    stop-area := TouchArea {
+                        clicked => {
+                            root.stop();
+                        }
+                        accessible-role: button;
+                        accessible-label: "Stop";
+                        accessible-action-default => {
+                            root.stop();
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.right-text;
+                color: Theme.text-tertiary;
+                font-size: 11px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                accessible-role: text;
+            }
+        }
+    }
+}

@@ -93,7 +93,7 @@ enum SchemaMetadataChecks {
     /// that goes wrong: every skip is two counted strings, not one.
     private static func checkTheDeclarationIsFoundBehindEntriesThatAreNotIt() {
         let blob = packed([
-            ("duckdb.rendered_from", "List(Field { name: \"item\" })"),
+            ("vendor.rendered_from", "List(Field { name: \"item\" })"),
             ("something.else", ""),
             (ArrowTable.declaredNotNullKey, "1")
         ])
@@ -102,7 +102,7 @@ enum SchemaMetadataChecks {
 
     private static func checkAKeyThatIsNotTheDeclarationDecidesNothing() {
         expect(
-            read(packed([("duckdb.rendered_from", "1")])).notNull, false,
+            read(packed([("vendor.rendered_from", "1")])).notNull, false,
             "another key holding \"1\"")
     }
 
@@ -201,7 +201,7 @@ enum SchemaMetadataChecks {
     private static func checkTheDeclaredTypeIsReadFromTheFieldAsWritten() {
         expect(
             read(packed([(ArrowTable.declaredTypeKey, "VARCHAR")])).declaredType, "VARCHAR",
-            "the type DuckDB declares for a text column")
+            "the type a server declares for a text column")
         expect(
             read(packed([(ArrowTable.declaredTypeKey, "numeric(12,2)")])).declaredType,
             "numeric(12,2)", "a type whose parameters decide how it compares")
@@ -257,9 +257,9 @@ enum SchemaMetadataChecks {
 
     /// The catalogue wins where there is one, because it is the fuller answer.
     ///
-    /// Measured against DuckDB, which is where the two disagree most: a named
-    /// `ENUM` is `status` in `information_schema` and `ENUM` through the C API,
-    /// because DuckDB does not hand a type's own name to the second one.
+    /// Measured against an engine where the two disagreed most: a named `ENUM` is
+    /// `status` in `information_schema` and `ENUM` through the C API, because it
+    /// did not hand a type's own name to the second one.
     /// Believing the result there would replace a name somebody declared with the
     /// family it belongs to.
     private static func checkTheCatalogueIsBelievedOverTheResult() {
@@ -316,7 +316,7 @@ enum SchemaMetadataChecks {
 
     /// And it reads the capitals a C API answers in.
     ///
-    /// The case is the whole of this: DuckDB hands over `TIMESTAMP WITH TIME
+    /// The case is the whole of this: a C API hands over `TIMESTAMP WITH TIME
     /// ZONE` where PostgreSQL's `format_type` writes the same type in lower case,
     /// and a rule that matched only one of them left the other cut at
     /// `TIMESTAMP WITH TIME…` — the column's zone, which is the reason the label
@@ -328,7 +328,7 @@ enum SchemaMetadataChecks {
             GridRenderer.typeLabel(
                 catalogue: nil, declared: "TIMESTAMP WITH TIME ZONE",
                 kind: .timestamp(tz: true, unit: .micro)),
-            "TIMESTAMPTZ", "the type DuckDB's C API declares for a zoned timestamp")
+            "TIMESTAMPTZ", "the type a C API declares for a zoned timestamp")
         expect(
             GridRenderer.typeLabel(
                 catalogue: nil, declared: "TIME WITH TIME ZONE", kind: .time64(unit: .micro)),

@@ -1,0 +1,917 @@
+import { LineEdit, ComboBox, CheckBox, Button, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DriverBadge } from "badge.slint";
+import { LockGlyph, WarnGlyph } from "glyphs.slint";
+
+// One line of the saved-connection list. `kind`: 0 folder header, 1 "Quick connect",
+// 2 a connection (saved, or the unsaved draft started with "+").
+export struct ConnRow {
+    kind: int,
+    id: string,
+    title: string,
+    badge: string,
+    color: int,
+    read-only: bool,
+    production: bool,
+    selected: bool,
+    expanded: bool,
+    count: int,
+}
+
+// What the form needs to know about each catalogue entry, index-aligned with the Kind picker.
+export struct KindInfo {
+    is-file: bool,
+    honours-ssl: bool,
+    // The password is an API key when no user is given (Elasticsearch).
+    api-key: bool,
+    // Kafka: the Host field is a comma-separated list of bootstrap servers, there is no Port,
+    // and the Database field is replaced by a SASL mechanism picker.
+    bootstrap: bool,
+    default-port: string,
+}
+
+// The form's fields. Text stays text (a half-typed port is not a number yet); Rust parses on use.
+export struct ConnForm {
+    name: string,
+    folder: string,
+    color: int,
+    kind: int,
+    host: string,
+    port: string,
+    database: string,
+    user: string,
+    password: string,
+    saves-password: bool,
+    path: string,
+    ssl-mode: int,
+    ssl-root-cert: string,
+    ssh-host: string,
+    ssh-port: string,
+    ssh-user: string,
+    ssh-secret: string,
+    ssh-key-path: string,
+    timeout: string,
+    read-only: bool,
+    production: bool,
+}
+
+// ---- list ---------------------------------------------------------------------------------
+
+component ColorDot {
+    in property <int> index;
+    width: 8px;
+    height: 8px;
+
+    Rectangle {
+        border-radius: 4px;
+        background: Theme.connection-color(root.index);
+    }
+}
+
+component FolderChevron {
+    in property <bool> expanded;
+    width: 10px;
+    height: 10px;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        commands: root.expanded ? "M 1.5 3 L 8.5 3 L 5 7.5 Z" : "M 3 1.5 L 7.5 5 L 3 8.5 Z";
+        fill: Theme.text-tertiary;
+    }
+}
+
+component RowView {
+    in property <ConnRow> entry;
+    callback clicked();
+
+    height: 28px;
+
+    Rectangle {
+        background: root.entry.selected ? Theme.surface-overlay : (area.has-hover ? Theme.surface-overlay.with-alpha(0.5) : transparent);
+
+        if root.entry.selected: Rectangle {
+            width: 2px;
+            x: 0px;
+            background: Theme.accent-selection;
+        }
+
+        HorizontalLayout {
+            padding-left: root.entry.kind == 2 ? Theme.space-l : Theme.space-m;
+            padding-right: Theme.space-s;
+            spacing: Theme.space-s;
+            alignment: stretch;
+
+            if root.entry.kind == 0: FolderChevron {
+                expanded: root.entry.expanded;
+                y: (parent.height - self.height) / 2;
+            }
+
+            if root.entry.kind == 2: ColorDot {
+                index: root.entry.color;
+                y: (parent.height - self.height) / 2;
+            }
+
+            if root.entry.kind != 0: DriverBadge {
+                text: root.entry.badge;
+                y: (parent.height - self.height) / 2;
+            }
+
+            Text {
+                text: root.entry.title;
+                color: root.entry.kind == 0 ? Theme.text-secondary : Theme.text-primary;
+                font-size: 12px;
+                font-weight: root.entry.kind == 1 || root.entry.kind == 0 ? 600 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.entry.kind == 0: Text {
+                text: root.entry.count;
+                color: Theme.text-tertiary;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            if root.entry.read-only: LockGlyph {
+                y: (parent.height - self.height) / 2;
+            }
+
+            if root.entry.production: WarnGlyph {
+                y: (parent.height - self.height) / 2;
+            }
+        }
+
+        area := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: button;
+            accessible-label: root.entry.title;
+            accessible-action-default => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+component FooterButton {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+
+    Rectangle {
+        background: area.has-hover && root.enabled ? Theme.surface-overlay : transparent;
+        border-radius: 4px;
+
+        Text {
+            text: root.glyph;
+            color: root.enabled ? Theme.text-secondary : Theme.text-data-faint;
+            font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: button;
+            accessible-label: root.label;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// Everything the connections page shows and does. A global rather than a pile of
+// pass-through properties: Rust fills it in once, and the components read it directly.
+export global ConnectionsState {
+    in property <[ConnRow]> rows;
+    in property <string> count-text;
+    in property <string> banner;
+    in property <bool> can-delete;
+    in-out property <string> filter;
+
+    in-out property <ConnForm> form;
+    in property <[string]> kind-labels;
+    in property <[KindInfo]> kinds;
+    in property <bool> dirty;
+    in property <bool> busy;
+    // 0 nothing, 1 progress, 2 success, 3 error.
+    in property <int> status-kind;
+    in property <string> status-text;
+    in property <string> heading;
+    in property <bool> is-saved;
+
+    // 0 none; 1 delete (Cancel / Delete); 2 unsaved edits (Cancel / Discard / Save);
+    // 3 password (Cancel / Connect).
+    in property <int> dialog-kind;
+    in property <string> dialog-title;
+    in property <string> dialog-message;
+
+    callback row-clicked(string, int);
+    callback add();
+    callback remove();
+    callback filter-edited(string);
+    callback form-edited();
+    callback choose-path();
+    callback choose-key();
+    callback test();
+    callback save();
+    callback revert();
+    callback connect();
+    callback dialog-cancel();
+    callback dialog-discard();
+    callback dialog-accept(string);
+}
+
+export component ConnectionList {
+    Rectangle {
+        background: Theme.surface-raised;
+
+        VerticalLayout {
+            padding-top: Theme.space-s;
+
+            HorizontalLayout {
+                padding-left: Theme.space-s;
+                padding-right: Theme.space-s;
+                padding-bottom: Theme.space-s;
+
+                LineEdit {
+                    placeholder-text: "Filter";
+                    text <=> ConnectionsState.filter;
+                    accessible-label: "Filter connections";
+                    edited(text) => {
+                        ConnectionsState.filter-edited(text);
+                    }
+                }
+            }
+
+            if ConnectionsState.banner != "": Rectangle {
+                background: Theme.semantic-danger.with-alpha(0.12);
+                height: banner-text.preferred-height + 2 * Theme.space-s;
+
+                banner-text := Text {
+                    x: Theme.space-m;
+                    y: Theme.space-s;
+                    width: parent.width - 2 * Theme.space-m;
+                    text: ConnectionsState.banner;
+                    color: Theme.semantic-danger-text;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    alignment: start;
+                    for entry in ConnectionsState.rows: RowView {
+                        entry: entry;
+                        clicked => {
+                            ConnectionsState.row-clicked(entry.id, entry.kind);
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-hairline;
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                padding-left: Theme.space-s;
+                padding-right: Theme.space-m;
+                spacing: Theme.space-xs;
+
+                FooterButton {
+                    glyph: "+";
+                    label: "New connection";
+                    clicked => {
+                        ConnectionsState.add();
+                    }
+                }
+
+                FooterButton {
+                    glyph: "−";
+                    label: "Delete connection";
+                    enabled: ConnectionsState.can-delete;
+                    clicked => {
+                        ConnectionsState.remove();
+                    }
+                }
+
+                Text {
+                    text: ConnectionsState.count-text;
+                    color: Theme.text-tertiary;
+                    font-size: 11px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            background: Theme.border-hairline;
+        }
+    }
+}
+
+// ---- form ---------------------------------------------------------------------------------
+
+component Field {
+    in property <string> label;
+
+    VerticalLayout {
+        spacing: 4px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-secondary;
+            font-size: 11px;
+        }
+
+        @children
+    }
+}
+
+component SectionTitle {
+    in property <string> text;
+
+    Text {
+        text: root.text;
+        color: Theme.text-tertiary;
+        font-size: 11px;
+        font-weight: 600;
+    }
+}
+
+component Swatch {
+    in property <int> index;
+    in property <bool> selected;
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+
+    Rectangle {
+        border-radius: 12px;
+        border-width: root.selected ? 2px : 1px;
+        border-color: root.selected ? Theme.text-primary : Theme.border-control;
+        background: Theme.connection-color(root.index);
+
+        // "None" is an empty ring crossed out, so it reads as a choice and not as a gap.
+        if root.index == 0: Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: "M 6 18 L 18 6";
+            stroke: Theme.text-tertiary;
+            stroke-width: 1.5px;
+        }
+
+        area := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: button;
+            accessible-label: "Colour " + root.index;
+            accessible-checkable: true;
+            accessible-checked: root.selected;
+            accessible-action-default => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component ConnectionForm {
+    private property <bool> is-file: ConnectionsState.form.kind >= 0 && ConnectionsState.kinds[ConnectionsState.form.kind].is-file;
+    private property <bool> honours-ssl: ConnectionsState.form.kind >= 0 && ConnectionsState.kinds[ConnectionsState.form.kind].honours-ssl;
+    private property <bool> api-key: ConnectionsState.form.kind >= 0 && ConnectionsState.kinds[ConnectionsState.form.kind].api-key;
+    private property <bool> bootstrap: ConnectionsState.form.kind >= 0 && ConnectionsState.kinds[ConnectionsState.form.kind].bootstrap;
+    private property <string> default-port: ConnectionsState.form.kind >= 0 ? ConnectionsState.kinds[ConnectionsState.form.kind].default-port : "";
+    private property <bool> verifies: ConnectionsState.form.ssl-mode >= 3;
+
+    VerticalLayout {
+    ScrollView {
+        VerticalLayout {
+            alignment: start;
+            padding: Theme.space-l * 2;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    // 420 px when there is room, less when the window is narrow: a fixed
+                    // width made the card wider than the page and the right edge was clipped.
+                    preferred-width: 420px;
+                    max-width: 420px;
+                    min-width: 0px;
+                    background: Theme.surface-raised;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+
+                    VerticalLayout {
+                        padding: Theme.space-l + 4px;
+                        spacing: Theme.space-m;
+
+                        Text {
+                            text: ConnectionsState.heading;
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                        }
+
+                        Field {
+                            label: "Name";
+                            LineEdit {
+                                text <=> ConnectionsState.form.name;
+                                placeholder-text: "Optional";
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        Field {
+                            label: "Folder";
+                            LineEdit {
+                                text <=> ConnectionsState.form.folder;
+                                placeholder-text: "Optional, e.g. clients/acme";
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        Field {
+                            label: "Colour";
+                            HorizontalLayout {
+                                spacing: Theme.space-s;
+                                alignment: start;
+                                for i in [0, 1, 2, 3, 4, 5, 6, 7]: Swatch {
+                                    index: i;
+                                    selected: ConnectionsState.form.color == i;
+                                    clicked => {
+                                        ConnectionsState.form.color = i;
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+                            }
+                        }
+
+                        Field {
+                            label: "Kind";
+                            ComboBox {
+                                model: ConnectionsState.kind-labels;
+                                current-index <=> ConnectionsState.form.kind;
+                                selected => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if root.is-file: Field {
+                            label: "Path";
+                            HorizontalLayout {
+                                spacing: Theme.space-s;
+                                LineEdit {
+                                    text <=> ConnectionsState.form.path;
+                                    placeholder-text: "/path/to/database.db";
+                                    edited => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+
+                                Button {
+                                    text: "Choose…";
+                                    clicked => {
+                                        ConnectionsState.choose-path();
+                                    }
+                                }
+                            }
+                        }
+
+                        if !root.is-file: HorizontalLayout {
+                            spacing: Theme.space-s;
+                            Field {
+                                label: root.bootstrap ? "Bootstrap servers" : "Host";
+                                LineEdit {
+                                    text <=> ConnectionsState.form.host;
+                                    // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
+                                    // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
+                                    min-width: 0px;
+                                    placeholder-text: root.bootstrap ? "host1:9092,host2:9092" : "localhost";
+                                    edited => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+                            }
+
+                            if !root.bootstrap: Field {
+                                width: 96px;
+                                label: "Port";
+                                LineEdit {
+                                    text <=> ConnectionsState.form.port;
+                                    // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
+                                    // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
+                                    min-width: 0px;
+                                    placeholder-text: root.default-port;
+                                    edited => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.bootstrap: Field {
+                            label: "SASL mechanism";
+                            ComboBox {
+                                model: ["None", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"];
+                                current-index: ConnectionsState.form.database == "plain" ? 1 : (ConnectionsState.form.database == "scram-sha-256" ? 2 : (ConnectionsState.form.database == "scram-sha-512" ? 3 : 0));
+                                selected(value) => {
+                                    ConnectionsState.form.database = value == "PLAIN" ? "plain" : (value == "SCRAM-SHA-256" ? "scram-sha-256" : (value == "SCRAM-SHA-512" ? "scram-sha-512" : ""));
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if !root.is-file && !root.bootstrap: Field {
+                            label: "Database";
+                            LineEdit {
+                                text <=> ConnectionsState.form.database;
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if !root.is-file: Field {
+                            label: "User";
+                            LineEdit {
+                                text <=> ConnectionsState.form.user;
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if !root.is-file: Field {
+                            label: root.bootstrap ? "Password" : (root.api-key ? "Password / API key or token" : "Password");
+                            VerticalLayout {
+                                spacing: Theme.space-xs;
+                                LineEdit {
+                                    text <=> ConnectionsState.form.password;
+                                    input-type: password;
+                                    placeholder-text: ConnectionsState.is-saved && ConnectionsState.form.saves-password ? "Leave empty to use the saved password" : (root.api-key ? "With no user: an API key or token" : "");
+                                    edited => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+
+                                CheckBox {
+                                    text: "Save password";
+                                    checked <=> ConnectionsState.form.saves-password;
+                                    toggled => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.honours-ssl: SectionTitle {
+                            text: "SSL";
+                        }
+
+                        if root.honours-ssl: Field {
+                            label: "Mode";
+                            ComboBox {
+                                model: ["Disable", "Prefer", "Require", "Verify CA", "Verify Full"];
+                                current-index <=> ConnectionsState.form.ssl-mode;
+                                selected => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if root.honours-ssl && root.verifies: Field {
+                            label: "Root certificate";
+                            LineEdit {
+                                text <=> ConnectionsState.form.ssl-root-cert;
+                                placeholder-text: "/path/to/ca.pem";
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if !root.is-file: SectionTitle {
+                            text: "SSH tunnel";
+                        }
+
+                        if !root.is-file: HorizontalLayout {
+                            spacing: Theme.space-s;
+                            Field {
+                                label: "SSH host";
+                                LineEdit {
+                                    text <=> ConnectionsState.form.ssh-host;
+                                    // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
+                                    // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
+                                    min-width: 0px;
+                                    placeholder-text: "Empty: connect directly";
+                                    edited => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+                            }
+
+                            if !root.bootstrap: Field {
+                                width: 96px;
+                                label: "Port";
+                                LineEdit {
+                                    text <=> ConnectionsState.form.ssh-port;
+                                    // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
+                                    // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
+                                    min-width: 0px;
+                                    placeholder-text: "22";
+                                    edited => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+                            }
+                        }
+
+                        if !root.is-file && ConnectionsState.form.ssh-host != "": Field {
+                            label: "SSH user";
+                            LineEdit {
+                                text <=> ConnectionsState.form.ssh-user;
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if !root.is-file && ConnectionsState.form.ssh-host != "": Field {
+                            label: "SSH password, or key passphrase";
+                            LineEdit {
+                                text <=> ConnectionsState.form.ssh-secret;
+                                input-type: password;
+                                placeholder-text: "Empty: use the ssh-agent";
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        if !root.is-file && ConnectionsState.form.ssh-host != "": Field {
+                            label: "SSH key file";
+                            HorizontalLayout {
+                                spacing: Theme.space-s;
+                                LineEdit {
+                                    text <=> ConnectionsState.form.ssh-key-path;
+                                    placeholder-text: "Empty: password or agent";
+                                    edited => {
+                                        ConnectionsState.form-edited();
+                                    }
+                                }
+
+                                Button {
+                                    text: "Choose…";
+                                    clicked => {
+                                        ConnectionsState.choose-key();
+                                    }
+                                }
+                            }
+                        }
+
+                        SectionTitle {
+                            text: "Connection";
+                        }
+
+                        Field {
+                            label: "Timeout (seconds)";
+                            LineEdit {
+                                width: 96px;
+                                horizontal-alignment: left;
+                                text <=> ConnectionsState.form.timeout;
+                                placeholder-text: "10";
+                                edited => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+
+                        SectionTitle {
+                            text: "Safety";
+                        }
+
+                        VerticalLayout {
+                            spacing: Theme.space-xs;
+                            CheckBox {
+                                text: "Read-only";
+                                checked <=> ConnectionsState.form.read-only;
+                                toggled => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+
+                            CheckBox {
+                                text: "Production";
+                                checked <=> ConnectionsState.form.production;
+                                toggled => {
+                                    ConnectionsState.form-edited();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+
+        // Pinned under the scrolling card, so Test / Save / Connect are never below the fold.
+        Rectangle {
+            background: Theme.surface-canvas;
+
+            Rectangle {
+                height: 1px;
+                y: 0px;
+                background: Theme.border-hairline;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                padding-top: Theme.space-m;
+                padding-bottom: Theme.space-m;
+
+                VerticalLayout {
+                    width: 420px;
+                    spacing: Theme.space-s;
+
+                        if ConnectionsState.status-kind != 0: Text {
+                        text: ConnectionsState.status-text;
+                        color: ConnectionsState.status-kind == 3 ? Theme.semantic-danger-text : (ConnectionsState.status-kind == 2 ? Theme.accent-execute : Theme.text-secondary);
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                    }
+
+
+                        HorizontalLayout {
+                        spacing: Theme.space-s;
+                        alignment: end;
+
+                        Button {
+                            text: "Test";
+                            enabled: !ConnectionsState.busy;
+                            clicked => {
+                                ConnectionsState.test();
+                            }
+                        }
+
+                        Button {
+                            text: "Save";
+                            enabled: !ConnectionsState.busy;
+                            clicked => {
+                                ConnectionsState.save();
+                            }
+                        }
+
+                        if ConnectionsState.dirty && ConnectionsState.is-saved: Button {
+                            text: "Revert";
+                            enabled: !ConnectionsState.busy;
+                            clicked => {
+                                ConnectionsState.revert();
+                            }
+                        }
+
+                        Button {
+                            text: "Connect";
+                            primary: true;
+                            enabled: !ConnectionsState.busy;
+                            clicked => {
+                                ConnectionsState.connect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- dialogs ------------------------------------------------------------------------------
+
+// One modal card over a scrim, used for the three questions the page asks.
+// `kind`: 1 delete (Cancel / Delete), 2 unsaved edits (Cancel / Discard / Save),
+// 3 password (Cancel / Connect).
+export component ConnectionDialog {
+    in-out property <string> secret-text;
+
+    visible: ConnectionsState.dialog-kind != 0;
+
+    Rectangle {
+        background: #00000066;
+
+        // Swallows clicks so the page below is inert while a question is open.
+        TouchArea { }
+
+        Rectangle {
+            width: 380px;
+            height: card.preferred-height;
+            background: Theme.surface-raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-control;
+
+            card := VerticalLayout {
+                padding: Theme.space-l + 4px;
+                spacing: Theme.space-m;
+
+                Text {
+                    text: ConnectionsState.dialog-title;
+                    color: Theme.text-primary;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+
+                Text {
+                    text: ConnectionsState.dialog-message;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                if ConnectionsState.dialog-kind == 3: LineEdit {
+                    text <=> root.secret-text;
+                    input-type: password;
+                    placeholder-text: "Password (empty for none)";
+                    accessible-label: "Password";
+                    accepted => {
+                        ConnectionsState.dialog-accept(root.secret-text);
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-s;
+                    alignment: end;
+
+                    Button {
+                        text: "Cancel";
+                        clicked => {
+                            ConnectionsState.dialog-cancel();
+                        }
+                    }
+
+                    if ConnectionsState.dialog-kind == 2: Button {
+                        text: "Discard";
+                        clicked => {
+                            ConnectionsState.dialog-discard();
+                        }
+                    }
+
+                    Button {
+                        text: ConnectionsState.dialog-kind == 1 ? "Delete" : (ConnectionsState.dialog-kind == 2 ? "Save" : "Connect");
+                        primary: true;
+                        clicked => {
+                            ConnectionsState.dialog-accept(ConnectionsState.dialog-kind == 3 ? root.secret-text : "");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// The whole page for a tab with no connection: list in the sidebar slot, card beside it.
+export component ConnectionsPage {
+    HorizontalLayout {
+        ConnectionList {
+            width: 240px;
+        }
+
+        ConnectionForm {
+            horizontal-stretch: 1;
+        }
+    }
+}

@@ -1,0 +1,311 @@
+import { LineEdit, ListView, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DdlUi } from "sheet.slint";
+
+// One line of the tree. `kind`: 0 current database, 1 other database, 2 schema, 3 table
+// (and other relations), 4 view, 5 materialized view, 6 routines group, 7 routine,
+// 8 sequences group, 9 sequence.
+export struct NavRow {
+    label: string,
+    depth: int,
+    kind: int,
+    expanded: bool,
+    expandable: bool,
+    selected: bool,
+}
+
+// What the sidebar shows and does. Rust owns the tree; these are a projection of it.
+export global NavState {
+    in property <[NavRow]> rows;
+    // "No matches" / "No schemas" and the like, shown in place of an empty tree.
+    in property <string> message;
+    // The last failure, above the tree.
+    in property <string> error;
+    in property <string> count-text;
+    in property <bool> busy;
+    in-out property <string> filter;
+    // What the connection can change (its surface), and what the selection allows.
+    in property <bool> can-write;
+    in property <bool> can-change-relations;
+    in property <bool> can-change-databases;
+    // MySQL: the schema rows are the databases, so they carry Drop Database.
+    in property <bool> schema-is-database;
+    in property <bool> can-drop-selected;
+
+    callback row-clicked(int);
+    callback row-toggled(int);
+    callback row-double-clicked(int);
+    callback switch-to(int);
+    callback open-in-new-tab(int);
+    callback filter-edited(string);
+    callback refresh();
+    callback drop-relation(int);
+    callback empty-relation(int);
+    callback rename-relation(int);
+    callback drop-database(int);
+    callback drop-selected();
+
+    public pure function glyph(kind: int) -> string {
+        if kind == 0 || kind == 1 || kind == 2 {
+            return "⛁";
+        }
+        if kind == 3 {
+            return "▤";
+        }
+        if kind == 4 {
+            return "◉";
+        }
+        if kind == 5 {
+            return "◎";
+        }
+        if kind == 6 || kind == 7 {
+            return "ƒ";
+        }
+        return "#";
+    }
+}
+
+component Row {
+    in property <NavRow> entry;
+    in property <int> index;
+
+    height: 24px;
+
+    Rectangle {
+        background: root.entry.selected ? Theme.accent-selection.with-alpha(0.22) : (area.has-hover ? Theme.surface-overlay : transparent);
+
+        HorizontalLayout {
+            padding-left: Theme.space-s + root.entry.depth * 14px;
+            padding-right: Theme.space-s;
+            spacing: Theme.space-xs;
+
+            // Disclosure. Rows that cannot expand keep the width so labels line up.
+            Rectangle {
+                width: 14px;
+                if root.entry.expandable: Text {
+                    text: root.entry.expanded ? "▾" : "▸";
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                disclosure := TouchArea {
+                    enabled: root.entry.expandable;
+                    clicked => {
+                        NavState.row-toggled(root.index);
+                    }
+                }
+            }
+
+            Text {
+                width: 14px;
+                text: NavState.glyph(root.entry.kind);
+                color: root.entry.kind == 1 ? Theme.text-tertiary : Theme.text-secondary;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.entry.label;
+                // Already middle-truncated by Rust where it matters; `elide` is the safety net.
+                overflow: elide;
+                color: root.entry.kind == 1 ? Theme.text-secondary : Theme.text-primary;
+                font-size: 12px;
+                font-weight: (root.entry.kind == 0 || root.entry.kind == 6 || root.entry.kind == 8) ? 600 : 400;
+                vertical-alignment: center;
+            }
+        }
+
+        area := TouchArea {
+            // Behind the disclosure's own area: a click on the triangle toggles, anywhere
+            // else on the row selects.
+            z: -1;
+            clicked => {
+                NavState.row-clicked(root.index);
+            }
+            double-clicked => {
+                NavState.row-double-clicked(root.index);
+            }
+            accessible-role: list-item;
+            accessible-label: root.entry.label;
+            accessible-item-selectable: true;
+            accessible-item-selected: root.entry.selected;
+            accessible-expandable: root.entry.expandable;
+            accessible-expanded: root.entry.expanded;
+        }
+
+        if (root.entry.kind == 3 || root.entry.kind == 4 || root.entry.kind == 5) && NavState.can-change-relations: ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: "Rename…";
+                    activated => {
+                        NavState.rename-relation(root.index);
+                    }
+                }
+                MenuItem {
+                    title: "Empty…";
+                    enabled: root.entry.kind == 3;
+                    activated => {
+                        NavState.empty-relation(root.index);
+                    }
+                }
+                MenuItem {
+                    title: "Drop…";
+                    activated => {
+                        NavState.drop-relation(root.index);
+                    }
+                }
+            }
+        }
+
+        if root.entry.kind == 2 && NavState.schema-is-database && NavState.can-change-databases: ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: "Drop Database…";
+                    activated => {
+                        NavState.drop-database(root.index);
+                    }
+                }
+            }
+        }
+
+        // Only database rows have a context menu; "Switch to X" comes first.
+        if root.entry.kind == 0 || root.entry.kind == 1: ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: "Switch to " + root.entry.label;
+                    enabled: root.entry.kind == 1;
+                    activated => {
+                        NavState.switch-to(root.index);
+                    }
+                }
+                MenuItem {
+                    title: "Open in New Tab";
+                    activated => {
+                        NavState.open-in-new-tab(root.index);
+                    }
+                }
+                if NavState.can-change-databases && root.entry.kind == 1: MenuItem {
+                    title: "Drop Database…";
+                    activated => {
+                        NavState.drop-database(root.index);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Navigator inherits Rectangle {
+    background: Theme.surface-raised;
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.border-hairline;
+    }
+
+    VerticalLayout {
+        padding-top: Theme.space-s;
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            padding-bottom: Theme.space-s;
+
+            LineEdit {
+                placeholder-text: "Filter";
+                text <=> NavState.filter;
+                accessible-label: "Filter objects";
+                edited(text) => {
+                    NavState.filter-edited(text);
+                }
+            }
+        }
+
+        if NavState.error != "": Rectangle {
+            background: Theme.semantic-danger.with-alpha(0.12);
+            height: error-text.preferred-height + 2 * Theme.space-s;
+
+            error-text := Text {
+                x: Theme.space-s;
+                y: Theme.space-s;
+                width: parent.width - 2 * Theme.space-s;
+                text: NavState.error;
+                color: Theme.semantic-danger-text;
+                font-size: 11px;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+        }
+
+        if NavState.message != "": HorizontalLayout {
+            padding-top: Theme.space-l;
+            Text {
+                text: NavState.message;
+                color: Theme.text-tertiary;
+                font-size: 12px;
+                horizontal-alignment: center;
+                accessible-role: text;
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for entry[index] in NavState.rows: Row {
+                entry: entry;
+                index: index;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        HorizontalLayout {
+            height: 32px;
+            padding-left: Theme.space-m;
+            padding-right: Theme.space-s;
+            spacing: Theme.space-xs;
+
+            Text {
+                horizontal-stretch: 1;
+                text: NavState.busy ? "Loading…" : NavState.count-text;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                vertical-alignment: center;
+                accessible-role: text;
+            }
+
+            if NavState.can-write: Button {
+                text: "+";
+                width: 28px;
+                accessible-label: "New Table";
+                clicked => {
+                    DdlUi.new-table();
+                }
+            }
+
+            if NavState.can-write: Button {
+                text: "−";
+                width: 28px;
+                enabled: NavState.can-drop-selected;
+                accessible-label: "Drop selected";
+                clicked => {
+                    NavState.drop-selected();
+                }
+            }
+
+            Button {
+                text: "Refresh";
+                accessible-label: "Refresh";
+                clicked => {
+                    NavState.refresh();
+                }
+            }
+        }
+    }
+}

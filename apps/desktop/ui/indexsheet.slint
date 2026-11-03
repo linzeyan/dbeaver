@@ -1,0 +1,124 @@
+import { Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DdlUi, DdlSheetBase, Check, FormRow, FormError } from "sheet.slint";
+
+export struct KeyRow {
+    // 0 is "Choose…"; n is column n - 1.
+    column: int,
+    // Foreign keys: the referenced column typed beside it.
+    other: string,
+}
+
+export global IndexUi {
+    // 0 create, 1 drop.
+    in property <int> mode;
+    in property <string> name;
+    in property <bool> unique;
+    in property <bool> show-method;
+    in property <[string]> methods;
+    in property <int> method;
+    // "Choose…" followed by the table's columns.
+    in property <[string]> column-choices;
+    in property <[KeyRow]> rows;
+    in property <bool> can-add;
+    in property <bool> can-remove;
+    in property <string> form-error;
+
+    callback name-edited(string);
+    callback unique-toggled(bool);
+    callback method-picked(int);
+    callback row-column-picked(int, int);
+    callback add-row();
+    callback remove-row(int);
+}
+
+export component IndexSheet inherits DdlSheetBase {
+    if IndexUi.mode == 0: VerticalLayout {
+        spacing: Theme.space-s;
+
+        FormRow {
+            label: "Name";
+            LineEdit {
+                placeholder-text: "index name";
+                text: IndexUi.name;
+                accessible-label: "Index name";
+                init => {
+                    self.focus();
+                }
+                edited(t) => {
+                    IndexUi.name-edited(t);
+                }
+            }
+        }
+
+        FormRow {
+            label: "Unique";
+            Check {
+                text: "Unique";
+                checked: IndexUi.unique;
+                toggled(on) => {
+                    IndexUi.unique-toggled(on);
+                }
+            }
+        }
+
+        if IndexUi.show-method: FormRow {
+            label: "Method";
+            ComboBox {
+                model: IndexUi.methods;
+                current-index: IndexUi.method;
+                accessible-label: "Index method";
+                selected(v) => {
+                    IndexUi.method-picked(self.current-index);
+                }
+            }
+        }
+
+        Text {
+            text: "Key columns, in order";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+        }
+
+        ListView {
+            height: min(160px, IndexUi.rows.length * 32px + 4px);
+            for row[i] in IndexUi.rows: HorizontalLayout {
+                height: 32px;
+                spacing: Theme.space-xs;
+                ComboBox {
+                    model: IndexUi.column-choices;
+                    current-index: row.column;
+                    accessible-label: "Key column";
+                    selected(v) => {
+                        IndexUi.row-column-picked(i, self.current-index);
+                    }
+                }
+
+                Button {
+                    text: "−";
+                    width: 28px;
+                    enabled: IndexUi.can-remove;
+                    accessible-label: "Remove key column";
+                    clicked => {
+                        IndexUi.remove-row(i);
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Add Column";
+                enabled: IndexUi.can-add;
+                clicked => {
+                    IndexUi.add-row();
+                }
+            }
+        }
+
+        if IndexUi.form-error != "": FormError {
+            text: IndexUi.form-error;
+        }
+    }
+}

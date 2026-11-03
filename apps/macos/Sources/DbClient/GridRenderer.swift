@@ -225,10 +225,9 @@ final class GridRenderer {
     ///
     /// **The catalogue first.** A browse is `SELECT *` of a relation, so the
     /// relation's own declaration describes every column on screen, and it is the
-    /// fuller answer where both exist: DuckDB's `information_schema` says
-    /// `INTEGER[3]`, `STRUCT(qty INTEGER, unit VARCHAR)` and `status` for the
-    /// three columns whose result-side answer is `ARRAY`, `STRUCT` and `ENUM` —
-    /// DuckDB hands a named type's own name to SQL and not to its C API.
+    /// fuller answer where both exist: an engine's `information_schema` can say
+    /// `status` for a column whose result-side answer is `ENUM`, because a named
+    /// type's own name is handed to SQL and not always to a C API.
     ///
     /// **Then what the result declared for itself**, which is the half the
     /// catalogue cannot reach: a query pane's columns can be expressions, aliases
@@ -261,7 +260,7 @@ final class GridRenderer {
     ///
     /// Matched without regard to case, and answering in the case it was asked in,
     /// because the two sources spell the same type differently: PostgreSQL's
-    /// `format_type` renders `timestamp with time zone` and DuckDB's C API
+    /// `format_type` renders `timestamp with time zone` and a C API may answer
     /// `TIMESTAMP WITH TIME ZONE`. A rule that read only one of them would leave
     /// the other truncated — and `TIMESTAMPtz` in a header of `VARCHAR` and
     /// `DECIMAL` would look like a bug in the shortening rather than a type name.

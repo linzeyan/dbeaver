@@ -1,0 +1,21 @@
+[package]
+name = "driver-kafka"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dbconn = { path = "../../conn" }
+dbstream = { path = "../../stream" }
+rskafka = { version = "0.6", default-features = false, features = ["transport-tls", "compression-gzip", "compression-lz4", "compression-snappy", "compression-zstd"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+percent-encoding = "2"
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+rskafka = { version = "0.6", default-features = false }
+tokio = { workspace = true, features = ["full"] }

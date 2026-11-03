@@ -1,0 +1,1179 @@
+//! The Query view: runs the buffer (or a script) on the connection and shows what comes back.
+//!
+//! The rules that need no window — what to run, where an error lands, how an outcome reads, the
+//! buffers — are in `state::query` and are unit tested there. This file starts the work on the
+//! tokio runtime and applies its events on the UI thread.
+//!
+//! How a run is held, because a Run Script is a sequence and not one answer:
+//! * The executor takes `conn.lane()` **once, for the whole run**, so no other statement of the
+//!   connection slips in between the statements of a script. Stop does not take the lane: it calls
+//!   `driver().cancel()`, which exists to interrupt whoever holds it.
+//! * The executor sends [`Event`]s, each applied with `upgrade_in_event_loop`. `bridge::spawn`
+//!   delivers one result; a result that fills in batch by batch needs many, so the same
+//!   mechanism is used directly.
+//! * Every event carries the run's generation. A run that is replaced, or whose buffer is closed,
+//!   leaves events that find a newer generation (or nothing) and are dropped.
+//! * Only the **last result set with rows** is kept (`GridModel` holds one result): the other
+//!   statements keep a one-line summary in the outcome list.
+//!
+//! Selection: the editor (`ui/editor.slint`) reads the `TextInput`'s byte offsets, `editor::UiEditor`
+//! turns them into characters, and ⌘R runs `dbsql::target` of that selection: the selected text, or
+//! the statement the caret is in.
+//!
+//! Phase 10 adds, on this path: the production-danger question before a run, Explain (the same run
+//! with the dialect's prefix, whose rows are then read as a plan), and a history entry per statement.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
+use dbengine::Connection;
+use dbengine::ops::query;
+use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
+
+use crate::app::{AppWindow, BufferItem, ContentState, GridColumn, OutcomeRow, QueryUi, Shell};
+use crate::bridge::RunningTask;
+use crate::connect_ui::with_shell;
+use crate::content::{BATCH_ROWS, Generation, MAX_ROWS, rows_to_keep};
+use crate::editor::EditorHandle;
+use crate::grid::format;
+use crate::grid::model::GridModel;
+use crate::state::plan::flatten;
+use crate::state::query::{
+    Ending, ending_text, error_spot, quote_statement, script_statements, slice_chars,
+    statement_to_run, summary_line,
+};
+use crate::state::{TabId, ViewTab};
+use crate::store::history::Origin;
+
+const IDLE_HINT: &str =
+    "Run the statement with ⌘R, or the whole buffer statement by statement with ⌥⌘R.";
+
+// ---- the work ---------------------------------------------------------------------------------
+
+/// What the executor tells the UI thread, in order.
+enum Event {
+    Begin(usize),
+    /// The statement has result columns.
+    Schema(SchemaRef),
+    Batch(RecordBatch),
+    Finished {
+        index: usize,
+        ending: Ending,
+        millis: u128,
+        /// The server's error position (1-based characters into the statement sent).
+        position: Option<u32>,
+    },
+    /// Nothing more will come.
+    End,
+}
+
+/// Runs `jobs` in order on the lane and stops at the first statement that does not succeed.
+async fn execute(
+    conn: Arc<Connection>,
+    jobs: Vec<String>,
+    stop: Arc<AtomicBool>,
+    emit: impl Fn(Event),
+) {
+    let _lane = conn.lane().await;
+    for (index, sql) in jobs.iter().enumerate() {
+        // A Stop pressed while this run waited for the lane, or between two statements.
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        emit(Event::Begin(index));
+        let started = Instant::now();
+        let failed = |e: dbconn::DbError| {
+            let position = e.statement_position();
+            let ending = if e.is_cancelled() {
+                Ending::Stopped
+            } else {
+                Ending::Failed(e.to_string())
+            };
+            Event::Finished {
+                index,
+                ending,
+                millis: started.elapsed().as_millis(),
+                position,
+            }
+        };
+        let mut stream = match query::run(&conn, sql, BATCH_ROWS).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                emit(failed(e));
+                break;
+            }
+        };
+        let columns = !stream.schema().fields().is_empty();
+        if columns {
+            emit(Event::Schema(stream.schema()));
+        }
+        let mut rows = 0usize;
+        let mut capped = false;
+        let error = loop {
+            match stream.next_batch().await {
+                Ok(Some(batch)) => {
+                    rows += batch.num_rows();
+                    emit(Event::Batch(batch));
+                    if rows >= MAX_ROWS {
+                        capped = true;
+                        break None;
+                    }
+                }
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            }
+        };
+        if let Some(e) = error {
+            emit(failed(e));
+            break;
+        }
+        emit(Event::Finished {
+            index,
+            ending: Ending::Done {
+                columns,
+                rows,
+                affected: stream.rows_affected(),
+                capped,
+            },
+            millis: started.elapsed().as_millis(),
+            position: None,
+        });
+    }
+    emit(Event::End);
+}
+
+// ---- state ------------------------------------------------------------------------------------
+
+struct Outcome {
+    text: String,
+    ending: Ending,
+    millis: Option<u128>,
+}
+
+#[derive(Default)]
+struct RunState {
+    /// A run is in flight (from Run until its `End`).
+    active: bool,
+    stopping: bool,
+    task: Option<RunningTask>,
+    is_script: bool,
+    outcomes: Vec<Outcome>,
+    /// The outcome the user chose, once they have; before that, the latest with rows.
+    chosen: Option<usize>,
+    /// The outcome whose rows `model` holds.
+    held: Option<usize>,
+    pending_schema: Option<SchemaRef>,
+    /// A single statement's result line (`2 rows affected · 12 ms`, or the error).
+    message: String,
+    message_is_error: bool,
+    footer: String,
+    footer_is_error: bool,
+    started: Option<Instant>,
+    /// The buffer as it was sent, and where each statement sat in it, so an error position can be
+    /// mapped back. Compared with the editor before a caret is placed.
+    snapshot: String,
+    spans: Vec<dbsql::Span>,
+    failed_at: Option<usize>,
+    /// This run is an Explain: `Some(product)`. Its rows are read as a plan when it ends, and it
+    /// is not put in the history.
+    explain: Option<String>,
+}
+
+pub struct TabRun {
+    model: Rc<GridModel>,
+    column_rows: Rc<VecModel<GridColumn>>,
+    generation: Generation,
+    st: RefCell<RunState>,
+}
+
+impl TabRun {
+    fn new() -> Self {
+        TabRun {
+            model: Rc::new(GridModel::new()),
+            column_rows: Rc::new(VecModel::default()),
+            generation: Generation::default(),
+            st: RefCell::new(RunState::default()),
+        }
+    }
+
+    /// Rows held, for tests and the probe.
+    #[allow(dead_code)]
+    pub fn rows(&self) -> usize {
+        self.model.rows()
+    }
+}
+
+pub(crate) type Key = (TabId, u64);
+
+#[derive(Default)]
+pub struct Controller {
+    runs: RefCell<HashMap<Key, Rc<TabRun>>>,
+    /// Whose grid `ContentState` holds. The Content tab clears this whenever it paints.
+    installed: Cell<Option<Key>>,
+    /// Whose text the editor holds.
+    shown_buffer: Cell<Option<Key>>,
+    buffers: Rc<VecModel<BufferItem>>,
+    outcomes: Rc<VecModel<OutcomeRow>>,
+    select_serial: Cell<i32>,
+    /// A run waiting for the danger dialog's answer: `script`.
+    danger_pending: Cell<Option<bool>>,
+}
+
+impl Controller {
+    /// The Content tab drew `ContentState`: the Query grid must be installed again next time.
+    pub(crate) fn forget_installed(&self) {
+        self.installed.set(None);
+    }
+
+    fn get(&self, key: Key) -> Option<Rc<TabRun>> {
+        self.runs.borrow().get(&key).cloned()
+    }
+
+    fn get_or_create(&self, key: Key) -> Rc<TabRun> {
+        self.runs
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| Rc::new(TabRun::new()))
+            .clone()
+    }
+}
+
+/// The active tab's id, its active buffer's id, its connection and its view.
+pub(crate) fn active(shell: &Rc<Shell>) -> (Key, Option<Arc<Connection>>, ViewTab) {
+    let state = shell.state.borrow();
+    let tab = state.tabs.active();
+    ((tab.id, tab.query.active().id), tab.conn.clone(), tab.view)
+}
+
+/// The rows of the active Query buffer's grid, for copy, find and the value pane.
+pub(crate) fn grid_model(shell: &Rc<Shell>) -> Option<Rc<GridModel>> {
+    let (key, _, view) = active(shell);
+    if view != ViewTab::Query {
+        return None;
+    }
+    shell.query.get(key).map(|tr| tr.model.clone())
+}
+
+fn project_columns(tr: &TabRun) {
+    tr.column_rows.set_vec(
+        tr.model
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| GridColumn {
+                name: f.name().as_str().into(),
+                type_label: format::column_type_label(f).into(),
+                sort: 0,
+            })
+            .collect::<Vec<_>>(),
+    );
+}
+
+/// Replaces a model's rows only when they differ: rebuilding the buffer strip would close a name
+/// field that is open in it.
+fn sync_vec<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    let same = model.row_count() == rows.len()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, r)| model.row_data(i).as_ref() == Some(r));
+    if !same {
+        model.set_vec(rows);
+    }
+}
+
+// ---- starting a run ---------------------------------------------------------------------------
+
+fn start(shell: &Rc<Shell>, script: bool) {
+    begin(shell, script, false, None);
+}
+
+/// Starts a run. `confirmed`: the danger question was answered yes. `explain`: `(prefix,
+/// product)` to put before each statement, for Explain.
+fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(String, String)>) {
+    let (key, conn, view) = active(shell);
+    let Some(conn) = conn else { return };
+    if view != ViewTab::Query {
+        return;
+    }
+    let Some(ui) = shell.ui.upgrade() else { return };
+    let editor = crate::editor::UiEditor {
+        ui: shell.ui.clone(),
+    };
+    let text = editor.text();
+    let dialect = dbsql::for_scheme(conn.scheme());
+    // MongoDB and Redis have no SQL dialect here: one buffer is one statement for them.
+    let splits = conn.dialect().is_some();
+    let spans = if script {
+        script_statements(&text, dialect, splits)
+    } else {
+        let (from, to) = editor.selection();
+        statement_to_run(&text, Some(from..to), dialect, splits)
+            .into_iter()
+            .collect()
+    };
+    let tr = shell.query.get_or_create(key);
+    if tr.st.borrow().active {
+        return;
+    }
+    if spans.is_empty() {
+        let mut st = tr.st.borrow_mut();
+        *st = RunState {
+            message: "Nothing to run.".into(),
+            ..RunState::default()
+        };
+        drop(st);
+        reset_result(&tr);
+        push(shell);
+        return;
+    }
+    let statements: Vec<String> = spans
+        .iter()
+        .map(|s| slice_chars(&text, s).to_owned())
+        .collect();
+
+    // A production tab asks before a statement that changes what a relation is.
+    let production = shell.state.borrow().tabs.active().safety.production;
+    if production && !confirmed && explain.is_none() && splits {
+        let worst = statements
+            .iter()
+            .map(|s| dbsql::danger(s, dialect))
+            .max()
+            .unwrap_or(dbsql::Danger::Safe);
+        if worst >= dbsql::Danger::Dangerous {
+            let g = ui.global::<QueryUi>();
+            g.set_danger_title(
+                format!(
+                    "Run a {} statement on a production connection?",
+                    worst.name()
+                )
+                .into(),
+            );
+            let what = if statements.len() == 1 {
+                format!("“{}”", quote_statement(&statements[0]))
+            } else {
+                format!(
+                    "{} statements, the worst of them classed {}",
+                    statements.len(),
+                    worst.name()
+                )
+            };
+            g.set_danger_message(
+                format!(
+                    "{what}\n\nThis connection is marked production. It cannot always be undone."
+                )
+                .into(),
+            );
+            shell.query.danger_pending.set(Some(script));
+            g.set_danger_open(true);
+            return;
+        }
+    }
+
+    let jobs: Vec<String> = match &explain {
+        Some((prefix, _)) => statements.iter().map(|s| format!("{prefix} {s}")).collect(),
+        None => statements,
+    };
+    shell.editor.clear_plan(key);
+    let number = tr.generation.bump();
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let (stop, conn) = (stop.clone(), conn.clone());
+        let mut st = tr.st.borrow_mut();
+        *st = RunState {
+            active: true,
+            is_script: script,
+            started: Some(Instant::now()),
+            snapshot: text,
+            spans,
+            explain: explain.map(|(_, product)| product),
+            task: Some(RunningTask::new("Running", move || {
+                stop.store(true, Ordering::SeqCst);
+                let driver = conn.driver().clone();
+                dbengine::runtime().spawn(async move {
+                    // A cancel that finds nothing running still succeeds.
+                    let _ = driver.cancel().await;
+                });
+            })),
+            ..RunState::default()
+        };
+    }
+    reset_result(&tr);
+    push(shell);
+
+    let ui = shell.ui.clone();
+    dbengine::runtime().spawn(execute(conn, jobs, stop, move |event| {
+        let _ = ui.upgrade_in_event_loop(move |_window| {
+            with_shell(|shell| apply(shell, key, number, event))
+        });
+    }));
+}
+
+/// The danger dialog was answered.
+pub(crate) fn danger_answer(shell: &Rc<Shell>, yes: bool) {
+    if let Some(ui) = shell.ui.upgrade() {
+        ui.global::<QueryUi>().set_danger_open(false);
+        // Takes the keyboard back for the editor (a selection request focuses it).
+        let editor = crate::editor::UiEditor {
+            ui: shell.ui.clone(),
+        };
+        let (from, to) = editor.selection();
+        editor.set_selection(from, to);
+    }
+    let pending = shell.query.danger_pending.take();
+    if let (true, Some(script)) = (yes, pending) {
+        begin(shell, script, true, None);
+    }
+}
+
+/// ⌥⌘E: the target statement, asked of the server for its plan.
+pub(crate) fn explain(shell: &Rc<Shell>) {
+    let (key, conn, view) = active(shell);
+    let Some(conn) = conn else { return };
+    if view != ViewTab::Query {
+        return;
+    }
+    let Some(dialect) = conn.dialect() else {
+        return;
+    };
+    let tab = key.0;
+    if let Some(product) = shell.editor.cached_product(tab, &conn) {
+        explain_with(shell, dialect.explain_prefix, &product);
+        return;
+    }
+    // Asked once per connection, then kept on the tab.
+    let asked = conn.clone();
+    crate::bridge::spawn(
+        &shell.ui,
+        async move {
+            let driver = asked.driver().clone();
+            // Not on the lane: `server_info` is metadata and a run may hold the lane for minutes.
+            driver.server_info().await.map(|i| i.product)
+        },
+        move |_ui: AppWindow, product| {
+            with_shell(|shell| {
+                let product = product.unwrap_or_default();
+                shell
+                    .editor
+                    .cache_product(tab, conn.clone(), product.clone());
+                explain_with(shell, dialect.explain_prefix, &product);
+            })
+        },
+    );
+}
+
+fn explain_with(shell: &Rc<Shell>, dialect_prefix: Option<&'static str>, product: &str) {
+    // The machine-readable form where the product has one, else the dialect's prose EXPLAIN.
+    let Some(prefix) = dbsql::plan::prefix(product).or(dialect_prefix) else {
+        return;
+    };
+    begin(
+        shell,
+        false,
+        true,
+        Some((prefix.to_owned(), product.to_owned())),
+    );
+}
+
+fn reset_result(tr: &TabRun) {
+    tr.model.reset(Arc::new(arrow::datatypes::Schema::empty()));
+    tr.column_rows.set_vec(Vec::new());
+}
+
+/// ⌘. / the Stop button.
+pub(crate) fn stop(shell: &Rc<Shell>) {
+    let (key, _, _) = active(shell);
+    let Some(tr) = shell.query.get(key) else {
+        return;
+    };
+    let task = {
+        let mut st = tr.st.borrow_mut();
+        if !st.active {
+            return;
+        }
+        st.stopping = true;
+        st.task.take()
+    };
+    // Whatever was running ends with a "cancelled" error, which `execute` reports as stopped.
+    if let Some(task) = task {
+        task.stop();
+    }
+    push(shell);
+}
+
+// ---- applying events --------------------------------------------------------------------------
+
+fn apply(shell: &Rc<Shell>, key: Key, number: u64, event: Event) {
+    let Some(tr) = shell.query.get(key) else {
+        return;
+    };
+    if !tr.generation.is_current(number) {
+        return;
+    }
+    let mut caret = None;
+    let mut failed_statement = false;
+    let mut history_entry = None;
+    let mut plan_rows: Option<(String, Vec<Vec<String>>)> = None;
+    {
+        let mut st = tr.st.borrow_mut();
+        match event {
+            Event::Begin(index) => {
+                let text = st
+                    .spans
+                    .get(index)
+                    .map(|s| quote_statement(slice_chars(&st.snapshot, s)))
+                    .unwrap_or_default();
+                st.outcomes.push(Outcome {
+                    text,
+                    ending: Ending::Running,
+                    millis: None,
+                });
+            }
+            Event::Schema(schema) => {
+                if st.is_script {
+                    // Replaces the held result only once a row arrives (or the statement ends
+                    // with none and nothing is held): a later statement with no rows must not
+                    // wipe the rows of an earlier one.
+                    st.pending_schema = Some(schema);
+                } else {
+                    tr.model.reset(schema);
+                    st.held = Some(0);
+                    project_columns(&tr);
+                }
+            }
+            Event::Batch(batch) => {
+                if let Some(schema) = st.pending_schema.take() {
+                    tr.model.reset(schema);
+                    st.held = Some(st.outcomes.len().saturating_sub(1));
+                    project_columns(&tr);
+                }
+                let keep = rows_to_keep(tr.model.rows(), batch.num_rows());
+                if keep > 0 {
+                    tr.model.append(batch.slice(0, keep));
+                }
+            }
+            Event::Finished {
+                index,
+                ending,
+                millis,
+                position,
+            } => {
+                if let Some(schema) = st.pending_schema.take()
+                    && st.held.is_none()
+                {
+                    // Columns and no rows, and nothing else to show: show the empty result.
+                    tr.model.reset(schema);
+                    st.held = Some(index);
+                    project_columns(&tr);
+                }
+                if st.held == Some(index) {
+                    tr.model.set_exhausted(true);
+                }
+                if let Some(o) = st.outcomes.get_mut(index) {
+                    o.ending = ending.clone();
+                    o.millis = Some(millis);
+                }
+                if st.explain.is_none()
+                    && let Some(span) = st.spans.get(index)
+                    && !matches!(ending, Ending::Stopped)
+                {
+                    history_entry = Some((
+                        slice_chars(&st.snapshot, span).to_owned(),
+                        millis as u64,
+                        match &ending {
+                            Ending::Done {
+                                columns: true,
+                                rows,
+                                ..
+                            } => Some(*rows as u64),
+                            Ending::Done { affected, .. } => *affected,
+                            _ => None,
+                        },
+                        match &ending {
+                            Ending::Failed(m) => Some(m.clone()),
+                            _ => None,
+                        },
+                    ));
+                }
+                if let Ending::Failed(_) = &ending {
+                    failed_statement = true;
+                    st.failed_at = Some(index);
+                    if let Some(span) = st.spans.get(index).cloned() {
+                        let spot = position.and_then(|p| error_spot(&st.snapshot, &span, p));
+                        st.footer = match spot {
+                            Some(s) => format!("error at line {}, column {}", s.line, s.column),
+                            None => "error".into(),
+                        };
+                        st.footer_is_error = true;
+                        caret = spot.map(|s| (s.byte, st.snapshot.clone()));
+                    }
+                }
+                if !st.is_script {
+                    match &ending {
+                        Ending::Failed(message) => {
+                            st.message = message.clone();
+                            st.message_is_error = true;
+                        }
+                        Ending::Done { columns: true, .. } => {
+                            st.footer = summary_line(&ending, millis);
+                        }
+                        _ => {
+                            // No result columns: "N rows affected · 12 ms".
+                            st.message = summary_line(&ending, millis);
+                        }
+                    }
+                }
+            }
+            Event::End => {
+                st.active = false;
+                st.task = None;
+                if st.is_script {
+                    let ok = st
+                        .outcomes
+                        .iter()
+                        .filter(|o| matches!(o.ending, Ending::Done { .. }))
+                        .count();
+                    let total = st.spans.len();
+                    let ms = st.started.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                    if st.failed_at.is_none() {
+                        st.footer = format!(
+                            "{ok} of {total} statement{} · {ms} ms{}",
+                            if total == 1 { "" } else { "s" },
+                            if st.stopping { " · stopped" } else { "" }
+                        );
+                        st.footer_is_error = false;
+                    } else if let Some(at) = st.failed_at {
+                        let footer = st.footer.clone();
+                        st.footer = format!("statement {} failed — {footer} · {ms} ms", at + 1);
+                    }
+                }
+                if st.stopping && !st.is_script && st.outcomes.is_empty() {
+                    st.message = "stopped".into();
+                }
+                if let Some(product) = st.explain.clone()
+                    && st.failed_at.is_none()
+                    && !st.stopping
+                {
+                    let rows = (0..tr.model.rows())
+                        .map(|r| {
+                            (0..tr.model.schema().fields().len())
+                                .map(|c| tr.model.cell_text(r, c).unwrap_or_default())
+                                .collect()
+                        })
+                        .collect();
+                    plan_rows = Some((product, rows));
+                }
+            }
+        }
+    }
+    if let Some((statement, ms, rows, error)) = history_entry {
+        crate::editor_ui::record(shell, key.0, &statement, Origin::Typed, ms, rows, error);
+    }
+    if let Some((product, rows)) = plan_rows
+        && let Some(plans) = dbsql::plan::read(&product, &rows)
+    {
+        shell.editor.set_plan(key, flatten(&plans));
+        if let Some(ui) = shell.ui.upgrade() {
+            ui.global::<QueryUi>().set_showing_plan(true);
+        }
+    }
+    push(shell);
+    if failed_statement {
+        // One immediate ping: a statement that failed because the connection is gone says so now.
+        crate::health::statement_failed(shell, key.0);
+    }
+    if let Some((byte, snapshot)) = caret {
+        place_caret(shell, key, byte, &snapshot);
+    }
+}
+
+/// Puts the caret at the error, if the buffer is still the text that was sent and is on show.
+fn place_caret(shell: &Rc<Shell>, key: Key, byte: usize, snapshot: &str) {
+    let (shown, _, view) = active(shell);
+    let Some(ui) = shell.ui.upgrade() else { return };
+    let g = ui.global::<QueryUi>();
+    if shown != key || view != ViewTab::Query || g.get_editor_text() != snapshot {
+        return;
+    }
+    let serial = shell.query.select_serial.get() + 1;
+    shell.query.select_serial.set(serial);
+    g.set_select_anchor(byte as i32);
+    g.set_select_focus(byte as i32);
+    g.set_select_serial(serial);
+}
+
+// ---- projection -------------------------------------------------------------------------------
+
+fn outcome_message(o: &Outcome) -> (String, bool) {
+    match &o.ending {
+        Ending::Failed(m) => (m.clone(), true),
+        Ending::Stopped => ("stopped".into(), false),
+        Ending::Running => ("running…".into(), false),
+        Ending::Done {
+            columns: true,
+            rows,
+            ..
+        } => (
+            format!(
+                "{} — the rows of an earlier statement are not kept; only the most recent result with rows is",
+                ending_text(&Ending::Done {
+                    columns: true,
+                    rows: *rows,
+                    affected: None,
+                    capped: false
+                })
+            ),
+            false,
+        ),
+        done => (ending_text(done), false),
+    }
+}
+
+/// Pushes the active tab's Query state into the window. Cheap enough to call after any change.
+pub(crate) fn push(shell: &Rc<Shell>) {
+    push_query(shell);
+    crate::transfer_ui::push(shell);
+}
+
+/// The statement whose rows the Query grid holds, as typed: what an export or a transfer runs
+/// again through a fresh cursor. `None` while a run is in flight, for an Explain, or when no
+/// statement has left rows behind.
+pub(crate) fn held_statement(shell: &Rc<Shell>) -> Option<String> {
+    let (key, _, _) = active(shell);
+    let tr = shell.query.get(key)?;
+    let st = tr.st.borrow();
+    if st.active || st.explain.is_some() || tr.model.schema().fields().is_empty() {
+        return None;
+    }
+    let span = st.spans.get(st.held?)?;
+    Some(slice_chars(&st.snapshot, span).to_owned()).filter(|s| !s.trim().is_empty())
+}
+
+fn push_query(shell: &Rc<Shell>) {
+    let Some(ui) = shell.ui.upgrade() else { return };
+    let ctl = &shell.query;
+
+    // Snapshot the state, then release it.
+    let (key, view, has_conn, items, can_close, text, live) = {
+        let state = shell.state.borrow();
+        let tab = state.tabs.active();
+        let q = &tab.query;
+        let mut live: HashSet<Key> = HashSet::new();
+        for t in state.tabs.iter() {
+            for b in &t.query.buffers {
+                live.insert((t.id, b.id));
+            }
+        }
+        (
+            (tab.id, q.active().id),
+            tab.view,
+            tab.conn.is_some(),
+            q.buffers
+                .iter()
+                .enumerate()
+                .map(|(i, b)| BufferItem {
+                    id: b.id as i32,
+                    name: b.name.as_str().into(),
+                    active: i == q.active,
+                })
+                .collect::<Vec<_>>(),
+            q.can_close(),
+            q.active().text.clone(),
+            live,
+        )
+    };
+
+    // A closed tab or buffer takes its run with it: stop what is in flight, forget the rest.
+    let gone: Vec<Key> = ctl
+        .runs
+        .borrow()
+        .keys()
+        .filter(|k| !live.contains(k))
+        .copied()
+        .collect();
+    for k in gone {
+        if let Some(tr) = ctl.runs.borrow_mut().remove(&k) {
+            tr.generation.bump();
+            let task = tr.st.borrow_mut().task.take();
+            if let Some(task) = task {
+                task.stop();
+            }
+        }
+    }
+
+    let g = ui.global::<QueryUi>();
+    sync_vec(&ctl.buffers, items);
+    g.set_can_close_buffer(can_close);
+    if ctl.shown_buffer.get() != Some(key) {
+        ctl.shown_buffer.set(Some(key));
+        g.set_editor_text(text.as_str().into());
+        g.set_renaming_id(-1);
+    }
+    g.set_can_run(has_conn && !text.trim().is_empty());
+    crate::editor_ui::push(shell);
+
+    let tr = if has_conn && view == ViewTab::Query {
+        Some(ctl.get_or_create(key))
+    } else {
+        ctl.get(key)
+    };
+    let Some(tr) = tr else {
+        g.set_running(false);
+        g.set_has_result(false);
+        sync_vec(&ctl.outcomes, Vec::new());
+        g.set_outcomes(ModelRc::from(ctl.outcomes.clone()));
+        g.set_message("".into());
+        g.set_footer("".into());
+        return;
+    };
+
+    let st = tr.st.borrow();
+    let selected = st.chosen.or(st.held).or(st.outcomes.len().checked_sub(1));
+    g.set_running(st.active);
+    g.set_outcomes(ModelRc::from(ctl.outcomes.clone()));
+    sync_vec(
+        &ctl.outcomes,
+        if st.is_script {
+            st.outcomes
+                .iter()
+                .enumerate()
+                .map(|(i, o)| OutcomeRow {
+                    index: i as i32,
+                    text: o.text.as_str().into(),
+                    result: ending_text(&o.ending).as_str().into(),
+                    millis: o
+                        .millis
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_default()
+                        .as_str()
+                        .into(),
+                    failed: matches!(o.ending, Ending::Failed(_)),
+                    selected: selected == Some(i),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+    );
+    let showing_rows = st.held.is_some()
+        && (!st.is_script || selected == st.held)
+        && !tr.model.schema().fields().is_empty();
+    g.set_has_result(showing_rows);
+    let (message, is_error) = if showing_rows {
+        (String::new(), false)
+    } else if st.is_script {
+        match selected.and_then(|i| st.outcomes.get(i)) {
+            Some(o) => outcome_message(o),
+            None => (String::new(), false),
+        }
+    } else if st.active {
+        (
+            if st.stopping {
+                "stopping…"
+            } else {
+                "running…"
+            }
+            .into(),
+            false,
+        )
+    } else if st.message.is_empty() && st.outcomes.is_empty() {
+        (IDLE_HINT.into(), false)
+    } else {
+        (st.message.clone(), st.message_is_error)
+    };
+    g.set_message(message.as_str().into());
+    g.set_message_is_error(is_error);
+    g.set_footer(st.footer.as_str().into());
+    g.set_footer_is_error(st.footer_is_error);
+    let running = st.active;
+    drop(st);
+
+    if view == ViewTab::Query {
+        if ctl.installed.get() != Some(key) {
+            ctl.installed.set(Some(key));
+            let c = ui.global::<ContentState>();
+            c.set_rows(ModelRc::from(tr.model.clone()));
+            c.set_columns(ModelRc::from(tr.column_rows.clone()));
+            c.set_widths(tr.model.widths());
+            c.set_offsets(tr.model.offsets());
+            c.set_sort_enabled(false);
+            c.set_sel_row(-1);
+            c.set_sel_col(-1);
+        }
+        ui.set_status_busy(running);
+    }
+}
+
+/// A header drag in the Query grid. Returns whether the Query view was the one showing.
+pub(crate) fn column_resized(shell: &Rc<Shell>, column: i32, width: f32) -> bool {
+    let (key, _, view) = active(shell);
+    if view != ViewTab::Query {
+        return false;
+    }
+    if let (Some(tr), Ok(i)) = (shell.query.get(key), usize::try_from(column)) {
+        tr.model.set_width(i, width);
+    }
+    true
+}
+
+// ---- wiring -----------------------------------------------------------------------------------
+
+pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
+    let g = ui.global::<QueryUi>();
+    g.set_buffers(ModelRc::from(shell.query.buffers.clone()));
+    g.set_outcomes(ModelRc::from(shell.query.outcomes.clone()));
+
+    g.on_run({
+        let shell = shell.clone();
+        move || start(&shell, false)
+    });
+    g.on_run_script({
+        let shell = shell.clone();
+        move || start(&shell, true)
+    });
+    g.on_stop({
+        let shell = shell.clone();
+        move || stop(&shell)
+    });
+    ui.on_run_query({
+        let shell = shell.clone();
+        move || start(&shell, false)
+    });
+    ui.on_run_script({
+        let shell = shell.clone();
+        move || start(&shell, true)
+    });
+    ui.on_stop_query({
+        let shell = shell.clone();
+        move || stop(&shell)
+    });
+
+    g.on_new_buffer({
+        let shell = shell.clone();
+        move || {
+            shell.update(|s| {
+                s.tabs.active_mut().query.add();
+            })
+        }
+    });
+    ui.on_new_query_buffer({
+        let shell = shell.clone();
+        move || {
+            shell.update(|s| {
+                s.tabs.active_mut().query.add();
+            })
+        }
+    });
+    g.on_close_buffer({
+        let shell = shell.clone();
+        move |id| {
+            shell.update(|s| {
+                s.tabs.active_mut().query.close(id as u64);
+            })
+        }
+    });
+    g.on_activate_buffer({
+        let shell = shell.clone();
+        move |id| shell.update(|s| s.tabs.active_mut().query.activate(id as u64))
+    });
+    ui.on_next_query_buffer({
+        let shell = shell.clone();
+        move || shell.update(|s| s.tabs.active_mut().query.next())
+    });
+    ui.on_previous_query_buffer({
+        let shell = shell.clone();
+        move || shell.update(|s| s.tabs.active_mut().query.previous())
+    });
+    g.on_rename_commit({
+        let shell = shell.clone();
+        move |id, name| {
+            let ok = shell
+                .state
+                .borrow_mut()
+                .tabs
+                .active_mut()
+                .query
+                .rename(id as u64, name.as_str())
+                .is_ok();
+            if ok {
+                // Not now: this runs inside the name field, and the redraw replaces that field.
+                let shell = shell.clone();
+                Timer::single_shot(Duration::ZERO, move || shell.render());
+            }
+            ok
+        }
+    });
+    g.on_text_edited({
+        let shell = shell.clone();
+        move |text| {
+            let blank = text.trim().is_empty();
+            let has_conn = {
+                let mut state = shell.state.borrow_mut();
+                let tab = state.tabs.active_mut();
+                tab.query.active_mut().text = text.to_string();
+                tab.conn.is_some()
+            };
+            if let Some(ui) = shell.ui.upgrade() {
+                ui.global::<QueryUi>().set_can_run(has_conn && !blank);
+            }
+        }
+    });
+    g.on_outcome_selected({
+        let shell = shell.clone();
+        move |index| {
+            let (key, _, _) = active(&shell);
+            if let Some(tr) = shell.query.get(key) {
+                tr.st.borrow_mut().chosen = usize::try_from(index).ok();
+                push(&shell);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbengine::ConnectRequest;
+    use std::sync::Mutex;
+
+    async fn sqlite() -> (tempfile::TempDir, Arc<Connection>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.db");
+        std::fs::File::create(&path).unwrap();
+        let conn = Connection::open(ConnectRequest {
+            url: format!("sqlite://{}", path.display()),
+            bastion: None,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+        (dir, Arc::new(conn))
+    }
+
+    /// Runs `jobs` and returns what the UI would have been told, as short words.
+    async fn run(conn: &Arc<Connection>, jobs: &[&str]) -> Vec<String> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        execute(
+            conn.clone(),
+            jobs.iter().map(|s| s.to_string()).collect(),
+            Arc::new(AtomicBool::new(false)),
+            move |e| {
+                log.lock().unwrap().push(match e {
+                    Event::Begin(i) => format!("begin {i}"),
+                    Event::Schema(s) => format!("schema {}", s.fields().len()),
+                    Event::Batch(b) => format!("batch {}", b.num_rows()),
+                    Event::Finished {
+                        index,
+                        ending,
+                        position,
+                        ..
+                    } => format!("end {index}: {} pos={position:?}", ending_text(&ending)),
+                    Event::End => "done".into(),
+                })
+            },
+        )
+        .await;
+        seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_script_runs_in_order_and_lists_each_outcome() {
+        let (_dir, conn) = sqlite().await;
+        let log = run(
+            &conn,
+            &[
+                "CREATE TABLE t(a)",
+                "INSERT INTO t VALUES (1),(2)",
+                "SELECT * FROM t",
+            ],
+        )
+        .await;
+        assert_eq!(
+            log,
+            [
+                "begin 0",
+                "end 0: 0 rows affected pos=None",
+                "begin 1",
+                "end 1: 2 rows affected pos=None",
+                "begin 2",
+                "schema 1",
+                "batch 2",
+                "end 2: 2 rows pos=None",
+                "done",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_script_stops_at_the_first_error_and_reports_where() {
+        let (_dir, conn) = sqlite().await;
+        let log = run(&conn, &["SELECT 1", "SELEC 2", "SELECT 3"]).await;
+        assert_eq!(log.first().map(String::as_str), Some("begin 0"));
+        assert!(
+            log.iter().any(|l| l.starts_with("end 1: ")),
+            "the failing statement is reported: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|l| l.starts_with("begin 2")),
+            "nothing runs after the failure: {log:?}"
+        );
+        assert_eq!(log.last().map(String::as_str), Some("done"));
+        eprintln!("{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_run_starts_runs_nothing() {
+        let (_dir, conn) = sqlite().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        execute(
+            conn,
+            vec!["SELECT 1".into()],
+            Arc::new(AtomicBool::new(true)),
+            move |e| {
+                log.lock()
+                    .unwrap()
+                    .push(matches!(e, Event::End).then_some("done"))
+            },
+        )
+        .await;
+        assert_eq!(*seen.lock().unwrap(), vec![Some("done")]);
+    }
+
+    /// Explain on SQLite: the prefix the product asks for, run through `execute` like any
+    /// statement, then read as a plan.
+    #[tokio::test]
+    async fn explain_on_sqlite_reads_as_a_plan() {
+        let (_dir, conn) = sqlite().await;
+        run(&conn, &["CREATE TABLE t(a INTEGER PRIMARY KEY, b)"]).await;
+        let info = conn.driver().server_info().await.expect("server info");
+        assert_eq!(info.product, "SQLite");
+        let prefix = dbsql::plan::prefix(&info.product).expect("SQLite has a plan form");
+        assert_eq!(prefix, "EXPLAIN QUERY PLAN");
+        let mut stream = query::run(&conn, &format!("{prefix} SELECT * FROM t WHERE a = 1"), 100)
+            .await
+            .expect("starts");
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        while let Some(batch) = stream.next_batch().await.expect("a batch") {
+            for r in 0..batch.num_rows() {
+                rows.push(
+                    (0..batch.num_columns())
+                        .map(|c| format::cell_text(batch.column(c).as_ref(), r).unwrap_or_default())
+                        .collect(),
+                );
+            }
+        }
+        let plans = dbsql::plan::read(&info.product, &rows).expect("a plan");
+        let flat = crate::state::plan::flatten(&plans);
+        println!("plan: {flat:?}");
+        assert!(!flat.is_empty());
+        assert!(flat[0].label.contains("SEARCH t"), "{:?}", flat[0]);
+    }
+}

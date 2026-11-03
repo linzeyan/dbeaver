@@ -1,0 +1,87 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export global TxUi {
+    // The driver can hold a transaction open at all.
+    in property <bool> transactional;
+    // Manual Commit mode.
+    in property <bool> manual;
+    // A transaction is open: work is waiting for Commit or Rollback.
+    in property <bool> open;
+
+    callback set-manual(bool);
+    callback commit();
+    callback rollback();
+}
+
+// In the toolbar row: the mode switch, Commit and Rollback, and a warning while work is pending.
+export component TransactionControl inherits HorizontalLayout {
+    spacing: Theme.space-xs;
+    alignment: end;
+
+    // A toggle that does not own its state: Rust says whether the mode changed, because
+    // `Session::set_autocommit` refuses while a transaction is open.
+    Rectangle {
+        height: 28px;
+        min-width: 112px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.border-control;
+        background: TxUi.manual ? Theme.accent-selection.with-alpha(0.22) : (area.has-hover && TxUi.transactional ? Theme.surface-raised : transparent);
+        opacity: TxUi.transactional ? 1.0 : 0.45;
+
+        Text {
+            text: TxUi.manual ? "Manual Commit ✓" : "Manual Commit";
+            color: Theme.text-primary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            enabled: TxUi.transactional;
+            clicked => {
+                TxUi.set-manual(!TxUi.manual);
+            }
+            accessible-role: checkbox;
+            accessible-label: "Manual Commit";
+            accessible-checkable: true;
+            accessible-checked: TxUi.manual;
+        }
+    }
+
+    Button {
+        text: "Commit";
+        enabled: TxUi.open;
+        accessible-label: "Commit";
+        clicked => {
+            TxUi.commit();
+        }
+    }
+
+    Button {
+        text: "Rollback";
+        enabled: TxUi.open;
+        accessible-label: "Rollback";
+        clicked => {
+            TxUi.rollback();
+        }
+    }
+
+    if TxUi.open: Rectangle {
+        height: 28px;
+        min-width: 130px;
+        border-radius: 6px;
+        background: Theme.semantic-warning.with-alpha(0.25);
+
+        Text {
+            text: "⚠ transaction open";
+            color: Theme.semantic-warning;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: text;
+        }
+    }
+}

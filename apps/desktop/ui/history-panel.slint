@@ -1,0 +1,211 @@
+import { LineEdit, ListView, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { QueryUi } from "query-state.slint";
+
+component PanelTab {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    width: 84px;
+    Rectangle {
+        background: root.active ? Theme.surface-overlay : (area.has-hover ? Theme.surface-raised : transparent);
+        border-radius: 4px;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: tab;
+            accessible-label: root.label;
+            accessible-checkable: true;
+            accessible-checked: root.active;
+            accessible-action-default => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// The bottom panel (⇧⌘H): History and Favorites.
+export component HistoryPanel inherits Rectangle {
+    background: Theme.surface-canvas;
+    private property <string> typed;
+
+    VerticalLayout {
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        HorizontalLayout {
+            padding: Theme.space-xs;
+            spacing: Theme.space-xs;
+            height: 32px;
+
+            PanelTab {
+                label: "History";
+                active: QueryUi.panel-tab == 0;
+                clicked => {
+                    QueryUi.panel-tab = 0;
+                }
+            }
+
+            PanelTab {
+                label: "Favorites";
+                active: QueryUi.panel-tab == 1;
+                clicked => {
+                    QueryUi.panel-tab = 1;
+                }
+            }
+
+            if QueryUi.panel-tab == 0: LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Filter history";
+                accessible-label: "Filter history";
+                font-size: 12px;
+                edited(text) => {
+                    QueryUi.hist-filter-changed(text);
+                }
+            }
+
+            if QueryUi.panel-tab == 1 && QueryUi.fav-mode == 0: Text {
+                horizontal-stretch: 1;
+                text: "Saved for " + QueryUi.fav-scheme;
+                color: Theme.text-tertiary;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            if QueryUi.panel-tab == 1 && QueryUi.fav-mode == 0: Button {
+                text: "Save as Favorite…";
+                clicked => {
+                    QueryUi.fav-begin-save();
+                }
+            }
+
+            if QueryUi.panel-tab == 1 && QueryUi.fav-mode != 0: LineEdit {
+                horizontal-stretch: 1;
+                font-size: 12px;
+                placeholder-text: "Name";
+                accessible-label: "Favorite name";
+                text: QueryUi.fav-default-name;
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted(text) => {
+                    if QueryUi.fav-commit(text) {
+                        QueryUi.fav-mode = 0;
+                    }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        QueryUi.fav-mode = 0;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        if QueryUi.panel-tab == 0: ListView {
+            vertical-stretch: 1;
+            for row in QueryUi.hist-rows: Rectangle {
+                height: 36px;
+                background: area.has-hover ? Theme.surface-raised : transparent;
+                area := TouchArea {
+                    double-clicked => {
+                        QueryUi.hist-insert(row.index);
+                    }
+                    accessible-role: button;
+                    accessible-label: row.text;
+                    accessible-action-default => {
+                        QueryUi.hist-insert(row.index);
+                    }
+                }
+
+                VerticalLayout {
+                    padding-left: Theme.space-m;
+                    padding-right: Theme.space-m;
+                    alignment: center;
+                    Text {
+                        text: row.text;
+                        color: row.failed ? Theme.semantic-danger-text : Theme.text-primary;
+                        font-size: 12px;
+                        font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: row.meta;
+                        color: Theme.text-tertiary;
+                        font-size: 10px;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        if QueryUi.panel-tab == 1: ListView {
+            vertical-stretch: 1;
+            for fav in QueryUi.fav-rows: Rectangle {
+                height: 36px;
+                background: favarea.has-hover ? Theme.surface-raised : transparent;
+                favarea := TouchArea {
+                    double-clicked => {
+                        QueryUi.fav-insert(fav.id);
+                    }
+                    accessible-role: button;
+                    accessible-label: fav.name;
+                    accessible-action-default => {
+                        QueryUi.fav-insert(fav.id);
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: Theme.space-m;
+                    padding-right: Theme.space-xs;
+                    spacing: Theme.space-s;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text {
+                            text: fav.name;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: fav.text;
+                            color: Theme.text-tertiary;
+                            font-size: 10px;
+                            overflow: elide;
+                        }
+                    }
+
+                    Button {
+                        text: "Rename";
+                        clicked => {
+                            QueryUi.fav-begin-rename(fav.id);
+                        }
+                    }
+
+                    Button {
+                        text: "Delete";
+                        clicked => {
+                            QueryUi.fav-delete(fav.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

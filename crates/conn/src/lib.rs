@@ -34,8 +34,8 @@
 //! independently, which is the strongest evidence in here that it is the right
 //! one.
 //!
-//! Six more implementations later — MySQL, SQL Server, DuckDB, ClickHouse and,
-//! deliberately, MongoDB — one thing changed: `query` and `cursor` take a
+//! Later implementations — MySQL, SQL Server and, deliberately, MongoDB — changed
+//! one thing: `query` and `cursor` take a
 //! `statement` and not a `sql`. That is the whole of it. A document database
 //! whose statements are JSON objects, an analytical database with no cursors of
 //! its own, and an embedded one that runs in this thread all fit without the
@@ -66,8 +66,7 @@ use std::fmt;
 /// declared, and a validity buffer contradicting its own field is corrupt
 /// rather than merely surprising.
 ///
-/// Not namespaced per driver, unlike `duckdb.rendered_from`, because the reader
-/// is the grid: a shared consumer keying off one driver's name would have to
+/// Not namespaced per driver, because the reader is the grid: a shared consumer keying off one driver's name would have to
 /// learn a new spelling for each database that reports the same fact.
 pub const DECLARED_NOT_NULL: &str = "dbclient.declared_not_null";
 
@@ -82,8 +81,8 @@ pub const DECLARED_NOT_NULL: &str = "dbclient.declared_not_null";
 ///   is the case: it is JSON that `serde_json` wrote, and it is deliberately not
 ///   in `Shape::columns`, because no document in a collection has a field this
 ///   client made up.
-/// - one a driver rendered on the way out. A DuckDB `STRUCT` is a text column by
-///   the time it crosses, and the declared type it came from is not the shape
+/// - one a driver rendered on the way out. A struct a driver flattened to text is a
+///   text column by the time it crosses, and the declared type it came from is not the shape
 ///   the characters are now in.
 ///
 /// Matching such a column by name instead is the one thing this path must not
@@ -328,21 +327,23 @@ pub struct Capabilities {
     /// and a pool beside it for catalog reads, so a `USE` would move one of them
     /// and leave the navigator reading the database it was on.
     ///
-    /// True for DuckDB, where an attached database is not somewhere to connect
-    /// to — it is a catalog on the connection that is already open, and often
-    /// one the connection string does not name.
+    /// No driver in this build sets it. It was true for an engine whose attached
+    /// databases are catalogs on the connection already open rather than
+    /// somewhere to connect to, and that driver is gone. The field and the
+    /// `use_database` path behind it stay: MySQL's `USE` is the obvious next
+    /// driver that could answer true, and removing the branch now would mean
+    /// writing it again then.
     pub switches_database: bool,
 
     /// Whether the level `schemas()` reports is what this engine's own words
     /// call a database.
     ///
-    /// Twelve of the fifteen drivers answer `None` from `databases()` and put
+    /// Most drivers answer `None` from `databases()` and put
     /// their one container level in `schemas()`, and on some of them that level
     /// is not a schema at all: a MySQL `SCHEMA` *is* a `DATABASE` — the two
     /// keywords are synonyms in its own grammar — a Mongo one is a database, a
     /// SQLite one is `main` and whatever is attached, a Redis one is the number
-    /// in `SELECT 4`, and a ClickHouse or Athena one is a database in the very
-    /// call that lists it. A navigator that calls those schemas is using a word the
+    /// in `SELECT 4`, and and so on. A navigator that calls those schemas is using a word the
     /// user will not find in their own database's documentation, and it is the
     /// only word on that row.
     ///
@@ -353,10 +354,8 @@ pub struct Capabilities {
     /// is what this field exists instead of.
     ///
     /// False where the level really is a schema under a database this driver
-    /// does report (PostgreSQL, SQL Server, DuckDB), where it is a
-    /// `database.schema` pair flattened into one row (Snowflake, Databricks,
-    /// Trino, Flight SQL), and where the engine has a word of its own that is
-    /// not "database" either — a Cassandra keyspace, a BigQuery dataset.
+    /// does report (PostgreSQL, SQL Server), and where an engine has a word of its own
+    /// that is not "database" either.
     /// Calling those databases would be a second wrong word rather than a
     /// truer one; they keep the neutral one until something gives that level a
     /// noun of its own.
@@ -436,8 +435,7 @@ pub struct Capabilities {
     /// The third case is the one this field exists to keep apart from the
     /// second: a driver with neither a dialect nor a writer of its own answers
     /// false, and a grid over it says so instead of offering a Set button that
-    /// fails after it is pressed. Cassandra is that case today, and says why
-    /// where it answers.
+    /// fails after it is pressed. No driver in this build is that case today.
     ///
     /// A capability rather than a bare default on [`Driver::write_rows`], for
     /// the reason `routines` gives: the answer is forced next door, in a field
@@ -535,6 +533,13 @@ pub trait Driver: Send + Sync {
     /// can be read beside it.
     async fn server_info(&self) -> DbResult<ServerInfo>;
 
+    /// The concrete driver, for the one thing the trait cannot say: etcd's `watch` is a stream
+    /// of events, which is not a result set, so it lives on that driver's own type and the app
+    /// reaches it by downcasting. `None` — the default — for every driver without such a thing.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     // ---- Metadata -------------------------------------------------------
 
     /// The navigator root. A database with no schema layer of its own answers
@@ -551,8 +556,8 @@ pub trait Driver: Send + Sync {
     /// `Capabilities::switches_database` is where it says which: an entry is
     /// either another container on this connection, reached with `use_database`,
     /// or somewhere to open a *new* connection on. Both are real answers here —
-    /// PostgreSQL cannot change database within a session at all, and DuckDB's
-    /// attached databases are not somewhere a connection could be opened — so
+    /// PostgreSQL cannot change database within a session at all, and an
+    /// attached database is not somewhere a connection could be opened — so
     /// this method promises neither and the capability beside it is not
     /// optional reading.
     async fn databases(&self) -> DbResult<Option<Vec<DatabaseInfo>>>;
@@ -908,7 +913,7 @@ pub trait Driver: Send + Sync {
     /// and nothing afterwards can commit it.
     ///
     /// A step this database does not have is refused rather than skipped. SQL
-    /// Server releases savepoints implicitly and DuckDB has none at all, and a
+    /// Server releases savepoints implicitly, and a
     /// client that quietly did nothing would leave somebody believing there is a
     /// point they can come back to.
     async fn transaction(&self, step: &TxStep) -> DbResult<()>;
@@ -925,7 +930,7 @@ pub trait Driver: Send + Sync {
 ///
 /// Formatted rather than downcast, because the answer's type is the server's
 /// choice and not this caller's: SQL Server hands a property back as a variant
-/// and ClickHouse hands a version back as a string, so a downcast to one of them
+/// and PostgreSQL hands a version back as a string, so a downcast to one of them
 /// would fail on the next database to be asked. `ArrayFormatter` renders whatever
 /// arrived.
 pub async fn scalar_text(driver: &dyn Driver, statement: &str) -> DbResult<String> {
@@ -1047,9 +1052,9 @@ impl Browse<'_> {
 
     /// The same, for a driver that writes the relation's name itself.
     ///
-    /// DuckDB is why this is separate: its schemas are reported as
+    /// This is separate for a driver that reports its schemas as
     /// `database.schema` because its namespace has a level the trait does not,
-    /// and that name is already SQL. Quoting it as one identifier would name a
+    /// so that the name is already SQL. Quoting it as one identifier would name a
     /// schema with a dot in it, which is a different schema or none.
     pub fn sql_named(&self, dialect: &dbsql::Dialect, name: &str) -> String {
         let mut sql = String::from("SELECT ");

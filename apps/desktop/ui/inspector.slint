@@ -1,0 +1,148 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One row of the record view: a column and what the selected row holds in it.
+export struct RecordRow {
+    name: string,
+    value: string,
+    is-null: bool,
+}
+
+// A foreign-key entry of the cell context menu that stands alone. `id` indexes the relationships
+// Rust holds for the direction; `outbound` says which list.
+export struct FkItem {
+    title: string,
+    id: int,
+    outbound: bool,
+}
+
+// Several foreign keys on one column: a submenu, one item per key.
+export struct FkSub {
+    title: string,
+    labels: [string],
+    ids: [int],
+    outbound: bool,
+}
+
+// Phase 16: viewing and navigating data. Rust owns the truth (`valuepane.rs`, `fknav.rs`);
+// this is its projection and the callbacks back.
+export global ViewUi {
+    // The inspector strip: the selected cell's column, type and (one-line) value.
+    in property <bool> insp-visible;
+    in property <string> insp-column;
+    in property <string> insp-type;
+    in property <string> insp-value;
+    in property <bool> insp-null;
+
+    // Value pane. `pane-mode`: 0 text, 1 JSON, 2 binary.
+    in property <bool> pane-open;
+    in property <int> pane-mode;
+    in property <string> pane-text;
+    // "64 KiB of 1.2 MiB shown", or empty.
+    in property <string> pane-note;
+
+    in property <bool> record-open;
+    in property <[RecordRow]> record-rows;
+
+    in property <bool> find-open;
+    in property <[string]> find-columns;
+    // What the field and the scope hold, so that ⌘G from the grid repeats the same search.
+    in-out property <string> find-text;
+    in-out property <int> find-scope;
+    in property <string> find-result;
+    in property <bool> find-failed;
+    // Rust asks the find field for the keyboard each time the bar opens.
+    in property <int> find-focus-serial;
+
+    // The context menu's entries depend on a relation being shown (not a query result).
+    in property <bool> relation-mode;
+    // Per grid column.
+    in property <[[FkItem]]> fk-items;
+    in property <[[FkSub]]> fk-subs;
+
+    in property <bool> can-back;
+    in property <bool> can-forward;
+
+    // Rust asks the grid to bring a row into view: the serial changes on every request.
+    in property <int> reveal-row;
+    in property <int> reveal-serial;
+
+    callback selection-changed();
+    callback copy-selected();
+    callback copy-value(int, int);
+    // Format: 0 CSV, 1 TSV, 2 INSERT.
+    callback copy-row(int, int);
+    callback filter-by-value(int, int);
+    callback fk-go(bool, int, int);
+    callback toggle-pane();
+    callback toggle-record();
+    callback open-find();
+    // text, scope (0 All, n column n-1), backward
+    callback find-run(string, int, bool);
+    callback close-find();
+    callback back();
+    callback forward();
+}
+
+// A strip under the grid: `column · type · value`, one line, truncated.
+export component InspectorStrip inherits Rectangle {
+    height: 24px;
+    background: Theme.surface-raised;
+
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border-hairline;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        padding-top: 1px;
+        spacing: Theme.space-s;
+
+        Text {
+            text: ViewUi.insp-visible ? ViewUi.insp-column : "No cell selected";
+            color: Theme.text-primary;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            max-width: 220px;
+        }
+
+        if ViewUi.insp-visible: Text {
+            text: "·";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+
+        if ViewUi.insp-visible: Text {
+            text: ViewUi.insp-type;
+            color: Theme.text-tertiary;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+            max-width: 160px;
+        }
+
+        if ViewUi.insp-visible: Text {
+            text: "·";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+
+        if ViewUi.insp-visible: Text {
+            horizontal-stretch: 1;
+            text: ViewUi.insp-null ? "NULL" : ViewUi.insp-value;
+            color: ViewUi.insp-null ? Theme.text-data-muted : Theme.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+            accessible-label: "Selected cell value";
+        }
+    }
+}

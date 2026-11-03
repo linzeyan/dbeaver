@@ -1,0 +1,36 @@
+[package]
+name = "dbengine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+dbcatalog = { path = "../catalog" }
+dbconn = { path = "../conn" }
+dbddl = { path = "../ddl" }
+dbdiff = { path = "../diff" }
+dbedit = { path = "../edit" }
+dbsql = { path = "../sql" }
+dbtransfer = { path = "../transfer" }
+dbstream = { path = "../stream" }
+dbtunnel = { path = "../tunnel" }
+driver-elasticsearch = { path = "../drivers/elasticsearch" }
+driver-etcd = { path = "../drivers/etcd" }
+driver-mongodb = { path = "../drivers/mongodb" }
+driver-mqtt = { path = "../drivers/mqtt" }
+driver-kafka = { path = "../drivers/kafka" }
+driver-nats = { path = "../drivers/nats" }
+driver-mssql = { path = "../drivers/mssql" }
+driver-mysql = { path = "../drivers/mysql" }
+driver-postgres = { path = "../drivers/postgres" }
+driver-redis = { path = "../drivers/redis" }
+driver-sqlite = { path = "../drivers/sqlite" }
+serde = { version = "1", features = ["derive"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+url.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["full"] }

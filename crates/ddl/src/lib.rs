@@ -28,8 +28,6 @@
 //! column that no metadata type carries is a fact this cannot state, and the
 //! honest answer to that is a refusal rather than a guess.
 
-mod clickhouse;
-mod duckdb;
 mod mssql;
 mod mysql;
 mod postgres;
@@ -114,7 +112,7 @@ pub fn new_table(
     if name.is_empty() {
         return Err(DbError::new("a table needs a name"));
     }
-    // An empty schema is not an empty identifier: SQLite and DuckDB have a
+    // An empty schema is not an empty identifier: SQLite has a
     // container the front end may have nothing to call, and `.orders` is a
     // syntax error where `orders` is the table the connection would have found
     // anyway.
@@ -313,17 +311,15 @@ pub struct NewColumn {
 
 /// How a database spells a column that refuses NULL.
 ///
-/// Five of the six put a modifier after the type and ClickHouse puts the answer
-/// inside it: a plain `Int64` there already refuses NULL, and a column that
-/// accepts one is `Nullable(Int64)`. The difference is small enough to look like
-/// a detail and large enough to invert the meaning of every column in the
-/// statement, so it is stated per renderer rather than assumed.
+/// Every renderer here puts a modifier after the type. The enum has one variant
+/// because a database that puts the answer somewhere else — inside the type, as
+/// `Nullable(Int64)` — would invert the meaning of every column in the
+/// statement, so the spelling is stated per renderer rather than assumed and
+/// this is where a second one goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum NullStyle {
     /// `NOT NULL` after the type, and nothing at all for a column that allows it.
     Suffix,
-    /// The type wrapped in `Nullable(…)` when the column allows NULL.
-    Wrapped,
 }
 
 /// The kind `field` asks for, or a refusal naming the column.
@@ -362,8 +358,7 @@ fn kind_of(field: &Field) -> DbResult<ColumnKind> {
 ///
 /// `word`, `nulls` and `suffix` are the whole of what differs between databases
 /// — the type names, where nullability is spelled, and whatever one of them
-/// insists on after the closing bracket, ClickHouse having no table without an
-/// engine. Six copies of the bracket-and-comma layout would be six places for a
+/// insists on after the closing bracket. Four copies of the bracket-and-comma layout would be four places for a
 /// trailing comma to be introduced in one of them.
 ///
 /// The clause order inside a column is type, `DEFAULT`, then nullability, which
@@ -456,14 +451,7 @@ pub(crate) fn column_declaration(
         )));
     }
     let kind = word(column.kind);
-    let mut declaration = format!(
-        "{} {}",
-        dialect.quote(&column.name),
-        match (nulls, column.nullable) {
-            (NullStyle::Wrapped, true) => format!("Nullable({kind})"),
-            _ => kind,
-        }
-    );
+    let mut declaration = format!("{} {kind}", dialect.quote(&column.name));
     if let Some(default) = &column.default {
         declaration.push_str(&format!(" DEFAULT {default}"));
     }
@@ -1517,9 +1505,7 @@ const RENDERERS: &[(&Dialect, &dyn Renderer)] = &[
     (&dbsql::POSTGRES, &postgres::POSTGRES),
     (&dbsql::SQLITE, &sqlite::SQLITE),
     (&dbsql::MYSQL, &mysql::MYSQL),
-    (&dbsql::CLICKHOUSE, &clickhouse::CLICKHOUSE),
     (&dbsql::MSSQL, &mssql::MSSQL),
-    (&dbsql::DUCKDB, &duckdb::DUCKDB),
 ];
 
 /// A script under construction, joined the way upstream joins one.
@@ -1598,15 +1584,15 @@ mod tests {
 
     /// What each database is told to make, written out in full.
     ///
-    /// Six strings and not a rule, because the whole of what is being checked is
+    /// Four strings and not a rule, because the whole of what is being checked is
     /// the words — a mapping that reads perfectly well and spells `datetime2` for
     /// PostgreSQL is exactly the failure this catches, and it is caught by
-    /// someone reading the six side by side. The schema carries all seven kinds,
+    /// someone reading the four side by side. The schema carries all seven kinds,
     /// so every arm of every renderer appears here.
     ///
-    /// Four of the six are then run against a real server or library, in this
-    /// crate's own test files; ClickHouse and SQL Server have no container here
-    /// and rest on these strings alone.
+    /// Three of the four are then run against a real server or library, in this
+    /// crate's own test files; SQL Server has no container here and rests on
+    /// these strings alone.
     #[test]
     fn a_files_columns_become_a_table_in_each_databases_own_words() {
         let columns = a_files_columns();
@@ -1658,32 +1644,6 @@ mod tests {
     note nvarchar(max),
     seen_at datetime2
 );",
-            ),
-            (
-                &dbsql::DUCKDB,
-                "CREATE TABLE staging.orders (
-    id BIGINT,
-    \"Order Date\" DATE,
-    amount DECIMAL(12, 2),
-    ratio DOUBLE,
-    paid BOOLEAN,
-    note VARCHAR,
-    seen_at TIMESTAMP
-);",
-            ),
-            (
-                &dbsql::CLICKHOUSE,
-                "CREATE TABLE staging.orders (
-    \"id\" Nullable(Int64),
-    \"Order Date\" Nullable(Date32),
-    amount Nullable(Decimal(12, 2)),
-    ratio Nullable(Float64),
-    paid Nullable(Bool),
-    note Nullable(String),
-    seen_at Nullable(DateTime64(6))
-)
-ENGINE = MergeTree
-ORDER BY tuple();",
             ),
         ];
         for (dialect, statement) in expected {
@@ -1740,71 +1700,9 @@ ORDER BY tuple();",
         }
     }
 
-    /// ClickHouse puts the same answer inside the type instead of after it.
-    ///
-    /// The reason [`super::NullStyle`] exists, and the case that would otherwise
-    /// be silently inverted: a build that dropped the wrapping would make every
-    /// column refuse the nulls the form said it accepts, and ClickHouse would
-    /// take that statement without complaint.
-    #[test]
-    fn clickhouse_says_nullable_inside_the_type() {
-        let statement = super::new_table(
-            &dbsql::CLICKHOUSE,
-            "staging",
-            "orders",
-            &[
-                column("id", ColumnKind::Int, false),
-                column("note", ColumnKind::Text, true),
-            ],
-        )
-        .expect("ClickHouse makes a table");
-        assert_eq!(
-            statement,
-            "CREATE TABLE staging.orders (
-    \"id\" Int64,
-    note Nullable(String)
-)
-ENGINE = MergeTree
-ORDER BY tuple();"
-        );
-    }
-
-    /// ClickHouse says why it will not take the key, rather than writing one the
-    /// server rejects.
-    ///
-    /// A `PRIMARY KEY (id)` under `ORDER BY tuple()` is refused by ClickHouse
-    /// itself — the key has to be a prefix of the sort order — so the choice is
-    /// between refusing here with a sentence about ordering and sending a
-    /// statement that can only fail. The other five write the key, which is what
-    /// the second half asserts: this is one database's answer and not a hole in
-    /// the feature.
-    #[test]
-    fn clickhouse_refuses_a_key_it_would_have_to_choose_an_order_for() {
-        let keyed = [column_with("id", ColumnKind::Int, false, None, true)];
-        let error = super::new_table(&dbsql::CLICKHOUSE, "staging", "orders", &keyed)
-            .expect_err("ClickHouse wrote a key it cannot order by");
-        assert!(error.to_string().contains("order"), "{error}");
-
-        for dialect in [
-            &dbsql::POSTGRES,
-            &dbsql::MYSQL,
-            &dbsql::SQLITE,
-            &dbsql::MSSQL,
-            &dbsql::DUCKDB,
-        ] {
-            let statement = super::new_table(dialect, "staging", "orders", &keyed)
-                .unwrap_or_else(|e| panic!("{} refused a primary key: {e}", dialect.name));
-            assert!(
-                statement.contains("PRIMARY KEY"),
-                "{} wrote no key: {statement}",
-                dialect.name
-            );
-        }
-    }
-
     /// A container the front end has no name for does not become an empty one.
     ///
-    /// SQLite and DuckDB reach this with nothing to call the schema, and
+    /// SQLite reaches this with nothing to call the schema, and
     /// `CREATE TABLE .orders` is a syntax error where `CREATE TABLE orders` is
     /// the table the connection would have found anyway.
     #[test]
@@ -2789,9 +2687,7 @@ ORDER BY tuple();"
             (&dbsql::MYSQL, &[]),
             // SQLite has one kind of index and no syntax that names it.
             (&dbsql::SQLITE, &[]),
-            (&dbsql::CLICKHOUSE, &[]),
             (&dbsql::MSSQL, &[]),
-            (&dbsql::DUCKDB, &[]),
         ];
         for (dialect, expected) in offered {
             assert_eq!(
@@ -2909,11 +2805,10 @@ ORDER BY tuple();"
             }
         }
 
-        for dialect in [&dbsql::CLICKHOUSE, &dbsql::MSSQL, &dbsql::DUCKDB] {
-            let error = super::index_change(dialect, &table, IndexChange::Drop { name: "i" })
-                .expect_err("a statement was written for an unlit database");
-            assert!(error.to_string().contains("yet"), "{error}");
-        }
+        let dialect = &dbsql::MSSQL;
+        let error = super::index_change(dialect, &table, IndexChange::Drop { name: "i" })
+            .expect_err("a statement was written for an unlit database");
+        assert!(error.to_string().contains("yet"), "{error}");
     }
 
     /// `changes_columns` and `column_change` say the same thing.
@@ -2955,14 +2850,13 @@ ORDER BY tuple();"
             );
         }
 
-        // The three that are not lit say so by name and say "yet", which is the
+        // The one that is not lit says so by name and say "yet", which is the
         // distinction every refusal in this crate draws: these servers all have
         // the statements, and nobody has read the Java for them.
-        for dialect in [&dbsql::CLICKHOUSE, &dbsql::MSSQL, &dbsql::DUCKDB] {
-            let error = super::column_change(dialect, &table, ColumnChange::Drop { name: "c" })
-                .expect_err("a statement was written for an unlit database");
-            assert!(error.to_string().contains("yet"), "{error}");
-        }
+        let dialect = &dbsql::MSSQL;
+        let error = super::column_change(dialect, &table, ColumnChange::Drop { name: "c" })
+            .expect_err("a statement was written for an unlit database");
+        assert!(error.to_string().contains("yet"), "{error}");
     }
 
     /// `changes_databases` and `database_change` say the same thing.
@@ -3024,13 +2918,12 @@ ORDER BY tuple();"
             "a refusal that will never change: {said}"
         );
 
-        // And the three that are waiting for somebody to write them say so.
-        for dialect in [&dbsql::CLICKHOUSE, &dbsql::MSSQL, &dbsql::DUCKDB] {
-            let said = super::database_change(dialect, DatabaseChange::Create { name: "d" })
-                .expect_err("not written yet")
-                .to_string();
-            assert!(said.contains("yet"), "{}: {said}", dialect.name);
-        }
+        // And the one that is waiting for somebody to write it says so.
+        let dialect = &dbsql::MSSQL;
+        let said = super::database_change(dialect, DatabaseChange::Create { name: "d" })
+            .expect_err("not written yet")
+            .to_string();
+        assert!(said.contains("yet"), "{}: {said}", dialect.name);
     }
 
     /// What each database refuses, and why the refusal says so.
@@ -3068,17 +2961,16 @@ ORDER BY tuple();"
             "{error}"
         );
 
-        // The three whose renderers have not been written. A refusal naming the
+        // The one whose renderer has not been written. A refusal naming the
         // database, rather than a statement composed from another one's rules.
-        for dialect in [&dbsql::CLICKHOUSE, &dbsql::MSSQL, &dbsql::DUCKDB] {
-            let error = super::table_change(dialect, &table, TableChange::Drop)
-                .expect_err("a renderer that was never written answered");
-            assert!(
-                error.to_string().contains("has not been written"),
-                "{}: {error}",
-                dialect.name
-            );
-        }
+        let dialect = &dbsql::MSSQL;
+        let error = super::table_change(dialect, &table, TableChange::Drop)
+            .expect_err("a renderer that was never written answered");
+        assert!(
+            error.to_string().contains("has not been written"),
+            "{}: {error}",
+            dialect.name
+        );
     }
 
     /// A unique constraint over two columns, one of which has to be quoted.
@@ -3566,24 +3458,23 @@ ORDER BY tuple();"
             );
         }
 
-        // The three that are waiting for somebody to read the Java say so, and
+        // The one that is waiting for somebody to read the Java says so, and
         // say "yet" — which is what tells them apart from SQLite above.
-        for dialect in [&dbsql::CLICKHOUSE, &dbsql::MSSQL, &dbsql::DUCKDB] {
-            let error = super::constraint_change(
-                dialect,
-                &table,
-                ConstraintChange::Drop {
-                    name: "c",
-                    sort: ConstraintSort::Check,
-                },
-            )
-            .expect_err("a statement was written for an unlit database");
-            assert!(
-                error.to_string().contains("yet"),
-                "{}: {error}",
-                dialect.name
-            );
-        }
+        let dialect = &dbsql::MSSQL;
+        let error = super::constraint_change(
+            dialect,
+            &table,
+            ConstraintChange::Drop {
+                name: "c",
+                sort: ConstraintSort::Check,
+            },
+        )
+        .expect_err("a statement was written for an unlit database");
+        assert!(
+            error.to_string().contains("yet"),
+            "{}: {error}",
+            dialect.name
+        );
     }
 
     /// A new constraint reports the sort a drop of it would need.

@@ -1,6 +1,6 @@
 //! MySQL DDL, against hand-fed answers and against a live server.
 //!
-//! The same two halves as the SQLite and ClickHouse files. The fake driver
+//! The same two halves as the SQLite file. The fake driver
 //! answers with the columns `SHOW CREATE …` really has — the object's name
 //! first, then its statement — because reading the right one out of them is most
 //! of what this renderer does, and a fake with a single column would agree with

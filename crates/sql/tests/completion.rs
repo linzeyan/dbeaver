@@ -7,7 +7,7 @@
 //! `▮` marks the caret in the source of each case and is removed before the
 //! text is read, so the cases stay legible.
 
-use dbsql::{DUCKDB, Dialect, Expect, MSSQL, MYSQL, POSTGRES};
+use dbsql::{Dialect, Expect, MSSQL, MYSQL, POSTGRES};
 
 /// The completion at the `▮` in `marked`.
 fn at(marked: &str, dialect: &Dialect) -> dbsql::Completion {
@@ -250,11 +250,11 @@ fn only_the_statement_the_caret_is_in_contributes() {
 
 #[test]
 fn a_word_that_is_a_keyword_in_one_dialect_and_a_name_in_another_is_read_as_each() {
-    // `QUALIFY` is DuckDB's, and PostgreSQL has no such word — so in PostgreSQL
-    // it is an ordinary alias and in DuckDB it is the next clause. Neither the
+    // `QUALIFY` is in MySQL's keyword list, and PostgreSQL has no such word — so in
+    // PostgreSQL it is an ordinary alias and in MySQL it is the next clause. Neither the
     // parser nor completion names a database to know that.
     assert_eq!(visible("SELECT ▮ FROM t qualify", &POSTGRES), ["qualify"]);
-    assert_eq!(visible("SELECT ▮ FROM t qualify", &DUCKDB), ["t"]);
+    assert_eq!(visible("SELECT ▮ FROM t qualify", &MYSQL), ["t"]);
 }
 
 #[test]

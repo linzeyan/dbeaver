@@ -1,0 +1,44 @@
+import { AboutSlint, Button, StandardButton } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// The About dialog. Showing `AboutSlint` here is the condition of using Slint
+// under its Royalty-free Desktop License: it must be reachable from the
+// top-level menu (File ▸ About DbClient…). Do not remove it or move it out of
+// the menu's reach.
+export component AboutDialog inherits Dialog {
+    in property <string> version;
+    callback dismiss();
+
+    title: "About DbClient";
+    preferred-width: 360px;
+    background: Theme.surface-canvas;
+
+    VerticalLayout {
+        padding: Theme.space-l;
+        spacing: Theme.space-m;
+
+        Text {
+            text: "DbClient";
+            color: Theme.text-primary;
+            font-size: 20px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: "Version " + root.version;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: center;
+        }
+
+        AboutSlint { }
+    }
+
+    StandardButton {
+        kind: ok;
+        clicked => {
+            root.dismiss();
+        }
+    }
+}

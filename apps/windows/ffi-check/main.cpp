@@ -11,22 +11,57 @@
 // bytes. So this reads real data back and checks it against what was asked for.
 //
 // It also links. That was the original question and it still gets asked first:
-// the staticlib has to come in, its Rust runtime has to start, and on Windows
-// the C++ that DuckDB is written in has to find a runtime of its own.
+// the staticlib has to come in and its Rust runtime has to start.
 //
-// DuckDB in memory rather than a server, because a check that needs a container
-// is a check that does not run.
+// SQLite in a temporary file rather than a server, because a check that needs a
+// container is a check that does not run. A file and not `:memory:`: the driver
+// opens a path, and refuses one that is not already a file rather than creating
+// it, so the check makes the empty file first. Zero bytes is a valid SQLite
+// database.
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 
 #include "dbffi.h"
 
 namespace {
 
 int failures = 0;
+
+// An empty database file at a fixed place in the temporary directory, removed
+// before it is made and again when the check is done — so a file left behind by
+// an earlier run that was killed does not decide what this one sees. Declared
+// before the handle in the function that uses it, so it is destroyed after the
+// handle has been freed: removing a file SQLite still holds open fails on
+// Windows.
+class ScratchDatabase {
+public:
+    ScratchDatabase() : path_(std::filesystem::temp_directory_path() / "ffi-check.db") {
+        remove();
+        std::ofstream(path_, std::ios::binary).flush();
+    }
+    ~ScratchDatabase() { remove(); }
+    ScratchDatabase(const ScratchDatabase&) = delete;
+    ScratchDatabase& operator=(const ScratchDatabase&) = delete;
+
+    bool exists() const { return std::filesystem::is_regular_file(path_); }
+    // `sqlite://` and then the path: the registry hands everything after the
+    // `://` to the driver. The generic form has forward slashes on every
+    // platform.
+    std::string url() const { return "sqlite://" + path_.generic_string(); }
+
+private:
+    void remove() {
+        std::error_code ignored;
+        std::filesystem::remove(path_, ignored);
+    }
+    std::filesystem::path path_;
+};
 
 void check(bool ok, const std::string& what) {
     std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -84,9 +119,9 @@ bool drivers_are_listed() {
         return failed("db_drivers_json", err);
     }
     const bool looks_right =
-        drivers[0] == '[' && std::strstr(drivers, "duckdb") != nullptr;
+        drivers[0] == '[' && std::strstr(drivers, "sqlite") != nullptr;
     db_string_free(drivers);
-    check(looks_right, "db_drivers_json returns a catalog with duckdb in it");
+    check(looks_right, "db_drivers_json returns a catalog with sqlite in it");
     return looks_right;
 }
 
@@ -100,8 +135,14 @@ bool drivers_are_listed() {
 // right answer for a column with nothing missing, so without this column that
 // path would be untested rather than passing.
 bool a_result_arrives_with_its_values_intact() {
+    ScratchDatabase scratch;
+    if (!scratch.exists()) {
+        std::printf("FAIL  the scratch database file could not be created\n");
+        ++failures;
+        return false;
+    }
     char* err = nullptr;
-    DbHandle* handle = db_connect("duckdb://:memory:", nullptr, 10, &err);
+    DbHandle* handle = db_connect(scratch.url().c_str(), nullptr, 10, &err);
     if (handle == nullptr) {
         return failed("db_connect", err);
     }
@@ -111,7 +152,9 @@ bool a_result_arrives_with_its_values_intact() {
                               "SELECT i AS n,"
                               "       'row-' || i AS label,"
                               "       CASE WHEN i = 1 THEN NULL ELSE i * 10 END AS maybe "
-                              "FROM range(3) t(i) ORDER BY i",
+                              "FROM (WITH RECURSIVE t(i) AS ("
+                              "        SELECT 0 UNION ALL SELECT i + 1 FROM t WHERE i < 2)"
+                              "      SELECT i FROM t) ORDER BY i",
                               1000, &err, &err_position);
     if (query == nullptr) {
         db_free(handle);

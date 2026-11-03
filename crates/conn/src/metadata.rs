@@ -37,10 +37,9 @@ pub struct SchemaInfo {
 /// A level above `SchemaInfo`, and only some databases have one. Most of the
 /// drivers here have nothing to put in it, for one of two reasons that are worth
 /// telling apart: either the engine has a single level and `schemas()` already
-/// is it — MySQL's schema is its database, Cassandra's is a keyspace, BigQuery's
-/// is a dataset — or the engine has two levels and the driver already reports
-/// both, flattened into a qualified `SchemaInfo` name the way DuckDB reports
-/// `warehouse.main`. Neither wants a second level drawn above it.
+/// is it — MySQL's schema is its database — or the engine has two levels and
+/// the driver already reports both, flattened into a qualified `SchemaInfo`
+/// name such as `warehouse.main`. Neither wants a second level drawn above it.
 ///
 /// What is left is the case this exists for: PostgreSQL and SQL Server report
 /// bare schema names and have a database above them that a connection cannot
@@ -140,8 +139,8 @@ pub struct RoutineInfo {
 ///
 /// What a struct would cost is the union of fifteen engines' vocabularies:
 /// MySQL's storage engine and collation, PostgreSQL's owner and tablespace,
-/// ClickHouse's sorting key, each of them `None` on the fourteen drivers that
-/// have no such concept. A driver says what its engine has to say about a table
+/// SQLite's `WITHOUT ROWID`, each of them `None` on the drivers that have no
+/// such concept. A driver says what its engine has to say about a table
 /// and says nothing where there is nothing.
 ///
 /// No capability flag, unlike `reports_routines`. That flag exists because a

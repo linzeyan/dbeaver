@@ -1,0 +1,11 @@
+[package]
+name = "dbstream"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dbconn = { path = "../conn" }
+tokio = { workspace = true, features = ["sync"] }

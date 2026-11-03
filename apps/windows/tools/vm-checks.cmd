@@ -81,7 +81,7 @@ for /f "delims=" %%d in ('dir /b /s /a:d "%CARGO_HOME%\registry\src\windows_aarc
 
 rem No debug info, and it is the archive format that forces this rather than a
 rem wish for speed. With it, `dbffi.lib` here comes out at 5.4 GB — most of it
-rem DuckDB's C++ — and past 4 GB LLVM writes the archive with a `/SYM64/` symbol
+rem the bundled C and C++ — and past 4 GB LLVM writes the archive with a `/SYM64/` symbol
 rem table, which `link.exe` does not read. What it does instead of failing is
 rem `LNK4003: invalid library format; library ignored`, a warning, followed by
 rem every FFI symbol coming back unresolved, so the error names the header and
@@ -93,7 +93,7 @@ if "%1"=="--quick" goto checks
 
 rem cargo runs inside this environment, which is the opposite of what ci.yml
 rem does — and both are right. There, MSVC on PATH lets Git's coreutils `link`
-rem in `/usr/bin` win the lookup and cargo dies inside `libduckdb-sys`. cmd has
+rem in `/usr/bin` win the lookup and cargo dies inside a build script. cmd has
 rem no `/usr/bin` on its PATH, so that trap is not reachable from here, and one
 rem environment for both cargo and the checks is the simpler arrangement.
 cargo build -p dbffi || exit /b 1

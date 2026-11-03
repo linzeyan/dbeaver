@@ -1,0 +1,171 @@
+import { Theme } from "theme.slint";
+import { LockGlyph, WarnGlyph } from "glyphs.slint";
+
+export struct TabItem {
+    id: int,
+    title: string,
+    active: bool,
+    // Index into the connection colours (0 = none).
+    color-index: int,
+    // 0 grey: never asked; 1 green: connected; 2 red: failed.
+    status: int,
+    read-only: bool,
+    production: bool,
+}
+
+component TabButton {
+    in property <TabItem> item;
+    callback activate();
+    callback close();
+
+    min-width: 120px;
+    max-width: 220px;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        background: root.item.active ? Theme.surface-canvas : (body.has-hover ? Theme.surface-overlay : Theme.surface-raised);
+
+        // Hairline between neighbours.
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            background: Theme.border-hairline;
+        }
+
+        // Underline: red for a production connection, whether or not it is the active
+        // tab; otherwise the selection colour on the active one.
+        Rectangle {
+            y: parent.height - 2px;
+            height: 2px;
+            background: root.item.production ? Theme.semantic-danger : (root.item.active ? Theme.accent-selection : transparent);
+        }
+
+        body := TouchArea {
+            clicked => {
+                root.activate();
+            }
+            accessible-role: tab;
+            accessible-label: root.item.title;
+            accessible-action-default => {
+                root.activate();
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-xs;
+            spacing: Theme.space-s;
+            alignment: stretch;
+
+            // The 3px colour bar.
+            Rectangle {
+                width: 3px;
+                background: Theme.connection-color(root.item.color-index);
+            }
+
+            // Status dot: grey never asked, green connected, red failed.
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: root.item.status == 1 ? Theme.accent-execute : (root.item.status == 2 ? Theme.semantic-danger : Theme.text-data-faint);
+            }
+
+            Text {
+                text: root.item.title;
+                color: root.item.active ? Theme.text-primary : Theme.text-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if root.item.read-only: LockGlyph {
+                y: (parent.height - self.height) / 2;
+            }
+
+            if root.item.production: WarnGlyph {
+                y: (parent.height - self.height) / 2;
+            }
+
+            close-area := TouchArea {
+                width: 20px;
+                clicked => {
+                    root.close();
+                }
+                accessible-role: button;
+                accessible-label: "Close " + root.item.title;
+                accessible-action-default => {
+                    root.close();
+                }
+
+                Rectangle {
+                    background: close-area.has-hover ? Theme.surface-overlay : transparent;
+                    border-radius: 4px;
+                    Text {
+                        text: "×";
+                        color: Theme.text-secondary;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component TabStrip {
+    in property <[TabItem]> tabs;
+    callback activate(int);
+    callback close(int);
+    callback add();
+
+    height: 32px;
+
+    Rectangle {
+        background: Theme.surface-raised;
+
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            for item in root.tabs: TabButton {
+                item: item;
+                activate => {
+                    root.activate(item.id);
+                }
+                close => {
+                    root.close(item.id);
+                }
+            }
+
+            add-area := TouchArea {
+                width: 32px;
+                clicked => {
+                    root.add();
+                }
+                accessible-role: button;
+                accessible-label: "New connection tab";
+                accessible-action-default => {
+                    root.add();
+                }
+
+                Rectangle {
+                    background: add-area.has-hover ? Theme.surface-overlay : transparent;
+                    Text {
+                        text: "+";
+                        color: Theme.text-secondary;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

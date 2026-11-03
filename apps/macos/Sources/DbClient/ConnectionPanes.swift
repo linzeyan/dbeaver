@@ -928,7 +928,7 @@ private struct ConnectionRow: View {
                 Spacer(minLength: Theme.Space.xs)
                 // Which product this row is, in two characters. The subtitle
                 // says the address and the title says what somebody called it;
-                // neither says whether this is the MySQL or the ClickHouse, and
+                // neither says whether this is the MySQL or the TiDB, and
                 // that is the fact the Kind popup below is set from.
                 Text(
                     DriverBadge.abbreviation(

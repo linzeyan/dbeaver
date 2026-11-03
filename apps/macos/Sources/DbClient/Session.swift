@@ -209,8 +209,8 @@ final class Session: Identifiable {
     /// What the open connection can do, read once when it is adopted.
     ///
     /// On the session rather than on the window because it describes one
-    /// connection: a window holding a PostgreSQL tab and a Cassandra tab has two
-    /// different answers to the same question, and one of them says Cancel works.
+    /// connection: a window holding a PostgreSQL tab and a Redis tab has two
+    /// different answers to the same question.
     var capabilities: Capabilities = .unknown
 
     /// The colour of the connection now open.

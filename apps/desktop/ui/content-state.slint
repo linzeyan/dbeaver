@@ -1,0 +1,90 @@
+// What the Content tab shows and does. Rust owns the truth (`content.rs`); this is its projection.
+// Kept apart from the components so that grid.slint and filterbar.slint can both import it.
+
+// One header cell. `sort`: 0 none, 1 ascending, 2 descending.
+export struct GridColumn {
+    name: string,
+    type-label: string,
+    sort: int,
+}
+
+// One grid row. `edited[c]` is true for a cell with a staged value (amber); `state`: 0 as read,
+// 2 marked for deletion (red), 3 a new row (green). `edited` is empty when no cell is.
+export struct GridRowData {
+    cells: [string],
+    edited: [bool],
+    state: int,
+}
+
+// One row of the filter bar. `column` indexes `filter-columns`; `op` indexes that column's
+// entry of `filter-ops`.
+export struct FilterRowData {
+    column: int,
+    op: int,
+    value: string,
+    second: string,
+    needs-value: bool,
+    needs-second: bool,
+}
+
+export global ContentState {
+    // Cells as text, one `[string]` per row, formatted only when a row is drawn. A NULL cell
+    // is the single character U+E000 (grid/format.rs `NULL_CELL`), drawn as the word NULL.
+    in property <[GridRowData]> rows;
+    in property <[GridColumn]> columns;
+    // Column widths, and the left edge of each column followed by the total width.
+    in property <[length]> widths;
+    in property <[length]> offsets;
+
+    in property <bool> has-result;
+    // A load is running with nothing to show yet: the grid is covered and offers Stop.
+    in property <bool> veil;
+    in property <bool> busy;
+    in property <string> busy-label: "Loading rows";
+    // Shown in place of the grid ("Select a table…", "No rows", an error).
+    in property <string> message;
+    in property <bool> message-is-error;
+    in property <bool> sort-enabled;
+    // Why the headers do not sort, as a tooltip, when `sort-enabled` is false.
+    in property <string> sort-tip;
+
+    in property <bool> filter-visible;
+    in property <[string]> filter-columns;
+    in property <[[string]]> filter-ops;
+    in property <[FilterRowData]> filter-rows;
+    // No SQL dialect (MongoDB, Redis): only the Custom field exists.
+    in property <bool> custom-only;
+    // True while filter rows exist: Custom then shows the composed WHERE and cannot be edited.
+    in property <bool> custom-read-only;
+    // Overrides the Custom field's hint when not empty (a driver with its own filter language).
+    in property <string> custom-hint;
+    in-out property <string> custom;
+    // etcd only: the Content toolbar offers Watch (a bottom pane of live events).
+    in property <bool> watch-available;
+    callback watch();
+
+    // Selected cell, and the viewport, which the grid writes and Rust reads (`--bench-scroll`).
+    in-out property <int> sel-row: -1;
+    in-out property <int> sel-col: -1;
+    // `scroll-y` is what Rust asks the grid to scroll to (`--bench-scroll`); `viewport-y` is where the
+    // ListView actually is, after it has clamped the request.
+    in-out property <length> scroll-y;
+    in-out property <length> viewport-y;
+    in-out property <length> content-height;
+    in-out property <length> visible-height;
+
+    // The grid reports its viewport (content-y, visible height, content height); Rust decides
+    // whether the next page is wanted (`content::near_end`).
+    callback viewport-changed(length, length, length);
+    callback sort-clicked(int);
+    callback column-resized(int, length);
+    callback stop();
+    callback filter-apply();
+    callback filter-add();
+    callback filter-remove(int);
+    callback filter-column-changed(int, int);
+    callback filter-op-changed(int, int);
+    callback filter-value-edited(int, string);
+    callback filter-second-edited(int, string);
+    callback custom-edited(string);
+}

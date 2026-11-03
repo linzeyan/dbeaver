@@ -1,0 +1,212 @@
+import { Button, LineEdit, TextEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// Row editing (Phase 12). Rust owns the truth (`editing.rs`); this is its projection.
+export global EditUi {
+    // Whether the active Content tab can be edited at all (a table, writable, with a row identity).
+    in property <bool> editable;
+    in property <bool> has-staged;
+    // `2 edited · 1 deleted · 1 new`
+    in property <string> summary;
+    // One line of news or refusal, shown under the grid until dismissed.
+    in property <string> notice;
+    in property <bool> notice-error;
+
+    // The inline editor: which cell, and what it starts with.
+    in property <bool> open;
+    in property <int> row;
+    in property <int> col;
+    in property <string> text;
+
+    in property <bool> preview-open;
+    in property <string> preview-text;
+
+    callback begin-edit(int, int);
+    callback commit-edit(string);
+    callback tab-edit(string);
+    callback cancel-edit();
+    callback set-null(int, int);
+    callback set-null-selected();
+    callback add-row();
+    callback duplicate-row(int);
+    callback delete-row(int);
+    callback restore-row(int);
+    callback preview();
+    callback save();
+    callback discard();
+    callback close-preview();
+    callback dismiss-notice();
+}
+
+// A question with two or three answers: production Save, closing with edits or a transaction.
+// Answers: 0 the primary button, 1 the secondary one, 2 cancel.
+export global AskUi {
+    in property <bool> open;
+    in property <string> title;
+    in property <string> message;
+    in property <string> primary;
+    in property <string> secondary;
+    in property <bool> has-secondary;
+    callback answer(int);
+}
+
+// Under the grid, only while something is staged.
+export component EditBar inherits Rectangle {
+    background: Theme.surface-raised;
+    height: 36px;
+
+    Rectangle {
+        height: 1px;
+        y: 0px;
+        background: Theme.border-hairline;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        padding-top: 1px;
+        spacing: Theme.space-s;
+
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.semantic-warning;
+        }
+
+        Text {
+            text: EditUi.summary;
+            color: Theme.text-primary;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: text;
+        }
+
+        Button {
+            text: "Set NULL";
+            enabled: ContentSel.has-selection;
+            accessible-label: "Set the selected cell to NULL";
+            clicked => {
+                EditUi.set-null-selected();
+            }
+        }
+
+        Button {
+            text: "Preview";
+            accessible-label: "Preview the statements";
+            clicked => {
+                EditUi.preview();
+            }
+        }
+
+        Button {
+            text: "Save";
+            primary: true;
+            accessible-label: "Save the changes";
+            clicked => {
+                EditUi.save();
+            }
+        }
+
+        Button {
+            text: "Discard";
+            accessible-label: "Discard the changes";
+            clicked => {
+                EditUi.discard();
+            }
+        }
+    }
+}
+
+// The edit bar's Set NULL needs to know whether a cell is selected; the grid writes it.
+export global ContentSel {
+    in-out property <bool> has-selection;
+}
+
+// One line under the grid for what the last action did or why it was refused.
+export component NoticeStrip inherits Rectangle {
+    height: 26px;
+    background: EditUi.notice-error ? Theme.semantic-danger.with-alpha(0.12) : Theme.accent-execute.with-alpha(0.12);
+
+    HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-s;
+        spacing: Theme.space-s;
+
+        Text {
+            text: EditUi.notice;
+            color: EditUi.notice-error ? Theme.semantic-danger-text : Theme.text-secondary;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: text;
+        }
+
+        TouchArea {
+            width: 20px;
+            clicked => {
+                EditUi.dismiss-notice();
+            }
+            accessible-role: button;
+            accessible-label: "Dismiss";
+
+            Text {
+                text: "✕";
+                color: Theme.text-tertiary;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// The statements Save would run.
+export component PreviewDialog inherits Rectangle {
+    background: #00000066;
+
+    TouchArea { }
+
+    Rectangle {
+        width: min(640px, parent.width - 48px);
+        height: min(360px, parent.height - 48px);
+        background: Theme.surface-raised;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.border-control;
+
+        VerticalLayout {
+            padding: Theme.space-l;
+            spacing: Theme.space-m;
+
+            Text {
+                text: "Statements to run";
+                color: Theme.text-primary;
+                font-size: 14px;
+                font-weight: 600;
+            }
+
+            TextEdit {
+                text: EditUi.preview-text;
+                read-only: true;
+                font-size: 12px;
+                vertical-stretch: 1;
+                accessible-label: "Statements";
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                Button {
+                    text: "Close";
+                    clicked => {
+                        EditUi.close-preview();
+                    }
+                }
+            }
+        }
+    }
+}

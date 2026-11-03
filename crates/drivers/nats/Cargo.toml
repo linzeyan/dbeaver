@@ -1,0 +1,21 @@
+[package]
+name = "driver-nats"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-nats = { version = "0.51", default-features = false, features = ["ring", "jetstream", "nkeys"] }
+async-trait.workspace = true
+bytes = "1"
+dbconn = { path = "../../conn" }
+dbstream = { path = "../../stream" }
+futures-util = "0.3"
+percent-encoding = "2"
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+async-nats = { version = "0.51", default-features = false, features = ["ring", "jetstream"] }
+tokio = { workspace = true, features = ["full"] }

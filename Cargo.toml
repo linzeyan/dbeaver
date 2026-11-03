@@ -1,29 +1,29 @@
 [workspace]
 resolver = "3"
 members = [
+    "apps/desktop",
     "crates/catalog",
     "crates/conn",
     "crates/ddl",
     "crates/diff",
-    "crates/drivers/athena",
-    "crates/drivers/bigquery",
-    "crates/drivers/cassandra",
-    "crates/drivers/clickhouse",
-    "crates/drivers/databricks",
-    "crates/drivers/duckdb",
-    "crates/drivers/flightsql",
+    "crates/drivers/elasticsearch",
+    "crates/drivers/etcd",
     "crates/drivers/mongodb",
+    "crates/drivers/mqtt",
+    "crates/drivers/kafka",
+    "crates/drivers/nats",
     "crates/drivers/mssql",
     "crates/drivers/mysql",
     "crates/drivers/postgres",
     "crates/drivers/redis",
-    "crates/drivers/snowflake",
     "crates/drivers/sqlite",
-    "crates/drivers/trino",
     "crates/edit",
+    "crates/engine",
     "crates/ffi",
     "crates/fixture",
+    "crates/http",
     "crates/sql",
+    "crates/stream",
     "crates/transfer",
     "crates/tunnel",
 ]
@@ -77,8 +77,8 @@ tiberius = { path = "third_party/tiberius" }
 # `lto = "thin"` rather than `"fat"` on measurement, not on taste: built both
 # ways, the linked app's `__text` differed by 4 KB out of 50 MB (0.008%) and the
 # shipped, stripped binary came out 328 KiB *larger* under fat, for a 2m09s core
-# build. Nothing here is cross-crate-inlinable enough for fat to pay — half the
-# code is DuckDB's C++, which LTO of Rust crates never sees. Size work for this
+# build. (Measured while the tree still carried a large C++ engine, which LTO of Rust
+# crates never sees; not re-measured since it went.) Size work for this
 # app belongs at the link step instead: see the strip in
 # `apps/macos/scripts/package.sh`, which is worth 18 MB.
 #
@@ -89,10 +89,10 @@ tiberius = { path = "third_party/tiberius" }
 #   the archive members' own tables, which the linker needs and cargo's strip
 #   never touches. Setting it produced a byte-identical app binary.
 #
-#   `profile.release.package.libduckdb-sys.opt-level = "s"` is real — 7.81 MB off
-#   the shipped binary, DuckDB's C++ shrinking 36% — but it buys that by
-#   de-optimising a vectorised query engine, and `make bench-core` covers
-#   PostgreSQL-to-Arrow, not this path. Declined until something measures it.
+#   Per-package `opt-level` for the one large C++ dependency the tree used to
+#   carry was real — 7.81 MB off the shipped binary — but bought it by
+#   de-optimising a vectorised query engine. That dependency is gone, so the
+#   knob has nothing left to apply to.
 [profile.release]
 opt-level = 3
 lto = "thin"

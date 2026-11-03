@@ -362,9 +362,8 @@ fn plain_json(value: &Bson) -> serde_json::Value {
 /// A BSON date as the microseconds its column holds.
 ///
 /// A BSON date is milliseconds and the column is microseconds, because `tsu:`
-/// is the one timestamp spelling the Swift reader has a case for — the same
-/// multiplication the Cassandra driver does, for the same reason. `None` past
-/// year 294247, where milliseconds still reach and microseconds do not.
+/// is the one timestamp spelling the Swift reader has a case for.
+/// `None` past year 294247, where milliseconds still reach and microseconds do not.
 ///
 /// One function rather than the arithmetic written twice, because `fits` and
 /// `column` disagreeing about this is precisely the silent loss the rule below

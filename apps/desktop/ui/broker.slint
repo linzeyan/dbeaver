@@ -1,0 +1,624 @@
+import { LineEdit, ListView, Button, ComboBox, CheckBox, TextEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One line of the live message table.
+export struct BrokerMsgRow {
+    seq: int,
+    time: string,
+    topic: string,
+    meta: string,
+    key: string,
+    preview: string,
+}
+
+// One line of the topic tree. `depth` indents; `is-topic` is false for a level that only leads to others.
+export struct BrokerTopicRow {
+    label: string,
+    depth: int,
+    is-topic: bool,
+}
+
+// An active subscription.
+export struct BrokerChip {
+    pattern: string,
+}
+
+// What the broker pane shows and does. Rust owns the truth (`broker_ui.rs`); this is its projection.
+export global BrokerUi {
+    in property <[BrokerMsgRow]> messages;
+    in property <[BrokerTopicRow]> topics;
+    in property <[BrokerChip]> chips;
+    in property <string> count-text;
+    in property <string> topics-note;
+    in property <string> notice;
+    in property <bool> notice-is-error;
+    in property <bool> paused;
+    in property <string> detail;
+    in property <bool> has-detail;
+    in property <bool> has-qos;
+    // Kafka and NATS only: a key and headers on a published message.
+    in property <bool> has-key;
+    in property <bool> has-headers;
+    // Kafka only: partition selector and Start-at.
+    in property <bool> replays;
+    in property <bool> has-partitions;
+    in property <string> pattern-hint: "Topic pattern (# = everything, + = one level)";
+    in property <string> footer-note;
+    // 0 Latest, 1 Earliest, 2 Offset, 3 Time (epoch milliseconds). Read by Rust on Subscribe.
+    in-out property <int> start-mode;
+    in-out property <string> start-value;
+    in-out property <string> partition-text;
+    in-out property <int> selected-seq: -1;
+    in-out property <int> detail-mode;
+    in-out property <string> pattern: "#";
+    in-out property <string> topic-filter;
+    in-out property <bool> publish-open;
+
+    callback subscribe(string, int);
+    callback unsubscribe(int);
+    callback unsubscribe-pattern(string);
+    callback toggle-pause();
+    callback clear();
+    callback select(int);
+    callback set-detail-mode(int);
+    callback copy-detail();
+    callback topic-clicked(int);
+    callback topic-filter-edited(string);
+    callback refresh-topics();
+    callback publish(string, string, string, string, int, bool);
+}
+
+component Pill {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    min-width: 44px;
+    height: 24px;
+
+    Rectangle {
+        background: root.active ? Theme.surface-overlay : (area.has-hover ? Theme.surface-raised : transparent);
+        border-radius: 6px;
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: button;
+            accessible-label: root.label;
+        }
+    }
+}
+
+component TopicLine {
+    in property <BrokerTopicRow> entry;
+    in property <int> index;
+
+    height: 24px;
+
+    Rectangle {
+        background: area.has-hover ? Theme.surface-overlay : transparent;
+
+        Text {
+            x: Theme.space-s + root.entry.depth * 14px;
+            width: parent.width - self.x - Theme.space-s;
+            text: root.entry.label;
+            overflow: elide;
+            color: root.entry.is-topic ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            font-weight: root.entry.is-topic ? 400 : 600;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            clicked => {
+                BrokerUi.topic-clicked(root.index);
+            }
+            accessible-role: list-item;
+            accessible-label: root.entry.label;
+        }
+    }
+}
+
+// The sidebar slot: topics seen, a filter, Refresh, and the note that says why it is not a listing.
+export component BrokerSidebar inherits Rectangle {
+    background: Theme.surface-raised;
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.border-hairline;
+    }
+
+    VerticalLayout {
+        padding-top: Theme.space-s;
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            padding-bottom: Theme.space-s;
+
+            LineEdit {
+                placeholder-text: "Filter topics";
+                text <=> BrokerUi.topic-filter;
+                accessible-label: "Filter topics";
+                edited(text) => {
+                    BrokerUi.topic-filter-edited(text);
+                }
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for entry[index] in BrokerUi.topics: TopicLine {
+                entry: entry;
+                index: index;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        HorizontalLayout {
+            padding: Theme.space-s;
+            spacing: Theme.space-xs;
+
+            Text {
+                horizontal-stretch: 1;
+                text: BrokerUi.topics-note;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                accessible-role: text;
+            }
+
+            Button {
+                text: "Refresh";
+                accessible-label: "Refresh topics";
+                clicked => {
+                    BrokerUi.refresh-topics();
+                }
+            }
+        }
+    }
+}
+
+export component MessageLine {
+    in property <BrokerMsgRow> entry;
+
+    height: 22px;
+
+    Rectangle {
+        background: root.entry.seq == BrokerUi.selected-seq ? Theme.accent-selection.with-alpha(0.22) : (area.has-hover ? Theme.surface-overlay : transparent);
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            spacing: Theme.space-s;
+
+            Text {
+                width: 92px;
+                text: root.entry.time;
+                color: Theme.text-data-muted;
+                font-size: 11px;
+                font-family: "Menlo";
+                vertical-alignment: center;
+            }
+
+            Text {
+                width: 190px;
+                text: root.entry.topic;
+                overflow: elide;
+                color: Theme.text-primary;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            Text {
+                width: 110px;
+                text: root.entry.meta;
+                overflow: elide;
+                color: Theme.text-data-muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            Text {
+                width: 80px;
+                text: root.entry.key;
+                overflow: elide;
+                color: Theme.text-data-muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.entry.preview;
+                overflow: elide;
+                color: Theme.text-primary;
+                font-size: 12px;
+                font-family: "Menlo";
+                vertical-alignment: center;
+            }
+        }
+
+        area := TouchArea {
+            clicked => {
+                BrokerUi.select(root.entry.seq);
+            }
+            accessible-role: list-item;
+            accessible-label: root.entry.topic + " " + root.entry.preview;
+        }
+    }
+}
+
+component PublishPanel {
+    private property <string> topic;
+    private property <string> key;
+    private property <string> headers;
+    private property <string> payload;
+    private property <bool> retain;
+    private property <int> qos;
+    function go() {
+        BrokerUi.publish(self.topic, self.payload, self.key, self.headers, self.qos, self.retain);
+    }
+
+    FocusScope {
+        // ⌘↩ (Ctrl+Enter elsewhere), caught before the payload field turns it into a newline.
+        capture-key-pressed(event) => {
+            if event.text == Key.Return && event.modifiers.control {
+                root.go();
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: Theme.space-s;
+            spacing: Theme.space-xs;
+
+            HorizontalLayout {
+                spacing: Theme.space-s;
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Topic";
+                    text <=> root.topic;
+                    accessible-label: "Publish topic";
+                }
+
+                if BrokerUi.has-key: LineEdit {
+                    width: 140px;
+                    placeholder-text: "Key";
+                    text <=> root.key;
+                    accessible-label: "Publish key";
+                }
+
+                if BrokerUi.has-qos: ComboBox {
+                    width: 70px;
+                    model: ["QoS 0", "QoS 1", "QoS 2"];
+                    current-index <=> root.qos;
+                    accessible-label: "Publish QoS";
+                }
+
+                if BrokerUi.has-qos: CheckBox {
+                    text: "Retain";
+                    checked <=> root.retain;
+                }
+
+                Button {
+                    text: "Publish  ⌘↩";
+                    primary: true;
+                    accessible-label: "Publish";
+                    clicked => {
+                        root.go();
+                    }
+                }
+            }
+
+            if BrokerUi.has-headers: LineEdit {
+                placeholder-text: "Headers, one per line is not available here: name=value; name=value";
+                text <=> root.headers;
+                accessible-label: "Publish headers";
+            }
+
+            TextEdit {
+                height: 80px;
+                text <=> root.payload;
+                accessible-label: "Publish payload";
+            }
+        }
+    }
+}
+
+export component BrokerPane inherits Rectangle {
+    VerticalLayout {
+        // Subscribe bar.
+        HorizontalLayout {
+            padding: Theme.space-s;
+            spacing: Theme.space-s;
+
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: BrokerUi.pattern-hint;
+                text <=> BrokerUi.pattern;
+                accessible-label: "Subscribe pattern";
+                accepted(text) => {
+                    BrokerUi.subscribe(text, sub-qos.current-index);
+                }
+            }
+
+            sub-qos := ComboBox {
+                visible: BrokerUi.has-qos;
+                width: BrokerUi.has-qos ? 76px : 0px;
+                model: ["QoS 0", "QoS 1", "QoS 2"];
+                accessible-label: "Subscribe QoS";
+            }
+
+            if BrokerUi.replays: ComboBox {
+                width: 100px;
+                model: ["Latest", "Earliest", "Offset", "Time"];
+                current-index <=> BrokerUi.start-mode;
+                accessible-label: "Start at";
+            }
+
+            if BrokerUi.replays && BrokerUi.start-mode >= 2: LineEdit {
+                width: 120px;
+                placeholder-text: BrokerUi.start-mode == 2 ? "Offset" : "Epoch ms";
+                text <=> BrokerUi.start-value;
+                accessible-label: "Start value";
+            }
+
+            if BrokerUi.has-partitions: LineEdit {
+                width: 80px;
+                placeholder-text: "Partition";
+                text <=> BrokerUi.partition-text;
+                accessible-label: "Partition (empty for all)";
+            }
+
+            Button {
+                text: "Subscribe";
+                primary: true;
+                accessible-label: "Subscribe";
+                clicked => {
+                    BrokerUi.subscribe(BrokerUi.pattern, sub-qos.current-index);
+                }
+            }
+
+            Button {
+                text: "Unsubscribe";
+                enabled: BrokerUi.chips.length > 0;
+                accessible-label: "Unsubscribe";
+                clicked => {
+                    BrokerUi.unsubscribe-pattern(BrokerUi.pattern);
+                }
+            }
+        }
+
+        // Active subscriptions.
+        if BrokerUi.chips.length > 0: HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            padding-bottom: Theme.space-s;
+            spacing: Theme.space-xs;
+            alignment: start;
+
+            for chip[index] in BrokerUi.chips: Rectangle {
+                height: 22px;
+                width: chip-text.preferred-width + 30px;
+                background: Theme.accent-selection.with-alpha(0.18);
+                border-radius: 11px;
+
+                chip-text := Text {
+                    x: 10px;
+                    text: chip.pattern;
+                    color: Theme.text-primary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    x: parent.width - 18px;
+                    width: 14px;
+                    text: "×";
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+
+                TouchArea {
+                    x: parent.width - 20px;
+                    width: 20px;
+                    clicked => {
+                        BrokerUi.unsubscribe(index);
+                    }
+                    accessible-role: button;
+                    accessible-label: "Unsubscribe " + chip.pattern;
+                }
+            }
+        }
+
+        if BrokerUi.notice != "": Rectangle {
+            background: BrokerUi.notice-is-error ? Theme.semantic-danger.with-alpha(0.12) : Theme.surface-raised;
+            height: notice-text.preferred-height + 2 * Theme.space-xs;
+
+            notice-text := Text {
+                x: Theme.space-s;
+                y: Theme.space-xs;
+                width: parent.width - 2 * Theme.space-s;
+                text: BrokerUi.notice;
+                color: BrokerUi.notice-is-error ? Theme.semantic-danger-text : Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        // Message table toolbar.
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            padding-top: Theme.space-xs;
+            padding-bottom: Theme.space-xs;
+            spacing: Theme.space-s;
+
+            Text {
+                horizontal-stretch: 1;
+                text: BrokerUi.count-text;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                vertical-alignment: center;
+                accessible-role: text;
+            }
+
+            Button {
+                text: BrokerUi.paused ? "Resume" : "Pause";
+                accessible-label: BrokerUi.paused ? "Resume" : "Pause";
+                clicked => {
+                    BrokerUi.toggle-pause();
+                }
+            }
+
+            Button {
+                text: "Clear";
+                accessible-label: "Clear messages";
+                clicked => {
+                    BrokerUi.clear();
+                }
+            }
+        }
+
+        // Column heads.
+        Rectangle {
+            height: 20px;
+            background: Theme.surface-raised;
+
+            HorizontalLayout {
+                padding-left: Theme.space-s;
+                padding-right: Theme.space-s;
+                spacing: Theme.space-s;
+
+                Text { width: 92px; text: "Time (UTC)"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { width: 190px; text: "Topic"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { width: 110px; text: BrokerUi.has-qos ? "QoS" : (BrokerUi.has-partitions ? "Partition / offset" : ""); color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { width: 80px; text: "Key"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: "Payload"; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+            }
+        }
+
+        ListView {
+            vertical-stretch: 2;
+            min-height: 80px;
+            for entry in BrokerUi.messages: MessageLine {
+                entry: entry;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        if BrokerUi.footer-note != "": Text {
+            x: Theme.space-s;
+            text: BrokerUi.footer-note;
+            color: Theme.text-tertiary;
+            font-size: 11px;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+
+        // Selected message.
+        if BrokerUi.has-detail: VerticalLayout {
+            vertical-stretch: 1;
+            min-height: 120px;
+
+            HorizontalLayout {
+                padding-left: Theme.space-s;
+                padding-right: Theme.space-s;
+                padding-top: Theme.space-xs;
+                spacing: Theme.space-xs;
+
+                Pill { label: "Text"; active: BrokerUi.detail-mode == 0; clicked => { BrokerUi.set-detail-mode(0); } }
+                Pill { label: "JSON"; active: BrokerUi.detail-mode == 1; clicked => { BrokerUi.set-detail-mode(1); } }
+                Pill { label: "Hex"; active: BrokerUi.detail-mode == 2; clicked => { BrokerUi.set-detail-mode(2); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "Copy";
+                    accessible-label: "Copy message";
+                    clicked => {
+                        BrokerUi.copy-detail();
+                    }
+                }
+            }
+
+            TextEdit {
+                read-only: true;
+                font-size: 12px;
+                text: BrokerUi.detail;
+                accessible-label: "Message detail";
+            }
+        }
+
+        if !BrokerUi.has-detail: Rectangle {
+            height: 28px;
+
+            Text {
+                text: "Select a message to see it in full";
+                color: Theme.text-tertiary;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        // Collapsible publish panel.
+        Rectangle {
+            height: 26px;
+            background: Theme.surface-raised;
+
+            Text {
+                x: Theme.space-s;
+                text: (BrokerUi.publish-open ? "▾ " : "▸ ") + "Publish";
+                color: Theme.text-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            TouchArea {
+                clicked => {
+                    BrokerUi.publish-open = !BrokerUi.publish-open;
+                }
+                accessible-role: button;
+                accessible-label: "Publish panel";
+                accessible-expandable: true;
+                accessible-expanded: BrokerUi.publish-open;
+            }
+        }
+
+        if BrokerUi.publish-open: PublishPanel { }
+    }
+}

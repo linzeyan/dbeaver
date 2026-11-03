@@ -36,6 +36,21 @@ impl From<MySqlError> for DbError {
     }
 }
 
+/// The product a `VERSION()` string names. SingleStore's form (`5.7.32-SingleStore-8.5.0`)
+/// is the documented MySQL-compatibility spelling and has not been checked against a
+/// real server from here — no arm64 image of it exists to run.
+fn product_of(version: &str) -> &'static str {
+    if version.contains("TiDB") {
+        "TiDB"
+    } else if version.contains("MariaDB") {
+        "MariaDB"
+    } else if version.contains("SingleStore") {
+        "SingleStore"
+    } else {
+        "MySQL"
+    }
+}
+
 #[async_trait]
 impl Driver for MySqlSource {
     /// `SELECT VERSION()`, read for the product as well as for the number.
@@ -51,14 +66,7 @@ impl Driver for MySqlSource {
     /// somebody as a fact.
     async fn server_info(&self) -> DbResult<ServerInfo> {
         let version = scalar_text(self, "SELECT VERSION()").await?;
-        let product = if version.contains("TiDB") {
-            "TiDB"
-        } else if version.contains("MariaDB") {
-            "MariaDB"
-        } else {
-            "MySQL"
-        };
-        Ok(ServerInfo::new(product, version))
+        Ok(ServerInfo::new(product_of(&version), version))
     }
     /// A schema and a database are the same object here, so `schemas()` is
     /// already the list of databases. A level above it would be the same names
@@ -250,5 +258,18 @@ impl CursorApi for Cursor {
 impl CursorCancelApi for CursorCancel {
     async fn cancel(&self) -> DbResult<()> {
         Ok(CursorCancel::cancel(self).await?)
+    }
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::product_of;
+
+    #[test]
+    fn the_product_is_named_by_what_the_version_carries() {
+        assert_eq!(product_of("5.7.32-SingleStore-8.5.0"), "SingleStore");
+        assert_eq!(product_of("8.0.11-TiDB-v7.5.0"), "TiDB");
+        assert_eq!(product_of("5.5.5-10.6.4-MariaDB"), "MariaDB");
+        assert_eq!(product_of("8.0.35"), "MySQL");
     }
 }

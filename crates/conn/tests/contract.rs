@@ -99,8 +99,8 @@ struct Subject {
     /// in columns.
     ///
     /// About the fixture rather than about the database. It is left out where
-    /// there is nothing to declare — ClickHouse, Cassandra, Redis and Trino have
-    /// no unique constraint at all — and where the subject is another database
+    /// there is nothing to declare — Redis has no
+    /// unique constraint at all — and where the subject is another database
     /// reached through a driver whose own subject already declares one, since
     /// the code being checked is the same code.
     unique: Option<Unique>,
@@ -127,14 +127,14 @@ struct Scratch {
     /// A property of the database and not of the driver, which is why it is
     /// recorded here beside the statements rather than asked of `Driver`. The
     /// trait already anticipated the split — "a step this database does not have
-    /// is refused rather than skipped" — and DuckDB is the case it named:
-    /// `SAVEPOINT`, `ROLLBACK TO` and `RELEASE` are syntax errors in its parser,
-    /// not features behind a setting.
+    /// is refused rather than skipped". Every subject here has them today, so
+    /// the `false` branch of the check is not reached by any of them; it stays
+    /// for the next database whose parser has no `SAVEPOINT`.
     ///
-    /// It does not weaken `transactional`. The question that answers is whether
-    /// statements on the session can be wrapped in a transaction, and DuckDB's
-    /// can; a client that hid Commit and Rollback over a missing savepoint would
-    /// be withholding the two buttons the database does have.
+    /// It would not weaken `transactional`. The question that answers is whether
+    /// statements on the session can be wrapped in a transaction; a client that
+    /// hid Commit and Rollback over a missing savepoint would be withholding the
+    /// two buttons the database does have.
     savepoints: bool,
 }
 
@@ -155,12 +155,6 @@ impl Scratch {
             drop: format!("DROP TABLE {table}"),
             savepoints: true,
         }
-    }
-
-    /// The same, on a database with no savepoints.
-    fn without_savepoints(mut self) -> Self {
-        self.savepoints = false;
-        self
     }
 }
 
@@ -240,50 +234,6 @@ async fn sqlite() -> Subject {
     }
 }
 
-/// DuckDB, which like SQLite needs nothing installed and so runs under plain
-/// `cargo test`.
-///
-/// Its schema is plain `main`. DuckDB has a catalog level above the schema and
-/// `ATTACH` is ordinary usage there, so two schemas called `main` can be open at
-/// once — but the level is `databases()` now rather than a prefix folded into
-/// the schema string, and the driver qualifies its own statements with the
-/// database the connection is currently on.
-async fn duckdb() -> Subject {
-    let driver = driver_duckdb::DuckSource::connect(":memory:")
-        .await
-        .expect("an in-memory database should always open");
-    driver
-        .query(
-            "CREATE TABLE nums AS \
-             SELECT i AS id, 'row-' || i AS label FROM range(1, 501) t(i)",
-            1,
-        )
-        .await
-        .expect("fixture setup failed");
-
-    Subject {
-        driver: Box::new(driver),
-        schema: "main".to_string(),
-        relation: "nums".to_string(),
-        key: "id".to_string(),
-        read: "SELECT id FROM nums ORDER BY id".to_string(),
-        broken: "SELECT id FROM nums WHERE ORDER BY id".to_string(),
-        missing: "SELECT * FROM no_such_relation_anywhere".to_string(),
-        missing_is_a_failure: true,
-        absent_process: "",
-        cursors: true,
-        positions: true,
-        // The one subject here whose database has transactions and no
-        // savepoints. `BEGIN`, `COMMIT` and `ROLLBACK` all work on the session
-        // connection; the other three are syntax errors in DuckDB's parser, and
-        // the check above insists the driver says so rather than passing over
-        // them.
-        scratch: Some(Scratch::sql("contract_tx").without_savepoints()),
-        unique: Some(Unique::sql("VARCHAR")),
-        _fixture: None,
-    }
-}
-
 async fn postgres() -> Subject {
     let driver = driver_postgres::PgSource::connect(PG_CONN)
         .await
@@ -305,52 +255,6 @@ async fn postgres() -> Subject {
         positions: true,
         scratch: Some(Scratch::sql("contract_tx")),
         unique: Some(Unique::sql("text")),
-        _fixture: None,
-    }
-}
-
-const CLICKHOUSE_URL: &str = "http://default:test@127.0.0.1:58123/bench";
-
-/// ClickHouse, which is the one here with no cursors of its own to speak of.
-///
-/// Its `cursor` and `query` are the same call, and that is not a shortcut: a
-/// ClickHouse response body already is a snapshot being read forward, so the two
-/// properties the trait asks a cursor for come free. The fixture is seeded by
-/// the driver's own test suite (`make db-up-clickhouse`), under the same table
-/// name the PostgreSQL benchmark uses.
-async fn clickhouse() -> Subject {
-    // Retried rather than attempted once, for the reason `redis()` below
-    // retries: the first connection a freshly built test binary makes can take
-    // half a minute to answer on a machine that checks a new binary's signature
-    // before letting it near a socket, and every one after it is instant. Over
-    // HTTP the wait arrives as "connection closed before message completed",
-    // which reads like a server that is not there.
-    let mut opened = driver_clickhouse::ChSource::connect(CLICKHOUSE_URL).await;
-    for _ in 0..30 {
-        if opened.is_ok() {
-            break;
-        }
-        opened = driver_clickhouse::ChSource::connect(CLICKHOUSE_URL).await;
-    }
-    let driver = opened.expect("ClickHouse unreachable; run `make db-up-clickhouse`");
-    Subject {
-        driver: Box::new(driver),
-        schema: "bench".to_string(),
-        relation: "bench_wide".to_string(),
-        key: "id".to_string(),
-        read: "SELECT id FROM bench_wide ORDER BY id".to_string(),
-        broken: "SELECT id FROM bench_wide WHERE ORDER BY id".to_string(),
-        missing: "SELECT * FROM no_such_relation_anywhere".to_string(),
-        missing_is_a_failure: true,
-        absent_process: "",
-        cursors: true,
-        positions: true,
-        // ClickHouse's transactions are experimental, off by default, and cover
-        // one INSERT rather than a session's worth of statements.
-        scratch: None,
-        // ClickHouse enforces uniqueness nowhere, its primary key included, so
-        // there is no constraint to declare here.
-        unique: None,
         _fixture: None,
     }
 }
@@ -432,7 +336,72 @@ async fn mongodb() -> Subject {
 /// `mysql()` gives: `cargo test --workspace -- --ignored` runs both binaries at
 /// once, and a shared fixture would turn a scheduling accident into a contract
 /// violation.
+const ELASTIC_URL: &str = "elasticsearch://127.0.0.1:59200/";
+const ETCD_URL: &str = "etcd://127.0.0.1:52379";
 const REDIS_URL: &str = "redis://127.0.0.1:56379/9";
+
+/// Elasticsearch, seeded through `dbhttp` so the fixture does not depend on the driver.
+///
+/// Five hundred documents `{id, label}` in the index `nums`, under the one schema `indices`.
+/// The statements are the driver's own: console form, since an Elasticsearch has no SELECT
+/// over every mapping. `positions` is true because a request whose body is not JSON, and a
+/// SQL error, both name a place. `scratch` is `None` — no transactions — and `unique` is
+/// `None` — a mapping has no unique constraints, `_id` is already the primary key.
+async fn elasticsearch() -> Subject {
+    use http::Method;
+    let http = dbhttp::HttpClient::new(
+        url::Url::parse("http://127.0.0.1:59200/").unwrap(),
+        dbhttp::Auth::None,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let _ = http.json(Method::DELETE, "/nums", None).await;
+    http.json(
+        Method::PUT,
+        "/nums",
+        Some(&serde_json::json!({"mappings": {"properties": {
+            "id": {"type": "long"}, "label": {"type": "keyword"}}}})),
+    )
+    .await
+    .expect("Elasticsearch unreachable; run `make db-up-elastic`");
+    // `_bulk` is NDJSON, which the client does not send; one request per document.
+    for i in 1..=500 {
+        http.json(
+            Method::PUT,
+            &format!("/nums/_doc/{i:04}"),
+            Some(&serde_json::json!({"id": i, "label": format!("row-{i}")})),
+        )
+        .await
+        .expect("seeding the fixture");
+    }
+    http.json(Method::POST, "/nums/_refresh", None)
+        .await
+        .expect("refreshing the fixture");
+
+    let driver = driver_elasticsearch::ElasticSource::connect(ELASTIC_URL)
+        .await
+        .expect("the Elasticsearch driver could not connect");
+    Subject {
+        driver: Box::new(driver),
+        schema: "indices".to_string(),
+        relation: "nums".to_string(),
+        // `_id` is the primary key, but the contract reads `key` out of both the result
+        // and the column list, and `id` is in both.
+        key: "id".to_string(),
+        read: "POST /nums/_search\n{\"sort\": [{\"id\": \"asc\"}]}".to_string(),
+        broken: "POST /nums/_search\n{\"sort\": ".to_string(),
+        // A search over an index that is not there is a 404, which is a failure here, unlike
+        // Redis's empty type.
+        missing: "POST /no_such_relation_anywhere/_search\n{}".to_string(),
+        missing_is_a_failure: true,
+        absent_process: "",
+        cursors: true,
+        positions: true,
+        scratch: None,
+        unique: None,
+        _fixture: None,
+    }
+}
 
 /// Redis, whose relations are its six value types rather than its keys.
 ///
@@ -545,229 +514,59 @@ async fn redis() -> Subject {
     }
 }
 
-const CASSANDRA_NODE: &str = "127.0.0.1:59042";
-
-/// Cassandra, in the one database here whose rows cannot be given a total order
-/// by asking for one.
+/// etcd, through its JSON gateway: relations are groups of keys, rows are keys.
 ///
-/// `read` pins the partition, and that is not a stylistic choice. CQL allows
-/// `ORDER BY` only on clustering columns and only once the partition key is
-/// restricted, so `SELECT id FROM nums ORDER BY id` over a whole table is not a
-/// slower plan, it is a refused statement. The fixture is a single partition —
-/// `bucket = 0` — which is the one table shape that can honour what `read`
-/// promises the checks. `Driver::browse` reads the whole table and therefore
-/// declines to order it at all; see the driver.
-///
-/// Seeded through the `scylla` crate rather than the driver, as MongoDB's and
-/// MySQL's are, with the one concession that the seeding session installs the
-/// same address translator `CassandraSource::connect` does. Without it the driver
-/// crate cannot reach a Cassandra published on any host port but 9042 — the
-/// reasoning is in `OneEndpoint` in the driver, and `driver-cassandra`'s own
-/// suite pins it.
-async fn cassandra() -> Subject {
-    use scylla::client::session_builder::SessionBuilder;
-    use scylla::errors::TranslationError;
-    use scylla::policies::address_translator::{AddressTranslator, UntranslatedPeer};
-    use std::net::SocketAddr;
-    use std::sync::Arc;
-
-    struct AtNode(SocketAddr);
-
-    #[async_trait::async_trait]
-    impl AddressTranslator for AtNode {
-        async fn translate_address(
-            &self,
-            _peer: &UntranslatedPeer,
-        ) -> Result<SocketAddr, TranslationError> {
-            Ok(self.0)
-        }
-    }
-
-    let at: SocketAddr = CASSANDRA_NODE.parse().expect("a literal address");
-    let session = SessionBuilder::new()
-        .known_node_addr(at)
-        .address_translator(Arc::new(AtNode(at)))
-        .build()
-        .await
-        .expect("Cassandra unreachable; run `make db-up-cassandra`");
-
-    // Written in fifties, in the one case Cassandra's own documentation endorses
-    // a batch for: every statement hits the same partition, so the coordinator
-    // applies it as a single mutation instead of fanning out.
-    let mut seed = vec![
-        "CREATE KEYSPACE IF NOT EXISTS dbclient_contract WITH replication = \
-         {'class': 'SimpleStrategy', 'replication_factor': 1}"
-            .to_string(),
-        "CREATE TABLE IF NOT EXISTS dbclient_contract.nums \
-         (bucket int, id int, label text, PRIMARY KEY (bucket, id))"
-            .to_string(),
-    ];
-    for chunk in (1..=500).collect::<Vec<i32>>().chunks(50) {
-        let mut batch = String::from("BEGIN UNLOGGED BATCH ");
-        for i in chunk {
-            batch.push_str(&format!(
-                "INSERT INTO dbclient_contract.nums (bucket, id, label) \
-                 VALUES (0, {i}, 'row-{i}'); "
-            ));
-        }
-        batch.push_str("APPLY BATCH");
-        seed.push(batch);
-    }
-    for statement in &seed {
-        session
-            .query_unpaged(statement.as_str(), &[])
-            .await
-            .unwrap_or_else(|e| panic!("seeding failed on {statement}: {e}"));
-    }
-
-    let driver =
-        driver_cassandra::CassandraSource::connect("cassandra://127.0.0.1:59042/dbclient_contract")
-            .await
-            .expect("the Cassandra driver could not connect");
-    Subject {
-        driver: Box::new(driver),
-        // A keyspace, which is the level Cassandra has and the only one.
-        schema: "dbclient_contract".to_string(),
-        relation: "nums".to_string(),
-        key: "id".to_string(),
-        read: "SELECT id FROM dbclient_contract.nums WHERE bucket = 0 ORDER BY id".to_string(),
-        broken: "SELECT id FROM dbclient_contract.nums WHERE ORDER BY id".to_string(),
-        missing: "SELECT * FROM dbclient_contract.no_such_relation_anywhere".to_string(),
-        missing_is_a_failure: true,
-        absent_process: "",
-        cursors: true,
-        // Cassandra's parser reports `line 1:34`, counted in characters, which
-        // is one of the few here that needs no reconstructing.
-        positions: true,
-        // Nothing to write to, because there is no transaction to control. A
-        // lightweight transaction is one statement's compare-and-set and a
-        // BATCH is sent whole, so neither has a moment in which a client could
-        // read its own uncommitted change — which is the thing the transaction
-        // check exists to observe.
-        scratch: None,
-        // CQL has no UNIQUE outside the primary key, so there is nothing to
-        // declare — a secondary index does not make its column unique.
-        unique: None,
-        _fixture: None,
-    }
-}
-
-const TRINO_ORIGIN: &str = "http://127.0.0.1:58080";
-
-/// Trino, which stores nothing and is therefore the first subject here whose
-/// fixture has to name the system the data is in.
-///
-/// Its schema is `memory.dbclient_contract` — a catalog and a schema, flattened
-/// into the one string the trait has. Every Trino name has a catalog in it
-/// because a catalog is which connector the rows come from, and a coordinator
-/// reads from all of them at once: there is no statement that moves a session
-/// onto one, so the level cannot become `databases()` the way DuckDB's did.
-///
-/// `memory` because it is the only catalog on a stock coordinator that takes a
-/// write at all; `tpch` and `system` are both read-only. Its own schema rather
-/// than the driver suite's, for the reason `mysql()` gives.
-///
-/// Seeded over the client protocol directly rather than through the driver, so
-/// the fixture does not depend on the code under test being right. Trino has no
-/// vendor crate on crates.io to reach for — the client protocol is HTTP and JSON,
-/// and `trino_seed` below is the whole of it.
-async fn trino() -> Subject {
-    for statement in [
-        "CREATE SCHEMA IF NOT EXISTS memory.dbclient_contract",
-        "DROP TABLE IF EXISTS memory.dbclient_contract.nums",
-        "CREATE TABLE memory.dbclient_contract.nums AS \
-         SELECT id, 'row-' || CAST(id AS varchar) AS label \
-         FROM UNNEST(sequence(1, 500)) AS t(id)",
-    ] {
-        trino_seed(statement).await;
-    }
-
-    let driver =
-        driver_trino::TrinoSource::connect(&format!("{TRINO_ORIGIN}/memory/dbclient_contract"))
-            .await
-            .expect("Trino unreachable; run `make db-up-trino`");
-    Subject {
-        driver: Box::new(driver),
-        schema: "memory.dbclient_contract".to_string(),
-        relation: "nums".to_string(),
-        key: "id".to_string(),
-        read: "SELECT id FROM nums ORDER BY id".to_string(),
-        broken: "SELECT id FROM nums WHERE ORDER BY id".to_string(),
-        missing: "SELECT * FROM no_such_relation_anywhere".to_string(),
-        missing_is_a_failure: true,
-        absent_process: "",
-        // A query and a cursor are the same call here. The chain of `nextUri`s a
-        // statement answers with is one execution read forward, so both of the
-        // properties the trait asks a cursor for hold without a second mechanism.
-        cursors: true,
-        // `line 1:45`, counted in code points rather than bytes or UTF-16 code
-        // units — the one thing this driver got for free that the two before it
-        // had to reconstruct.
-        positions: true,
-        // Nothing to write to, and the reason is the interesting part: Trino's
-        // protocol does have interactive transactions, and they work. What does
-        // not work is writing inside one. A Trino transaction belongs to the
-        // coordinator and each connector decides whether it will take a write in
-        // it; `memory`, the only writable catalog here, refuses every one with
-        // `AUTOCOMMIT_WRITE_CONFLICT` and the refusal aborts the transaction. So
-        // there is no fixture to give this — `Scratch::insert` inside `BEGIN`
-        // cannot succeed on any catalog a stock coordinator has — which is the
-        // same conclusion `Driver::transactional` reaches from the other side.
-        // The driver's own suite pins the measurement.
-        scratch: None,
-        // Trino enforces no constraint of any kind: `UNIQUE` is no more in its
-        // `CREATE TABLE` grammar than `PRIMARY KEY` is.
-        unique: None,
-        _fixture: None,
-    }
-}
-
-/// One statement over Trino's client protocol, read to the end.
-///
-/// `POST /v1/statement`, then follow `nextUri` until there is none. Everything
-/// this needs from the answer is whether an `error` appeared, so the body is read
-/// as a `serde_json::Value` rather than given a shape.
-async fn trino_seed(sql: &str) {
-    use http_body_util::{BodyExt, Full};
-    use hyper::{Method, Request};
-
-    let client: hyper_util::client::legacy::Client<_, Full<bytes::Bytes>> =
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-            .build_http();
-    let mut method = Method::POST;
-    // The coordinator refuses a request with no user even with authentication
-    // switched off, so this is not optional.
-    let mut uri = format!("{TRINO_ORIGIN}/v1/statement");
-    let mut body = Full::new(bytes::Bytes::from(sql.to_string()));
-    loop {
-        let request = Request::builder()
-            .method(method)
-            .uri(&uri)
-            .header("X-Trino-User", "contract")
-            .body(body)
-            .expect("a request");
-        let response = client
-            .request(request)
-            .await
-            .expect("Trino unreachable; run `make db-up-trino`");
-        let answer: serde_json::Value = serde_json::from_slice(
-            &response
-                .into_body()
-                .collect()
-                .await
-                .expect("a body")
-                .to_bytes(),
+/// Five hundred keys `contract/0001` … `contract/0500` (group `contract/`), seeded through
+/// `dbhttp` so the fixture does not depend on the code under test. `cursors` is true: ranges are
+/// ordered and pinned to a revision, so the trait's paging guarantee holds. `missing` is a prefix
+/// with no keys, which is an empty answer, not a failure. `positions` is true for the same reason
+/// as Redis: the position is the offset of the line of a multi-line statement that failed.
+/// No transactions (`scratch: None`) and no unique constraints beside the key.
+async fn etcd() -> Subject {
+    use base64::Engine as _;
+    let enc = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+    let http = dbhttp::HttpClient::new(
+        url::Url::parse("http://127.0.0.1:52379/").unwrap(),
+        dbhttp::Auth::None,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let post = |path: &'static str, body: serde_json::Value| {
+        let http = http.clone();
+        async move { http.json(http::Method::POST, path, Some(&body)).await }
+    };
+    post(
+        "/v3/kv/deleterange",
+        serde_json::json!({"key": enc("contract/"), "range_end": enc("contract0")}),
+    )
+    .await
+    .expect("etcd unreachable; run `make db-up-etcd`");
+    for i in 1..=500 {
+        post(
+            "/v3/kv/put",
+            serde_json::json!({"key": enc(&format!("contract/{i:04}")), "value": enc(&i.to_string())}),
         )
-        .expect("Trino answers JSON");
-        if let Some(failure) = answer.get("error") {
-            panic!("seeding failed on {sql}: {failure}");
-        }
-        let Some(next) = answer.get("nextUri").and_then(|next| next.as_str()) else {
-            return;
-        };
-        method = Method::GET;
-        uri = next.to_string();
-        body = Full::default();
+        .await
+        .expect("seeding the fixture");
+    }
+    let driver = driver_etcd::EtcdSource::connect(ETCD_URL)
+        .await
+        .expect("the etcd driver could not connect");
+    Subject {
+        driver: Box::new(driver),
+        schema: "keys".to_string(),
+        relation: "contract/".to_string(),
+        key: "key".to_string(),
+        read: "get \"contract/\" --prefix".to_string(),
+        broken: "put a 1\nwibble x".to_string(),
+        missing: "get \"no_such_group_anywhere/\" --prefix".to_string(),
+        missing_is_a_failure: false,
+        absent_process: "",
+        cursors: true,
+        positions: true,
+        scratch: None,
+        unique: None,
+        _fixture: None,
     }
 }
 
@@ -938,60 +737,6 @@ async fn mssql() -> Subject {
     }
 }
 
-/// Arrow Flight SQL, which is the one subject here that names a protocol rather
-/// than a database.
-///
-/// Nothing is seeded. The image ships TPC-H, so `orders` is already there with
-/// more rows than any check reads, and the fixture this file would otherwise
-/// build is exactly the fixture that already exists — which also settles the rule
-/// about seeding through something other than the code under test, by seeding
-/// through nothing at all. The scratch table for the transaction check is created
-/// and dropped by the check, as every other SQL subject's is.
-///
-/// The schema is `TPC-H-small.main` for the reason DuckDB's used to be
-/// `memory.main`: Flight SQL has a catalog above the schema and the trait has one
-/// string. DuckDB's level became `databases()` and this one has not, because the
-/// protocol has no statement that moves a session onto a catalog. That it is
-/// DuckDB behind this server is a coincidence of the image and not something the
-/// driver knows or asks.
-async fn flightsql() -> Subject {
-    let driver = driver_flightsql::FlightSqlSource::connect(
-        "flightsql://flight_username:flight@127.0.0.1:51337/",
-    )
-    .await
-    .expect("Flight SQL unreachable; run `make db-up-flightsql`");
-    Subject {
-        driver: Box::new(driver),
-        schema: "TPC-H-small.main".to_string(),
-        relation: "orders".to_string(),
-        key: "o_orderkey".to_string(),
-        read: "SELECT o_orderkey FROM orders ORDER BY o_orderkey".to_string(),
-        broken: "SELECT o_orderkey FROM orders WHERE ORDER BY o_orderkey".to_string(),
-        missing: "SELECT * FROM no_such_relation_anywhere".to_string(),
-        missing_is_a_failure: true,
-        absent_process: "",
-        // A Flight ticket names a result the server has already planned, so
-        // paging one is what `DoGet` does rather than something built on top.
-        cursors: true,
-        // The engine behind a Flight SQL endpoint reports a syntax error in its
-        // own prose — DuckDB draws a caret under a `LINE 1:` heading here — and
-        // the gRPC status has no field to put an offset in. Parsing the prose
-        // would be reading DuckDB's today and Dremio's tomorrow, from a protocol
-        // that never said which is behind it.
-        positions: false,
-        // Savepoints are in the protocol and the driver sends them; this server
-        // answers `ActionBeginSavepoint` with `Unimplemented`, so the three steps
-        // are refused rather than skipped. `transactional` is still true, and for
-        // a reason no other subject has: a Flight SQL transaction is a token the
-        // client puts on each statement, not a connection it holds back.
-        scratch: Some(Scratch::sql("contract_tx").without_savepoints()),
-        // The protocol has no call for a unique constraint, so whatever the
-        // server behind it enforces cannot reach this side.
-        unique: None,
-        _fixture: None,
-    }
-}
-
 /// A PostgreSQL-compatible database, seeded and connected through the
 /// PostgreSQL driver.
 ///
@@ -1131,6 +876,7 @@ async fn mysql_compatible(
 const COCKROACH: &str = "postgres://root@127.0.0.1:56257/defaultdb";
 const GREPTIME: &str = "postgres://greptime@127.0.0.1:54003/public";
 const TIDB: &str = "mysql://root@127.0.0.1:54000/";
+const SINGLESTORE: &str = "mysql://root:Str0ngPass@127.0.0.1:53307/";
 const STARROCKS: &str = "mysql://root@127.0.0.1:59030/";
 
 // ---------------------------------------------------------------------------
@@ -2205,11 +1951,6 @@ async fn sqlite_satisfies_the_contract() {
 }
 
 #[tokio::test]
-async fn duckdb_satisfies_the_contract() {
-    every_check(&duckdb().await).await;
-}
-
-#[tokio::test]
 #[ignore = "requires the benchmark database"]
 async fn postgres_satisfies_the_contract() {
     every_check(&postgres().await).await;
@@ -2228,12 +1969,6 @@ async fn mssql_satisfies_the_contract() {
 }
 
 #[tokio::test]
-#[ignore = "requires a ClickHouse server"]
-async fn clickhouse_satisfies_the_contract() {
-    every_check(&clickhouse().await).await;
-}
-
-#[tokio::test]
 #[ignore = "requires a MongoDB server"]
 async fn mongodb_satisfies_the_contract() {
     every_check(&mongodb().await).await;
@@ -2246,21 +1981,15 @@ async fn redis_satisfies_the_contract() {
 }
 
 #[tokio::test]
-#[ignore = "requires a Cassandra server"]
-async fn cassandra_satisfies_the_contract() {
-    every_check(&cassandra().await).await;
+#[ignore = "requires the etcd container (make db-up-etcd)"]
+async fn etcd_satisfies_the_contract() {
+    every_check(&etcd().await).await;
 }
 
 #[tokio::test]
-#[ignore = "requires a Trino coordinator"]
-async fn trino_satisfies_the_contract() {
-    every_check(&trino().await).await;
-}
-
-#[tokio::test]
-#[ignore = "requires an Arrow Flight SQL server"]
-async fn flightsql_satisfies_the_contract() {
-    every_check(&flightsql().await).await;
+#[ignore = "requires the Elasticsearch container (make db-up-elastic)"]
+async fn elasticsearch_satisfies_the_contract() {
+    every_check(&elasticsearch().await).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2489,6 +2218,59 @@ async fn tidb_reads_and_writes_through_the_mysql_driver() {
         true,
         // Transactions are the part of MySQL that TiDB implements completely,
         // savepoints included.
+        Some(Scratch::sql("contract_tx")),
+    )
+    .await;
+
+    // `every_check` without its one, listed rather than filtered so that adding
+    // a clause up there makes somebody decide about this server rather than
+    // quietly running it or quietly not.
+    reads_a_result_in_batches(&subject).await;
+    browses_a_relation(&subject).await;
+    pages_a_cursor(&subject).await;
+    cancels_an_idle_cursor_without_complaining(&subject).await;
+    reports_where_a_statement_is_wrong(&subject).await;
+    names_what_answered(&subject).await;
+    walks_the_navigator(&subject).await;
+    states_a_unique_key_in_columns(&subject).await;
+    answers_for_a_relation_that_is_not_there(&subject).await;
+    moves_between_databases_only_where_it_says_it_can(&subject).await;
+    draws_its_databases_at_one_level_or_the_other(&subject).await;
+    reports_its_routines_only_where_it_says_it_does(&subject).await;
+    lists_the_settings_it_runs_under_only_where_it_says_it_does(&subject).await;
+    reports_its_sequences_only_where_it_says_it_does(&subject).await;
+    writes_its_own_row_changes_only_where_it_says_it_does(&subject).await;
+    marks_the_engines_own_schemas_without_hiding_them(&subject).await;
+    describes_a_relation_without_saying_anything_twice(&subject).await;
+    controls_a_transaction(&subject).await;
+}
+
+/// SingleStore, through the MySQL driver. Modelled on the TiDB subject and, like it,
+/// listing the checks rather than running `every_check`. Not yet run against a real
+/// server: the image publishes no linux/arm64 manifest.
+#[tokio::test]
+#[ignore = "requires a SingleStore server (make db-up-singlestore)"]
+async fn singlestore_reads_and_writes_through_the_mysql_driver() {
+    let subject = mysql_compatible(
+        SINGLESTORE,
+        vec![
+            "CREATE TABLE nums (id INT PRIMARY KEY, label VARCHAR(32))".to_string(),
+            format!(
+                "INSERT INTO nums (id, label) VALUES {}",
+                (1..=500)
+                    .map(|i| format!("({i}, 'row-{i}')"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ],
+        "nums",
+        "id",
+        // No offset, for the same reason MySQL has none: the server sends the
+        // fragment it stopped at rather than a place in the text.
+        false,
+        true,
+        // Transactions: SingleStore supports BEGIN/COMMIT/ROLLBACK; savepoints are
+        // not claimed here — this fixture has not been run against a real server.
         Some(Scratch::sql("contract_tx")),
     )
     .await;

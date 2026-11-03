@@ -1,0 +1,223 @@
+import { Button, LineEdit, ComboBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DdlUi, DdlSheetBase, Check, FormRow, FormError } from "sheet.slint";
+
+// The column sheets (Phase 14). Rust owns the form; this is a projection of it.
+export global ColumnUi {
+    // 0 add, 1 rename, 2 drop, 3 edit.
+    in property <int> mode;
+    in property <string> name;
+    in property <string> form-error;
+    // Add: the seven kinds, then the chosen one.
+    in property <[string]> kind-names;
+    in property <int> kind;
+    in property <string> precision;
+    in property <string> scale;
+    in property <bool> nullable;
+    in property <string> default-text;
+    // Edit: the current shape written once, then three pickers whose first option is "Unchanged".
+    in property <string> shape;
+    in property <[string]> edit-kinds;
+    in property <int> edit-kind;
+    in property <[string]> nullable-options;
+    in property <int> edit-nullable;
+    in property <[string]> default-options;
+    in property <int> edit-default;
+
+    callback name-edited(string);
+    callback kind-picked(int);
+    callback precision-edited(string);
+    callback scale-edited(string);
+    callback nullable-toggled(bool);
+    callback default-edited(string);
+    callback edit-kind-picked(int);
+    callback edit-nullable-picked(int);
+    callback edit-default-picked(int);
+}
+
+export component ColumnSheet inherits DdlSheetBase {
+    if ColumnUi.mode == 0: VerticalLayout {
+        spacing: Theme.space-s;
+
+        FormRow {
+            label: "Name";
+            LineEdit {
+                placeholder-text: "column name";
+                text: ColumnUi.name;
+                accessible-label: "Column name";
+                init => {
+                    self.focus();
+                }
+                edited(t) => {
+                    ColumnUi.name-edited(t);
+                }
+            }
+        }
+
+        FormRow {
+            label: "Kind";
+            ComboBox {
+                model: ColumnUi.kind-names;
+                current-index: ColumnUi.kind;
+                accessible-label: "Column kind";
+                selected(v) => {
+                    ColumnUi.kind-picked(self.current-index);
+                }
+            }
+
+            if ColumnUi.kind == 3: LineEdit {
+                width: 56px;
+                text: ColumnUi.precision;
+                accessible-label: "Precision";
+                edited(t) => {
+                    ColumnUi.precision-edited(t);
+                }
+            }
+
+            if ColumnUi.kind == 3: LineEdit {
+                width: 56px;
+                text: ColumnUi.scale;
+                accessible-label: "Scale";
+                edited(t) => {
+                    ColumnUi.scale-edited(t);
+                }
+            }
+        }
+
+        FormRow {
+            label: "Nullable";
+            Check {
+                text: "Allows NULL";
+                checked: ColumnUi.nullable;
+                toggled(on) => {
+                    ColumnUi.nullable-toggled(on);
+                }
+            }
+        }
+
+        FormRow {
+            label: "Default";
+            LineEdit {
+                placeholder-text: "none";
+                text: ColumnUi.default-text;
+                accessible-label: "Default";
+                edited(t) => {
+                    ColumnUi.default-edited(t);
+                }
+            }
+        }
+
+        if ColumnUi.form-error != "": FormError {
+            text: ColumnUi.form-error;
+        }
+    }
+
+    if ColumnUi.mode == 1: VerticalLayout {
+        spacing: Theme.space-s;
+
+        FormRow {
+            label: "New name";
+            LineEdit {
+                text: ColumnUi.name;
+                accessible-label: "New column name";
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                edited(t) => {
+                    ColumnUi.name-edited(t);
+                }
+                accepted => {
+                    if DdlUi.can-apply {
+                        DdlUi.apply();
+                    }
+                }
+            }
+        }
+
+        if ColumnUi.form-error != "": FormError {
+            text: ColumnUi.form-error;
+        }
+    }
+
+    if ColumnUi.mode == 3: VerticalLayout {
+        spacing: Theme.space-s;
+
+        Text {
+            text: "Now: " + ColumnUi.shape;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            font-family: "Menlo";
+            overflow: elide;
+        }
+
+        FormRow {
+            label: "Type";
+            ComboBox {
+                model: ColumnUi.edit-kinds;
+                current-index: ColumnUi.edit-kind;
+                accessible-label: "Type";
+                selected(v) => {
+                    ColumnUi.edit-kind-picked(self.current-index);
+                }
+            }
+
+            if ColumnUi.edit-kind == 4: LineEdit {
+                width: 56px;
+                text: ColumnUi.precision;
+                accessible-label: "Precision";
+                edited(t) => {
+                    ColumnUi.precision-edited(t);
+                }
+            }
+
+            if ColumnUi.edit-kind == 4: LineEdit {
+                width: 56px;
+                text: ColumnUi.scale;
+                accessible-label: "Scale";
+                edited(t) => {
+                    ColumnUi.scale-edited(t);
+                }
+            }
+        }
+
+        FormRow {
+            label: "Nullable";
+            ComboBox {
+                model: ColumnUi.nullable-options;
+                current-index: ColumnUi.edit-nullable;
+                accessible-label: "Nullable";
+                selected(v) => {
+                    ColumnUi.edit-nullable-picked(self.current-index);
+                }
+            }
+        }
+
+        FormRow {
+            label: "Default";
+            ComboBox {
+                model: ColumnUi.default-options;
+                current-index: ColumnUi.edit-default;
+                accessible-label: "Default";
+                selected(v) => {
+                    ColumnUi.edit-default-picked(self.current-index);
+                }
+            }
+
+            if ColumnUi.edit-default == 2: LineEdit {
+                text: ColumnUi.default-text;
+                accessible-label: "New default";
+                init => {
+                    self.focus();
+                }
+                edited(t) => {
+                    ColumnUi.default-edited(t);
+                }
+            }
+        }
+
+        if ColumnUi.form-error != "": FormError {
+            text: ColumnUi.form-error;
+        }
+    }
+}

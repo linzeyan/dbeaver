@@ -37,7 +37,7 @@ mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 cp "$BINARY" "$BUNDLE/Contents/MacOS/$BIN_NAME"
 
 # The Rust staticlib arrives with a symbol table for ~95k functions, most of
-# them internal to DuckDB and Arrow. Linked in, that is 18 MB of __LINKEDIT the
+# them internal to its dependencies. Linked in, that is 18 MB of __LINKEDIT the
 # shipped app never reads — 23% of the binary. Stripped here, on the bundle's
 # copy, so `.build/release/DbClient` stays symbolised for local debugging; and
 # before `codesign`, because stripping a signed binary invalidates the

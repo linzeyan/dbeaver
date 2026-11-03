@@ -512,9 +512,9 @@ async fn a_transaction_holds_a_change_back_from_everything_outside_it() {
 #[tokio::test]
 async fn a_savepoint_undoes_part_of_a_transaction_without_ending_it() {
     // SQLite spells all three the standard way. Worth pinning here rather than
-    // only in the shared contract check, because the neighbouring DuckDB driver
-    // has no savepoints at all and refuses these — so "which of the six a
-    // database has" is a per-driver fact, and this is where it is recorded.
+    // only in the shared contract check, because "which of the six a database
+    // has" is a per-driver fact (SQL Server releases savepoints implicitly), and
+    // this is where it is recorded.
     let fixture = Fixture::new("CREATE TABLE t (n INTEGER);");
     let src = fixture.connect().await;
 

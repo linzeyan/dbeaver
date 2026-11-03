@@ -63,8 +63,8 @@ struct ConnectionSettings: Equatable, Codable {
     /// Which database this connects to, as the scheme the core dispatches on.
     ///
     /// Held rather than derived, because for a file-shaped database there is
-    /// nothing to derive it from: `/Users/me/notes.db` is a SQLite file and a
-    /// DuckDB file and looks identical either way.
+    /// nothing to derive it from: `/Users/me/notes.db` is a SQLite file and
+    /// looks identical to any other file-shaped database's.
     var scheme: String
     var host: String
     var port: String

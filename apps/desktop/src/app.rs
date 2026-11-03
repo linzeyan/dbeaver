@@ -1,0 +1,368 @@
+//! Builds the window and wires its callbacks to [`AppState`].
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+
+use crate::Args;
+use crate::bridge;
+use crate::broker_ui;
+use crate::connect_ui::{self, Dialog};
+use crate::content;
+use crate::ddl_ui;
+use crate::editor_ui;
+use crate::navigator;
+use crate::page::Page;
+use crate::query;
+use crate::state::navigator::Node;
+use crate::state::{AppState, TabId, ViewTab};
+use crate::store::{paths, secrets};
+use crate::structure;
+
+slint::include_modules!();
+
+fn view_index(view: ViewTab) -> i32 {
+    match view {
+        ViewTab::Structure => 0,
+        ViewTab::Content => 1,
+        ViewTab::Query => 2,
+    }
+}
+
+fn view_from_index(index: i32) -> Option<ViewTab> {
+    match index {
+        0 => Some(ViewTab::Structure),
+        1 => Some(ViewTab::Content),
+        2 => Some(ViewTab::Query),
+        _ => None,
+    }
+}
+
+/// Everything the callbacks share. Lives on the UI thread only.
+pub(crate) struct Shell {
+    pub(crate) state: RefCell<AppState>,
+    pub(crate) tabs: Rc<VecModel<TabItem>>,
+    pub(crate) ui: slint::Weak<AppWindow>,
+    /// The connection page's list and form, shared by every tab that has no connection.
+    pub(crate) page: RefCell<Page>,
+    pub(crate) rows: Rc<VecModel<ConnRow>>,
+    pub(crate) dialog: RefCell<Dialog>,
+    /// The navigator's rows as drawn, so a click on row `i` finds the node it stands for.
+    pub(crate) nav_rows: Rc<VecModel<NavRow>>,
+    pub(crate) nav_nodes: RefCell<Vec<Node>>,
+    /// The Content tab's results, one per tab.
+    pub(crate) content: content::Controller,
+    /// The Structure tab's sections, one set per tab.
+    pub(crate) structure: structure::Controller,
+    /// The Query view's runs, one per buffer.
+    pub(crate) query: query::Controller,
+    /// The broker pane: per-tab message rings and the one drain timer.
+    pub(crate) broker: broker_ui::Controller,
+    /// The Watch pane under the Content tab (etcd).
+    pub(crate) live: crate::live_ui::Controller,
+    /// Row editing, transactions and the questions they ask (Phase 12).
+    pub(crate) editing: crate::editing::Controller,
+    /// The DDL sheet (Phase 13).
+    pub(crate) ddl: ddl_ui::Controller,
+    /// Export, import, create-table-from-file and transfer (Phase 15).
+    pub(crate) transfer: crate::transfer_ui::Controller,
+    /// The value pane, record view, find bar and the foreign-key menu (Phase 16).
+    pub(crate) viewing: crate::valuepane::Viewing,
+    /// Server Processes, Server Variables, Connection Privileges, Compare Schemas (Phase 17).
+    pub(crate) processes: crate::processes::Controller,
+    pub(crate) variables: crate::variables::Controller,
+    pub(crate) privileges: crate::privileges::Controller,
+    pub(crate) diff: crate::diff::Controller,
+    pub(crate) quickopen: crate::quickopen::Controller,
+    /// Completion, the history panel and the plan.
+    pub(crate) editor: editor_ui::Controller,
+    pub(crate) history: RefCell<crate::store::history::History>,
+    pub(crate) favorites: RefCell<crate::store::favorites::Favorites>,
+    /// Where history.json and favorites.json live.
+    pub(crate) config_dir: std::path::PathBuf,
+    /// `settings.json` as it is now (Phase 18).
+    pub(crate) settings: RefCell<crate::store::settings::Settings>,
+    /// The Settings window, built the first time it is asked for.
+    pub(crate) settings_window: RefCell<Option<SettingsWindow>>,
+    /// The MCP server while it runs (Phase 19), or why it is not (`mcp_status`).
+    pub(crate) mcp: RefCell<Option<crate::mcp::McpHandle>>,
+    pub(crate) mcp_status: RefCell<String>,
+    /// Ping, keep-alive timers and Reconnect.
+    pub(crate) health: crate::health::Controller,
+    pub(crate) session: crate::session_ui::Controller,
+    /// Whether quitting writes `session.json` (not for `--smoke`, `--screenshot`, `--bench-scroll`).
+    pub(crate) persist_session: bool,
+}
+
+impl Shell {
+    /// The active tab's id and connection, if it has one.
+    pub(crate) fn active_conn(&self) -> Option<(TabId, std::sync::Arc<dbengine::Connection>)> {
+        let state = self.state.borrow();
+        let t = state.tabs.active();
+        Some((t.id, t.conn.clone()?))
+    }
+
+    /// Pushes the state into the window. Called after every change.
+    pub(crate) fn render(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let state = self.state.borrow();
+        let active = state.tabs.active().id;
+        self.tabs.set_vec(
+            state
+                .tabs
+                .iter()
+                .map(|t| TabItem {
+                    id: t.id.0 as i32,
+                    title: SharedString::from(t.title.as_str()),
+                    active: t.id == active,
+                    color_index: t.color as i32,
+                    status: crate::health::dot(t.link, &t.health),
+                    read_only: t.safety.read_only,
+                    production: t.safety.production,
+                })
+                .collect::<Vec<_>>(),
+        );
+        ui.set_active_view(view_index(state.tabs.active().view));
+        ui.set_status_left(SharedString::from(state.tabs.active().title.as_str()));
+        ui.set_can_close_tab(state.can_close_tab());
+        ui.set_show_connections(
+            state.tabs.active().conn.is_none() && state.tabs.active().broker.is_none(),
+        );
+        drop(state);
+        crate::session_ui::show_restored_form(self);
+        crate::health::sync(self);
+        connect_ui::render_page(self, &ui);
+        navigator::render(self, &ui);
+        // After the navigator: it is what `selected` and `conn` have just settled. `sync`
+        // may start a load; `push` then says what the Content tab holds.
+        content::sync(self);
+        content::push(self);
+        structure::sync(self);
+        structure::push(self);
+        query::push(self);
+        broker_ui::push(self, &ui);
+        crate::live_ui::push(self, &ui);
+        ddl_ui::push(self, &ui);
+        crate::processes::push_menu(self, &ui);
+        crate::variables::push_menu(self, &ui);
+        crate::privileges::push_menu(self, &ui);
+        crate::diff::push_menu(self, &ui);
+        // Last: a down connection's sentence wins over what any pane said in the status bar.
+        crate::health::render(self, &ui);
+    }
+
+    /// Runs a state change and re-renders.
+    pub(crate) fn update(self: &Rc<Self>, change: impl FnOnce(&mut AppState)) {
+        change(&mut self.state.borrow_mut());
+        self.render();
+    }
+}
+
+/// A built main window plus the state its callbacks share. `shell` is held so the
+/// state outlives the callbacks that point at it for as long as the caller keeps this.
+pub struct Started {
+    pub ui: AppWindow,
+    pub(crate) shell: Rc<Shell>,
+}
+
+/// The number of connection kinds the status bar reports. Async because the real
+/// startup work of later phases will be; the bridge runs it on the tokio runtime.
+async fn catalog_kinds() -> usize {
+    dbengine::registry::CATALOG.len()
+}
+
+fn show_catalog_kinds(ui: &AppWindow, kinds: usize) {
+    ui.set_status_right(SharedString::from(format!("{kinds} connection kinds")));
+}
+
+/// Screenshot mode: runs the startup work to completion right here, on the calling
+/// thread, so nothing is pending when the window is rendered.
+pub fn finish_startup_blocking(ui: &AppWindow) {
+    show_catalog_kinds(ui, dbengine::runtime().block_on(catalog_kinds()));
+}
+
+/// Builds the main window with the initial state and every callback wired. Does not
+/// show it and does not start background work: [`run`] and the screenshot mode
+/// differ only in what they do next.
+pub fn start(args: &Args) -> Result<Started, Box<dyn std::error::Error>> {
+    let ui = AppWindow::new()?;
+    if let Some(dark) = args.dark {
+        ui.global::<Theme>()
+            .set_appearance(if dark { 2 } else { 1 });
+    }
+
+    let config_dir = paths::config_dir();
+    let settings = crate::store::settings::load(&config_dir);
+    let tabs = Rc::new(VecModel::<TabItem>::default());
+    ui.set_tabs(ModelRc::from(tabs.clone()));
+    let shell = Rc::new(Shell {
+        state: RefCell::new({
+            let mut state = AppState::new();
+            state.show_system = settings.show_system_schemas;
+            state
+        }),
+        tabs,
+        ui: ui.as_weak(),
+        page: RefCell::new(Page::load(paths::config_dir(), Box::new(secrets::Keyring))),
+        rows: Rc::new(VecModel::default()),
+        dialog: RefCell::new(Dialog::None),
+        nav_rows: Rc::new(VecModel::default()),
+        nav_nodes: RefCell::new(Vec::new()),
+        content: content::Controller::default(),
+        structure: structure::Controller::default(),
+        query: query::Controller::default(),
+        broker: broker_ui::Controller::default(),
+        live: crate::live_ui::Controller::default(),
+        editing: crate::editing::Controller::default(),
+        ddl: ddl_ui::Controller::default(),
+        transfer: crate::transfer_ui::Controller::default(),
+        viewing: crate::valuepane::Viewing::default(),
+        processes: crate::processes::Controller::default(),
+        variables: crate::variables::Controller::default(),
+        privileges: crate::privileges::Controller::default(),
+        diff: crate::diff::Controller::default(),
+        quickopen: crate::quickopen::Controller::default(),
+        editor: editor_ui::Controller::default(),
+        history: RefCell::new(crate::store::history::load(
+            &config_dir,
+            settings.history_limit as usize,
+        )),
+        favorites: RefCell::new(crate::store::favorites::load(&config_dir)),
+        config_dir,
+        settings: RefCell::new(settings),
+        settings_window: RefCell::new(None),
+        mcp: RefCell::new(None),
+        mcp_status: RefCell::new(String::new()),
+        health: crate::health::Controller::default(),
+        session: crate::session_ui::Controller::default(),
+        persist_session: !args.smoke && args.screenshot.is_none() && args.bench_scroll.is_none(),
+    });
+    // `--appearance` on the command line beats the stored setting for this run.
+    crate::settings_ui::apply(&shell, &ui, args.dark.is_none());
+    connect_ui::wire(&ui, &shell);
+    navigator::wire(&ui, &shell);
+    content::wire(&ui, &shell);
+    structure::wire(&ui, &shell);
+    query::wire(&ui, &shell);
+    editor_ui::wire(&ui, &shell);
+    broker_ui::wire(&ui, &shell);
+    crate::live_ui::wire(&ui, &shell);
+    crate::editing::wire(&ui, &shell);
+    ddl_ui::wire(&ui, &shell);
+    crate::transfer_ui::wire(&ui, &shell);
+    crate::valuepane::wire(&ui, &shell);
+    crate::processes::wire(&ui, &shell);
+    crate::variables::wire(&ui, &shell);
+    crate::privileges::wire(&ui, &shell);
+    crate::diff::wire(&ui, &shell);
+    crate::quickopen::wire(&ui, &shell);
+    crate::settings_ui::wire(&ui, &shell);
+    // Not for `--smoke`, `--screenshot` or `--bench-scroll`: a check must not open a port.
+    if shell.persist_session {
+        crate::settings_ui::sync_mcp(&shell);
+    }
+    crate::session_ui::wire(&ui, &shell);
+    crate::health::wire(&ui, &shell);
+    // Phase 18: tabs of the last session, not connected.
+    let restored = if args.fresh {
+        0
+    } else {
+        crate::session_ui::restore(&shell)
+    };
+
+    ui.on_new_tab({
+        let shell = shell.clone();
+        move || {
+            shell.update(|s| {
+                s.tabs.add();
+            })
+        }
+    });
+    ui.on_close_tab({
+        let shell = shell.clone();
+        move |id| crate::editing::request_close_tab(&shell, TabId(id as u64))
+    });
+    ui.on_close_active_tab({
+        let shell = shell.clone();
+        move || {
+            let id = shell.state.borrow().tabs.active().id;
+            crate::editing::request_close_tab(&shell, id)
+        }
+    });
+    ui.on_activate_tab({
+        let shell = shell.clone();
+        move |id| shell.update(|s| s.tabs.activate(TabId(id as u64)))
+    });
+    ui.on_next_tab({
+        let shell = shell.clone();
+        move || shell.update(|s| s.tabs.next())
+    });
+    ui.on_previous_tab({
+        let shell = shell.clone();
+        move || shell.update(|s| s.tabs.previous())
+    });
+    ui.on_select_view({
+        let shell = shell.clone();
+        move |index| {
+            if let Some(view) = view_from_index(index) {
+                shell.update(|s| s.tabs.set_view(view));
+            }
+        }
+    });
+
+    let about = AboutDialog::new()?;
+    about.set_version(SharedString::from(env!("CARGO_PKG_VERSION")));
+    about.on_dismiss({
+        let about = about.as_weak();
+        move || {
+            if let Some(about) = about.upgrade() {
+                let _ = about.hide();
+            }
+        }
+    });
+    ui.on_show_about(move || {
+        let _ = about.show();
+    });
+
+    shell.render();
+    if restored > 0 {
+        eprintln!("dbclient: reopened {restored} tab(s) from the last session, not connected");
+    }
+    Ok(Started { ui, shell })
+}
+
+pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    // Before the first window: the handler hears about window activation (to ping the tabs) and
+    // the Quit item is pointed at the window's own close, which asks about unsaved work.
+    crate::session_ui::install_backend()?;
+    let Started { ui, shell } = start(args)?;
+
+    // The round trip every later phase relies on: work on the tokio runtime, result
+    // applied on the UI thread.
+    bridge::spawn(&ui.as_weak(), catalog_kinds(), |ui, kinds| {
+        show_catalog_kinds(&ui, kinds)
+    });
+
+    ui.show()?;
+
+    let _smoke_timer = Timer::default();
+    if args.smoke {
+        _smoke_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), || {
+            let _ = slint::quit_event_loop();
+        });
+    }
+    slint::run_event_loop()?;
+    // The window is gone, and with it any unsaved-work question: write what was open.
+    crate::session_ui::write(&shell);
+
+    if args.smoke {
+        println!(
+            "dbclient smoke ok: tabs={} keep-alive-timers={}",
+            shell.state.borrow().tabs.len(),
+            shell.health.timer_len()
+        );
+    }
+    Ok(())
+}

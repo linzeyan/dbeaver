@@ -1,0 +1,908 @@
+import { Palette, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { TabStrip, TabItem } from "tabstrip.slint";
+import { StatusBar } from "statusbar.slint";
+import { AboutDialog } from "about.slint";
+import { SettingsWindow } from "settings.slint";
+import { Navigator, NavState, NavRow } from "navigator.slint";
+import { ContentState, GridColumn, GridRowData, FilterRowData } from "content-state.slint";
+import { ContentPane } from "contentpane.slint";
+import { ViewUi, RecordRow, FkItem, FkSub } from "inspector.slint";
+import { QueryPane } from "querypane.slint";
+import { BrokerPane, BrokerSidebar, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip } from "broker.slint";
+import { DdlUi, DdlColumn, DdlSheet } from "sheet.slint";
+import { TransferUi, ImportRow, TransferSheet, CreateTableSheet } from "transfer.slint";
+import { ColumnUi, ColumnSheet } from "columnsheet.slint";
+import { IndexUi, IndexSheet, KeyRow } from "indexsheet.slint";
+import { ConstraintUi, ConstraintSheet } from "constraintsheet.slint";
+import { LivePane, LiveUi } from "live.slint";
+import { EditUi, AskUi, ContentSel, PreviewDialog, NoticeStrip } from "editbar.slint";
+import { TxUi, TransactionControl } from "transaction.slint";
+import { StructurePane, StructureState, SectionRow } from "structure.slint";
+import { QueryUi, BufferItem, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
+import { ProcessesUi, ProcRow, ProcessesSheet } from "processes.slint";
+import { VariablesUi, VarRow, VariablesSheet } from "variables.slint";
+import { PrivilegesUi, InfoRow, PrivilegesSheet } from "privileges.slint";
+import { DiffUi, DiffRow, DiffSheet } from "diff.slint";
+import { QuickOpenUi, QoRow, QuickOpen } from "quickopen.slint";
+import { ConnectionsPage, ConnectionDialog, ConnectionsState, ConnRow, KindInfo, ConnForm } from "connections.slint";
+
+export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, BufferItem, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, ConnRow, KindInfo, ConnForm }
+
+component ViewTabButton {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    min-width: 88px;
+    height: 28px;
+
+    Rectangle {
+        background: root.active ? Theme.surface-overlay : (area.has-hover ? Theme.surface-raised : transparent);
+        border-radius: 6px;
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: tab;
+            accessible-label: root.label;
+            accessible-checkable: true;
+            accessible-checked: root.active;
+            accessible-action-default => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    // Rust owns the truth; these are a projection of it.
+    in property <[TabItem]> tabs;
+    // 0 Structure, 1 Content, 2 Query.
+    in property <int> active-view;
+    in property <string> status-left;
+    in property <string> status-right;
+    // A load is running in the active tab; the status bar offers Stop.
+    in property <bool> status-busy;
+    callback stop-task();
+    in property <bool> can-close-tab;
+    // True while the active tab has no connection: the connection page is shown
+    // instead of the three-pane layout.
+    in property <bool> show-connections;
+    // The active tab is a message broker: its pane replaces the three view tabs and the tree.
+    in property <bool> show-broker;
+
+    callback new-tab();
+    callback close-tab(int);
+    callback close-active-tab();
+    callback activate-tab(int);
+    callback next-tab();
+    callback previous-tab();
+    callback select-view(int);
+    // Query ▸ …
+    callback run-query();
+    callback run-script();
+    callback stop-query();
+    callback format-query();
+    callback explain-query();
+    callback complete-query();
+    callback toggle-history();
+    callback new-query-buffer();
+    callback next-query-buffer();
+    callback previous-query-buffer();
+    callback show-about();
+    callback show-settings();
+    // File ▸ Quit: asks about unsaved work first (the window's close button asks the same).
+    callback quit-requested();
+    // The active tab's connection stopped answering (Phase 18): the status bar says so and offers
+    // Reconnect, which is also ⌘K while this is set.
+    in property <string> status-down;
+    in property <bool> can-reconnect;
+    callback reconnect();
+    callback toggle-show-system();
+    // View ▸ Show System Schemas; Rust words it for the connection ("Databases" on MySQL).
+    in property <string> system-label: "Show System Schemas";
+    in property <bool> show-system;
+
+    // The in-window menu bar (drawn by Slint on Windows/Linux and in `--screenshot`)
+    // and the std-widgets take their colours from `Palette`, not from `Theme`, so
+    // `Palette` is told which scheme `Theme` is in. Without this a dark `Theme` over
+    // a light system leaves the menu text black on the dark background.
+    private property <bool> dark: Theme.dark;
+    function sync-palette() {
+        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        // Fix what the system says before `Palette` is overwritten below; "System" in the
+        // Appearance setting means this value.
+        Theme.system-dark = Palette.color-scheme == ColorScheme.dark;
+        self.sync-palette();
+    }
+    changed dark => {
+        self.sync-palette();
+    }
+
+    title: "DbClient";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 640px;
+    min-height: 400px;
+    background: Theme.surface-canvas;
+
+    // `Control` is ⌘ on macOS and Ctrl elsewhere; see keys.slint. Connection
+    // switching is the physical Control key on a Mac (`Meta` in Slint's terms).
+    MenuBar {
+        Menu {
+            title: "File";
+            // ⌘K is Reconnect while the tab in front has lost its connection (and the item says
+            // so); otherwise it opens a tab. The tab strip's + always opens one.
+            MenuItem {
+                title: root.can-reconnect ? "Reconnect" : "New Connection Tab";
+                shortcut: @keys(Control + K);
+                activated => {
+                    if root.can-reconnect {
+                        root.reconnect();
+                    } else {
+                        root.new-tab();
+                    }
+                }
+            }
+            MenuItem {
+                title: "Close Tab";
+                shortcut: @keys(Control + Shift + K);
+                enabled: root.can-close-tab;
+                activated => {
+                    root.close-active-tab();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Export Result as CSV…";
+                enabled: TransferUi.can-export;
+                activated => {
+                    TransferUi.export(0);
+                }
+            }
+            MenuItem {
+                title: "Export Result as TSV…";
+                enabled: TransferUi.can-export;
+                activated => {
+                    TransferUi.export(1);
+                }
+            }
+            MenuItem {
+                title: "Export Result as JSON Lines…";
+                enabled: TransferUi.can-export;
+                activated => {
+                    TransferUi.export(2);
+                }
+            }
+            MenuItem {
+                title: "Export Result as Parquet…";
+                enabled: TransferUi.can-export;
+                activated => {
+                    TransferUi.export(3);
+                }
+            }
+            MenuItem {
+                title: "Export Result as SQL…";
+                enabled: TransferUi.can-export-sql;
+                activated => {
+                    TransferUi.export(4);
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Import into Table…";
+                enabled: TransferUi.can-import;
+                activated => {
+                    TransferUi.import();
+                }
+            }
+            MenuItem {
+                title: "Create Table from File…";
+                enabled: TransferUi.can-create-table;
+                activated => {
+                    TransferUi.create-table();
+                }
+            }
+            MenuItem {
+                title: "Transfer Result to Connection…";
+                enabled: TransferUi.can-transfer;
+                activated => {
+                    TransferUi.transfer();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Settings…";
+                shortcut: @keys(Control + ",");
+                activated => {
+                    root.show-settings();
+                }
+            }
+            MenuItem {
+                title: "About DbClient…";
+                activated => {
+                    root.show-about();
+                }
+            }
+            MenuSeparator { }
+            // On a Mac the application menu has its own ⌘Q, which ends the process without asking
+            // this window; this item is the one that asks, so on a Mac it gets another chord.
+            MenuItem {
+                title: "Quit DbClient";
+                shortcut: Platform.os == OperatingSystemType.macos ? @keys(Control + Alt + Q) : @keys(Control + Q);
+                activated => {
+                    root.quit-requested();
+                }
+            }
+        }
+
+        Menu {
+            title: "View";
+            MenuItem {
+                title: "Structure";
+                shortcut: @keys(Control + "1");
+                activated => {
+                    root.select-view(0);
+                }
+            }
+            MenuItem {
+                title: "Content";
+                shortcut: @keys(Control + "2");
+                activated => {
+                    root.select-view(1);
+                }
+            }
+            MenuItem {
+                title: "Query";
+                shortcut: @keys(Control + "3");
+                activated => {
+                    root.select-view(2);
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: root.system-label;
+                checkable: true;
+                checked: root.show-system;
+                activated => {
+                    root.toggle-show-system();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Back";
+                shortcut: @keys(Control + OpenBracket);
+                enabled: root.active-view == 1 && ViewUi.can-back;
+                activated => {
+                    ViewUi.back();
+                }
+            }
+            MenuItem {
+                title: "Forward";
+                shortcut: @keys(Control + CloseBracket);
+                enabled: root.active-view == 1 && ViewUi.can-forward;
+                activated => {
+                    ViewUi.forward();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Value Pane";
+                shortcut: @keys(Control + Alt + V);
+                enabled: root.active-view != 0;
+                activated => {
+                    ViewUi.toggle-pane();
+                }
+            }
+            MenuItem {
+                title: "Record View";
+                shortcut: Platform.os == OperatingSystemType.macos ? @keys(Meta + Control + R) : @keys(Control + Alt + Shift + R);
+                enabled: root.active-view != 0;
+                activated => {
+                    ViewUi.toggle-record();
+                }
+            }
+            MenuItem {
+                title: "Find in Grid";
+                enabled: root.active-view != 0;
+                activated => {
+                    ViewUi.open-find();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Next Connection";
+                shortcut: Platform.os == OperatingSystemType.macos ? @keys(Meta + Tab) : @keys(Control + Tab);
+                activated => {
+                    root.next-tab();
+                }
+            }
+            MenuItem {
+                title: "Previous Connection";
+                shortcut: Platform.os == OperatingSystemType.macos ? @keys(Meta + Shift + Tab) : @keys(Control + Shift + Tab);
+                activated => {
+                    root.previous-tab();
+                }
+            }
+        }
+
+        Menu {
+            title: "Database";
+            MenuItem {
+                title: "New Table…";
+                enabled: DdlUi.can-new-table;
+                activated => {
+                    DdlUi.new-table();
+                }
+            }
+            MenuItem {
+                title: "New Database…";
+                enabled: DdlUi.can-new-database;
+                activated => {
+                    DdlUi.new-database();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Quick Open…";
+                shortcut: @keys(Control + Shift + O);
+                activated => {
+                    QuickOpenUi.show();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Server Processes…";
+                enabled: ProcessesUi.can-open;
+                activated => {
+                    ProcessesUi.show();
+                }
+            }
+            MenuItem {
+                title: "Server Variables…";
+                enabled: VariablesUi.can-open;
+                activated => {
+                    VariablesUi.show();
+                }
+            }
+            MenuItem {
+                title: "Connection Privileges…";
+                enabled: PrivilegesUi.can-open;
+                activated => {
+                    PrivilegesUi.show();
+                }
+            }
+            MenuItem {
+                title: "Compare Schemas…";
+                enabled: DiffUi.can-open;
+                activated => {
+                    DiffUi.show();
+                }
+            }
+        }
+
+        Menu {
+            title: "Edit";
+            MenuItem {
+                title: "Save Changes";
+                shortcut: @keys(Control + S);
+                enabled: EditUi.has-staged;
+                activated => {
+                    EditUi.save();
+                }
+            }
+            MenuItem {
+                title: "Discard Changes";
+                enabled: EditUi.has-staged;
+                activated => {
+                    EditUi.discard();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Add Row";
+                enabled: EditUi.editable && root.active-view == 1;
+                activated => {
+                    EditUi.add-row();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Commit";
+                shortcut: @keys(Control + Shift + C);
+                enabled: TxUi.open;
+                activated => {
+                    TxUi.commit();
+                }
+            }
+            MenuItem {
+                title: "Rollback";
+                enabled: TxUi.open;
+                activated => {
+                    TxUi.rollback();
+                }
+            }
+        }
+
+        Menu {
+            title: "Query";
+            MenuItem {
+                title: "Run";
+                shortcut: @keys(Control + R);
+                enabled: root.active-view == 2 && QueryUi.can-run;
+                activated => {
+                    root.run-query();
+                }
+            }
+            MenuItem {
+                title: "Run Script";
+                shortcut: @keys(Control + Alt + R);
+                enabled: root.active-view == 2 && QueryUi.can-run;
+                activated => {
+                    root.run-script();
+                }
+            }
+            MenuItem {
+                title: "Stop";
+                shortcut: @keys(Control + Period);
+                enabled: root.active-view == 2 && QueryUi.running;
+                activated => {
+                    root.stop-query();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "New Query Tab";
+                shortcut: @keys(Control + T);
+                enabled: root.active-view == 2;
+                activated => {
+                    root.new-query-buffer();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Complete";
+                enabled: root.active-view == 2;
+                activated => {
+                    root.complete-query();
+                }
+            }
+            // ⌃⌥F and ⌥⌘E, the physical Control key on a Mac (`Meta` in Slint's terms).
+            MenuItem {
+                title: "Format";
+                shortcut: Platform.os == OperatingSystemType.macos ? @keys(Meta + Alt + F) : @keys(Control + Alt + F);
+                enabled: root.active-view == 2 && QueryUi.can-run && QueryUi.can-format;
+                activated => {
+                    root.format-query();
+                }
+            }
+            MenuItem {
+                title: "Explain";
+                shortcut: @keys(Control + Alt + E);
+                enabled: root.active-view == 2 && QueryUi.can-run && QueryUi.can-explain && !QueryUi.running;
+                activated => {
+                    root.explain-query();
+                }
+            }
+            MenuItem {
+                title: "History and Favorites";
+                shortcut: @keys(Control + Shift + H);
+                enabled: root.active-view == 2;
+                activated => {
+                    root.toggle-history();
+                }
+            }
+            MenuSeparator { }
+            // ⌘⇧[ and ⌘⇧]: a key that Shift changes the character of cannot be written with
+            // Shift in `@keys` (it ignores Shift, to work on every layout), so ⌘[ and ⌘] also fire.
+            MenuItem {
+                title: "Next Query Tab";
+                shortcut: @keys(Control + CloseBracket);
+                enabled: root.active-view == 2;
+                activated => {
+                    root.next-query-buffer();
+                }
+            }
+            MenuItem {
+                title: "Previous Query Tab";
+                shortcut: @keys(Control + OpenBracket);
+                enabled: root.active-view == 2;
+                activated => {
+                    root.previous-query-buffer();
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        TabStrip {
+            tabs: root.tabs;
+            activate(id) => {
+                root.activate-tab(id);
+            }
+            close(id) => {
+                root.close-tab(id);
+            }
+            add => {
+                root.new-tab();
+            }
+        }
+
+        if root.show-connections: ConnectionsPage {
+            vertical-stretch: 1;
+        }
+
+        if !root.show-connections: HorizontalLayout {
+            vertical-stretch: 1;
+            if !root.show-broker: Navigator {
+                width: 240px;
+            }
+
+            if root.show-broker: BrokerSidebar {
+                width: 240px;
+            }
+
+            if root.show-broker: BrokerPane {
+                horizontal-stretch: 1;
+            }
+
+            if !root.show-broker: VerticalLayout {
+                horizontal-stretch: 1;
+
+                HorizontalLayout {
+                    padding: Theme.space-s;
+                    spacing: Theme.space-xs;
+                    alignment: start;
+
+                    ViewTabButton {
+                        label: "Structure";
+                        active: root.active-view == 0;
+                        clicked => {
+                            root.select-view(0);
+                        }
+                    }
+
+                    ViewTabButton {
+                        label: "Content";
+                        active: root.active-view == 1;
+                        clicked => {
+                            root.select-view(1);
+                        }
+                    }
+
+                    ViewTabButton {
+                        label: "Query";
+                        active: root.active-view == 2;
+                        clicked => {
+                            root.select-view(2);
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    if root.active-view == 1: Button {
+                        text: "◀";
+                        enabled: ViewUi.can-back;
+                        accessible-label: "Back";
+                        clicked => {
+                            ViewUi.back();
+                        }
+                    }
+
+                    if root.active-view == 1: Button {
+                        text: "▶";
+                        enabled: ViewUi.can-forward;
+                        accessible-label: "Forward";
+                        clicked => {
+                            ViewUi.forward();
+                        }
+                    }
+
+                    TransactionControl { }
+                }
+
+                // Structure is the sections; Content is the grid; Query is the editor.
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    if root.active-view == 1: ContentPane {
+                        width: parent.width;
+                        height: parent.height;
+                    }
+
+                    if root.active-view == 0: StructurePane {
+                        width: parent.width;
+                        height: parent.height;
+                    }
+
+                    // Built only while showing: its grid and the Content grid both read `ContentState`.
+                    if root.active-view == 2: QueryPane {
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                }
+            }
+        }
+
+        StatusBar {
+            left-text: root.status-left;
+            right-text: root.status-right;
+            busy: root.status-busy;
+            down-text: root.status-down;
+            can-reconnect: root.can-reconnect;
+            stop => {
+                root.stop-task();
+            }
+            reconnect => {
+                root.reconnect();
+            }
+        }
+    }
+
+    // What the last edit or transaction action did, or why it was refused.
+    if EditUi.notice != "": NoticeStrip {
+        x: 0px;
+        y: root.height - self.height - 24px;
+        width: root.width;
+    }
+
+    if EditUi.preview-open: PreviewDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    // Save / Discard / Cancel and the production question. Escape is Cancel; Return answers
+    // nothing, as with the danger question below.
+    if AskUi.open: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #00000066;
+
+        TouchArea { }
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    AskUi.answer(2);
+                }
+                return accept;
+            }
+        }
+
+        Rectangle {
+            width: 440px;
+            height: ask-card.preferred-height;
+            background: Theme.surface-raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.semantic-warning;
+
+            ask-card := VerticalLayout {
+                padding: Theme.space-l + 4px;
+                spacing: Theme.space-m;
+
+                Text {
+                    text: AskUi.title;
+                    color: Theme.text-primary;
+                    font-size: 14px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: AskUi.message;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-s;
+                    alignment: end;
+
+                    Button {
+                        text: "Cancel";
+                        clicked => {
+                            AskUi.answer(2);
+                        }
+                    }
+
+                    if AskUi.has-secondary: Button {
+                        text: AskUi.secondary;
+                        clicked => {
+                            AskUi.answer(1);
+                        }
+                    }
+
+                    Button {
+                        text: AskUi.primary;
+                        primary: true;
+                        clicked => {
+                            AskUi.answer(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The DDL sheet: preview, then apply. Above the notice strip, below the connection dialog.
+    if DdlUi.open && DdlUi.form < 3: DdlSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if DdlUi.open && DdlUi.form == 3: ColumnSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if DdlUi.open && DdlUi.form == 4: IndexSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if DdlUi.open && DdlUi.form == 5: ConstraintSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if TransferUi.sheet == 1 || TransferUi.sheet == 2 || TransferUi.sheet == 4: TransferSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if TransferUi.sheet == 3: CreateTableSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if ProcessesUi.open: ProcessesSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if VariablesUi.open: VariablesSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if PrivilegesUi.open: PrivilegesSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if DiffUi.open: DiffSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    if QuickOpenUi.open: QuickOpen {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    // Delete / unsaved-edits / password questions of the connection page. Declared last,
+    // so it is drawn over everything; invisible (and inert) while no question is open.
+    ConnectionDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    // Production danger: a question that Return does not answer. The scope takes the focus
+    // from the editor (so Return cannot reach it either), swallows every key, Escape cancels.
+    if QueryUi.danger-open: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #00000066;
+
+        TouchArea { }
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    QueryUi.danger-cancel();
+                }
+                return accept;
+            }
+        }
+
+        Rectangle {
+            width: 420px;
+            height: danger-card.preferred-height;
+            background: Theme.surface-raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.semantic-danger;
+
+            danger-card := VerticalLayout {
+                padding: Theme.space-l + 4px;
+                spacing: Theme.space-m;
+
+                Text {
+                    text: QueryUi.danger-title;
+                    color: Theme.semantic-danger-text;
+                    font-size: 14px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: QueryUi.danger-message;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-s;
+                    alignment: end;
+
+                    Button {
+                        text: "Cancel";
+                        clicked => {
+                            QueryUi.danger-cancel();
+                        }
+                    }
+
+                    Button {
+                        text: "Run Anyway";
+                        clicked => {
+                            QueryUi.danger-confirm();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -16,27 +16,12 @@ dbconn = { path = "../conn" }
 dbddl = { path = "../ddl" }
 dbdiff = { path = "../diff" }
 dbedit = { path = "../edit" }
+dbengine = { path = "../engine" }
 dbsql = { path = "../sql" }
 dbtransfer = { path = "../transfer" }
 dbtunnel = { path = "../tunnel" }
-driver-athena = { path = "../drivers/athena" }
-driver-bigquery = { path = "../drivers/bigquery" }
-driver-cassandra = { path = "../drivers/cassandra" }
-driver-clickhouse = { path = "../drivers/clickhouse" }
-driver-databricks = { path = "../drivers/databricks" }
-driver-duckdb = { path = "../drivers/duckdb" }
-driver-flightsql = { path = "../drivers/flightsql" }
-driver-mongodb = { path = "../drivers/mongodb" }
-driver-mssql = { path = "../drivers/mssql" }
-driver-mysql = { path = "../drivers/mysql" }
-driver-postgres = { path = "../drivers/postgres" }
-driver-redis = { path = "../drivers/redis" }
-driver-snowflake = { path = "../drivers/snowflake" }
-driver-sqlite = { path = "../drivers/sqlite" }
-driver-trino = { path = "../drivers/trino" }
 serde = "1"
 serde_json = "1"
-url.workspace = true
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["ffi"] }

@@ -1,7 +1,7 @@
 //! A transfer between two different databases, against a real server.
 //!
-//! The DuckDB suite next door cannot check the thing that matters most here.
-//! DuckDB answers `query` only once the statement has run, so a violated
+//! The SQLite suite next door cannot check the thing that matters most here.
+//! SQLite answers `query` only once the statement has run, so a violated
 //! constraint comes back from `query` itself and a writer that never read the
 //! stream would look correct. PostgreSQL accepts the statement first and reports
 //! the failure on the first read, which is why `TargetWriter` drains — and this
@@ -10,8 +10,8 @@
 //! Requires `make db-seed`. Run with `make test-postgres`.
 
 use dbtransfer::transfer;
-use driver_duckdb::DuckSource;
 use driver_postgres::PgSource;
+use driver_sqlite::SqliteSource;
 
 const CONN: &str = "host=127.0.0.1 port=55432 user=bench password=bench dbname=bench";
 
@@ -32,7 +32,7 @@ async fn run_pg(conn: &PgSource, statement: &str) {
     {}
 }
 
-async fn run_duck(conn: &DuckSource, statement: &str) {
+async fn run_sqlite(conn: &SqliteSource, statement: &str) {
     let mut stream = conn.query(statement, 1).await.expect("statement accepted");
     while stream
         .next_batch()
@@ -59,16 +59,23 @@ async fn count_pg(conn: &PgSource, sql: &str) -> i64 {
 
 #[tokio::test]
 #[ignore = "requires the benchmark database"]
-async fn rows_read_from_duckdb_land_in_postgresql() {
-    let source = DuckSource::connect(":memory:").await.expect("duckdb");
+async fn rows_read_from_sqlite_land_in_postgresql() {
+    let dir = tempfile::tempdir().unwrap();
+    // `SqliteSource` does not create a missing file, and an empty one is a
+    // valid empty database.
+    let path = dir.path().join("src.db");
+    std::fs::File::create(&path).unwrap();
+    let source = SqliteSource::connect(path.to_str().unwrap())
+        .await
+        .expect("sqlite");
     let target = postgres().await;
 
-    run_duck(&source, "CREATE TABLE t (id INTEGER, note VARCHAR)").await;
+    run_sqlite(&source, "CREATE TABLE t (id INTEGER, note TEXT)").await;
     // Over the 200 rows one statement carries, so more than one reaches the
     // server, and one value that would end its own literal if unescaped.
     let mut values: Vec<String> = (0..300).map(|i| format!("({i}, 'row{i}')")).collect();
     values.push("(300, 'O''Brien')".to_string());
-    run_duck(
+    run_sqlite(
         &source,
         &format!("INSERT INTO t VALUES {}", values.join(",")),
     )
@@ -113,11 +120,18 @@ async fn rows_read_from_duckdb_land_in_postgresql() {
 #[tokio::test]
 #[ignore = "requires the benchmark database"]
 async fn a_row_postgresql_refuses_fails_the_transfer() {
-    let source = DuckSource::connect(":memory:").await.expect("duckdb");
+    let dir = tempfile::tempdir().unwrap();
+    // `SqliteSource` does not create a missing file, and an empty one is a
+    // valid empty database.
+    let path = dir.path().join("src.db");
+    std::fs::File::create(&path).unwrap();
+    let source = SqliteSource::connect(path.to_str().unwrap())
+        .await
+        .expect("sqlite");
     let target = postgres().await;
 
-    run_duck(&source, "CREATE TABLE t (id INTEGER)").await;
-    run_duck(&source, "INSERT INTO t VALUES (1)").await;
+    run_sqlite(&source, "CREATE TABLE t (id INTEGER)").await;
+    run_sqlite(&source, "INSERT INTO t VALUES (1)").await;
 
     run_pg(&target, "DROP TABLE IF EXISTS transfer_refused").await;
     run_pg(
@@ -156,7 +170,7 @@ async fn a_row_postgresql_refuses_fails_the_transfer() {
 #[tokio::test]
 #[ignore = "requires the benchmark database"]
 async fn a_files_rows_arrive_in_a_postgresql_table() {
-    // Import has otherwise only been read back out of DuckDB, which parses and
+    // Import has otherwise only been read back out of SQLite, which parses and
     // stores its own way. What is checked here is that the schema probe asks a
     // real server for its own types and gets an answer the reader can use: a
     // `numeric` and a `timestamp` are where a guessed type stops being a

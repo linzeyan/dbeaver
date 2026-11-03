@@ -10,40 +10,25 @@
 //! blocking because a background dispatch queue on the Swift side is enough to
 //! measure with, and the simpler surface is easier to trust.
 
-mod registry;
-mod session;
-
 use arrow::array::{Array, RecordBatch, StructArray};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use dbcatalog::{Kind, Names};
-use dbconn::{Cursor, CursorCancel, Driver, EndProcess, ResultStream};
-use dbsql::{Dialect, Origin, TokenKind};
-use dbtunnel::{Credential, Tunnel, TunnelConfig};
-use session::Session;
+use dbcatalog::Kind;
+use dbconn::{Cursor, CursorCancel, EndProcess, ResultStream};
+use dbengine::ops::browse::BrowseRequest;
+use dbengine::ops::ddl::NewColumnRequest;
+use dbengine::ssh::SshFields;
+use dbengine::{ConnectRequest, Connection, registry};
+use dbsql::{Origin, TokenKind};
+use dbtunnel::TunnelConfig;
 use std::ffi::{CStr, CString, c_char, c_int};
-use std::path::PathBuf;
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
 fn runtime() -> &'static Runtime {
-    static RT: OnceLock<Runtime> = OnceLock::new();
-    RT.get_or_init(|| Runtime::new().expect("failed to start tokio runtime"))
+    dbengine::runtime()
 }
-
-/// How many suggestions cross the ABI before the rest are dropped.
-///
-/// A schema with two thousand tables answers `FROM wide.` with two thousand
-/// names, and the popup shows ten of them. Serialising the other one thousand
-/// nine hundred and ninety is a cost paid on every keystroke for a list nobody
-/// reaches the end of — a caret keeps moving, and one more letter is a cheaper
-/// way to find a name than scrolling past a thousand of them.
-///
-/// The price is that names past the cap are absent without saying so. That is
-/// the reason for a number this far above what fits on screen: it is high
-/// enough that reaching it means the query was never specific enough to answer.
-const SUGGESTION_CAP: usize = 1000;
 
 /// Writes `msg` into `*err` as a freshly allocated C string, if `err` is non-null.
 /// Caller releases it with `db_string_free`.
@@ -61,36 +46,10 @@ unsafe fn set_err(err: *mut *mut c_char, msg: impl std::fmt::Display) {
 /// mentioned again: everything below this line is written against the trait, so
 /// adding a database adds an arm to `registry` and nothing here.
 ///
-/// The names live on the handle because that is the only thing whose lifetime
-/// they match. They are what a connection was told when it asked, so they are
-/// wrong for a different connection and gone when this one closes; a cache
-/// anywhere else would need to be told which of those two just happened.
+/// What a connection is — driver, names, dialect, transaction state, tunnel —
+/// lives in `dbengine::Connection`; this is the box the C ABI hands out for it.
 pub struct DbHandle {
-    driver: Arc<dyn Driver>,
-    names: Names,
-    session: Session,
-    /// The dialect this connection is actually in, where this build knows it.
-    ///
-    /// `Names` carries the editor's answer, which guesses PostgreSQL for a
-    /// database it does not know — a wrong guess there costs colour. This is the
-    /// answer for everything that generates SQL rather than painting it, where a
-    /// wrong guess costs a statement: without it a MongoDB collection renders as
-    /// a PostgreSQL `CREATE TABLE`, which is the failure `dbddl::for_dialect`
-    /// exists to refuse and cannot see coming from one level up.
-    dialect: Option<&'static Dialect>,
-    /// The forward this connection was opened through, or `None` when the
-    /// database was dialled directly.
-    ///
-    /// Never read, and here for its `Drop`: closing the forward is what the
-    /// tunnel's lifetime means. What that costs is worth writing down, because
-    /// it is what makes the failure hard to place. The socket the driver
-    /// already dialled goes on working — what closes is the forward, not the
-    /// connection through it — so the session keeps answering. It is the *next*
-    /// connection that cannot be made, which for this driver is the first
-    /// metadata call, and it arrives as a refusal from 127.0.0.1 that explains
-    /// nothing.
-    #[allow(dead_code)]
-    tunnel: Option<Tunnel>,
+    conn: Connection,
 }
 
 pub struct DbQuery {
@@ -190,46 +149,37 @@ unsafe fn bastion_of(ssh: *const DbSshConfig) -> Result<Option<TunnelConfig>, St
         return Ok(None);
     }
     let ssh = unsafe { &*ssh };
-    let host =
-        unsafe { ssh_field(ssh.host, "host")? }.ok_or("an SSH bastion needs a host to reach")?;
-    let user = unsafe { ssh_field(ssh.user, "user")? }
-        .ok_or("an SSH bastion needs a user to log in as")?;
-    let known_hosts = unsafe { ssh_field(ssh.known_hosts, "known_hosts file")? }
-        .ok_or("an SSH bastion needs a known_hosts file to check its identity against")?;
-    if ssh.port == 0 {
-        return Err("an SSH bastion needs a port".into());
-    }
-    let password = unsafe { ssh_field(ssh.password, "password")? };
-    let key_path = unsafe { ssh_field(ssh.key_path, "key file")? };
-    let credential = match (password, key_path) {
-        (Some(password), None) => Credential::Password(password.to_owned()),
-        (None, Some(path)) => Credential::Key {
-            path: PathBuf::from(path),
-            passphrase: unsafe { ssh_field(ssh.passphrase, "passphrase")? }.map(str::to_owned),
-        },
-        (Some(_), Some(_)) => {
-            return Err("an SSH bastion takes a password or a key file, not both".into());
-        }
-        // Neither is the agent, and not an error. It is the only remaining
-        // meaning: a password of "" is not a password anybody sets, and the
-        // front end sends both fields empty when they were left empty — so the
-        // alternative was refusing the one arrangement that needs no secret
-        // typed in at all, which is the arrangement most people behind a bastion
-        // already have.
-        //
-        // `None` for the socket, so `$SSH_AUTH_SOCK` decides. Which agent is a
-        // question the session this process was started in has already answered,
-        // and a path in the connection form would be one more thing to keep in
-        // step with it.
-        (None, None) => Credential::Agent { socket: None },
-    };
-    Ok(Some(TunnelConfig {
-        host: host.to_owned(),
+    // Read one field at a time and stopped at the first that is missing, which is
+    // the order the checks have always run in: a field that is not text is
+    // reported only if everything before it was filled in. The engine owns the
+    // wording of the refusal, so a missing field is handed to it to name.
+    let mut fields = SshFields {
+        host: None,
         port: ssh.port,
-        user: user.to_owned(),
-        credential,
-        known_hosts: PathBuf::from(known_hosts),
-    }))
+        user: None,
+        password: None,
+        key_path: None,
+        passphrase: None,
+        known_hosts: None,
+    };
+    fields.host = unsafe { ssh_field(ssh.host, "host")? };
+    if fields.host.is_none() {
+        return dbengine::ssh::bastion(&fields).map(Some);
+    }
+    fields.user = unsafe { ssh_field(ssh.user, "user")? };
+    if fields.user.is_none() {
+        return dbengine::ssh::bastion(&fields).map(Some);
+    }
+    fields.known_hosts = unsafe { ssh_field(ssh.known_hosts, "known_hosts file")? };
+    if fields.known_hosts.is_none() || ssh.port == 0 {
+        return dbengine::ssh::bastion(&fields).map(Some);
+    }
+    fields.password = unsafe { ssh_field(ssh.password, "password")? };
+    fields.key_path = unsafe { ssh_field(ssh.key_path, "key file")? };
+    if fields.password.is_none() && fields.key_path.is_some() {
+        fields.passphrase = unsafe { ssh_field(ssh.passphrase, "passphrase")? };
+    }
+    dbengine::ssh::bastion(&fields).map(Some)
 }
 
 /// Opens the database `conn_str` names.
@@ -283,40 +233,14 @@ pub unsafe extern "C" fn db_connect(
             return ptr::null_mut();
         }
     };
-    let opened = runtime().block_on(async move {
-        // The one door every connection in the application goes through, with a
-        // bastion or without one. A second entry point for the tunnelled case
-        // would be a path exercised only by the connections somebody remembered
-        // to send through it.
-        let attempt = registry::connect_through(s, bastion);
-        if timeout_secs == 0 {
-            return attempt.await;
-        }
-        match tokio::time::timeout(Duration::from_secs(u64::from(timeout_secs)), attempt).await {
-            Ok(outcome) => outcome,
-            // Deliberately without the connection string, for the reason the
-            // parse failure above is: it holds a password, and this message is
-            // certain to be shown on screen. What is worth saying is that the
-            // limit was reached rather than that the database refused, because
-            // those two send somebody to different places to look.
-            Err(_) => Err(dbconn::DbError::new(format!(
-                "the database did not answer within {timeout_secs}s"
-            ))),
-        }
-    });
-    match opened {
-        Ok((driver, tunnel)) => {
-            let driver: Arc<dyn Driver> = Arc::from(driver);
-            let scheme = registry::scheme_of(s);
-            let names = Names::new(driver.clone(), dbsql::for_scheme(scheme));
-            Box::into_raw(Box::new(DbHandle {
-                driver,
-                names,
-                session: Session::new(),
-                dialect: dbsql::of_scheme(scheme),
-                tunnel,
-            }))
-        }
+    let request = ConnectRequest {
+        url: s.to_owned(),
+        bastion,
+        // 0 means wait as long as it takes.
+        timeout: (timeout_secs != 0).then(|| Duration::from_secs(u64::from(timeout_secs))),
+    };
+    match runtime().block_on(Connection::open(request)) {
+        Ok(conn) => Box::into_raw(Box::new(DbHandle { conn })),
         Err(e) => {
             unsafe { set_err(err, e) };
             ptr::null_mut()
@@ -362,7 +286,7 @@ pub unsafe extern "C" fn db_cancel(handle: *mut DbHandle, err: *mut *mut c_char)
         return -1;
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.cancel()) {
+    match runtime().block_on(h.conn.driver().cancel()) {
         Ok(()) => 0,
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -430,7 +354,7 @@ pub unsafe extern "C" fn db_server_info_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.server_info()) {
+    match runtime().block_on(h.conn.driver().server_info()) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -464,140 +388,7 @@ pub unsafe extern "C" fn db_capabilities_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    json_result(
-        &Surface {
-            driver: h.driver.capabilities(),
-            writes_statements: h.dialect.is_some(),
-            edits_rows: h.dialect.is_some() || h.driver.capabilities().writes_rows,
-            changes_relations: h.dialect.is_some_and(dbddl::changes_relations),
-            changes_columns: h.dialect.is_some_and(dbddl::changes_columns),
-            alters_columns: h.dialect.is_some_and(dbddl::alters_columns),
-            changes_indexes: h.dialect.is_some_and(dbddl::changes_indexes),
-            index_methods: h.dialect.map_or(&[], dbddl::index_methods),
-            changes_constraints: h.dialect.is_some_and(dbddl::changes_constraints),
-            changes_databases: h.dialect.is_some_and(dbddl::changes_databases),
-        },
-        err,
-    )
-}
-
-/// What `db_capabilities_json` answers with: the driver's capabilities, and the
-/// one fact about a connection that belongs to this build rather than to it.
-#[derive(serde::Serialize)]
-struct Surface {
-    #[serde(flatten)]
-    driver: dbconn::Capabilities,
-
-    /// Whether this build can *write* statements for this database, as opposed
-    /// to running the ones somebody typed.
-    ///
-    /// Four calls here need a dialect and refuse without one — `db_ddl_text`,
-    /// `db_edit_sql_json`, `db_filter_clause`, `db_filter_columns_json` — and
-    /// they are the four that compose SQL rather than carry it. False does not
-    /// mean the connection is read-only or half-working: Redis runs every
-    /// command typed into a Query pane, and MongoDB runs its own statements.
-    /// What is missing is a grammar to build a statement *in*, so a grid's Set
-    /// button has nothing to send and says so after being pressed.
-    ///
-    /// Not a `Driver::capabilities` field, and this is the reason: no driver can
-    /// answer it. It is a fact about which dialects `dbsql` carries, resolved
-    /// once at connect and kept on the handle, and a driver asked to report it
-    /// would be reading a table on the other side of the crate graph and
-    /// guessing whether it still says the same thing.
-    writes_statements: bool,
-
-    /// Whether `db_edit_sql_json` writes anything for this database.
-    ///
-    /// Wider than `writes_statements` and the reason that one is no longer the
-    /// grid's question: an edit needs a grammar to say "set this field of that
-    /// row", and a dialect is one way to have one but not the only way. MongoDB
-    /// says it in a command document and Redis in a command, and both are
-    /// written by the driver — see `Capabilities::writes_rows`, which is the
-    /// half of this that no dialect table can answer.
-    ///
-    /// Still narrower than "this connection can be written to". A filter clause
-    /// and a `SELECT` need SQL and nothing else, which is what
-    /// `writes_statements` stays the answer for.
-    edits_rows: bool,
-
-    /// Whether `db_table_change_sql` writes anything at all for this database.
-    ///
-    /// Narrower than `writes_statements` and not implied by it: every dialect
-    /// this build carries can have a `SELECT` composed for it, and only three of
-    /// the six have had a drop, a truncate and a rename written. A navigator
-    /// keyed on the wider flag would put three items on a ClickHouse table's
-    /// menu that refuse whichever is clicked.
-    ///
-    /// Here rather than in `Capabilities` for the same reason `writes_statements`
-    /// is: it is a fact about what `dbddl` has been taught, and no driver can
-    /// read it. Whether a *particular* relation takes a *particular* change is a
-    /// different question — a view has no rows of its own to truncate — and that
-    /// one is answered by `db_table_change_sql` in place of the statement, so
-    /// the reason is read where the statement would have been shown.
-    changes_relations: bool,
-
-    /// Whether `db_column_change_sql` writes anything at all for this database.
-    ///
-    /// Its own flag rather than a second reading of `changes_relations`, though
-    /// the two answer alike today. They are not one question, and upstream is
-    /// where that shows: DBeaver writes SQLite's `DROP TABLE` and refuses its
-    /// column drop outright, recreating the whole table instead. A build reading
-    /// one flag for both would be asserting something its own specification
-    /// does not.
-    ///
-    /// Whether a *particular* relation takes a *particular* change is the
-    /// narrower question — no server alters a view's columns, those being its
-    /// query's — and `db_column_change_sql` answers that in place of the
-    /// statement.
-    changes_columns: bool,
-
-    /// Whether `db_column_change_sql` writes an `alter` for this database.
-    ///
-    /// Narrower than `changes_columns` and deliberately separate from it: adding,
-    /// dropping and renaming change which columns a table has, while this changes
-    /// what one of them is, and SQLite's `ALTER TABLE` does the first three and
-    /// none of the fourth. The Edit Column item is drawn from this one.
-    alters_columns: bool,
-
-    /// Whether `db_index_change_sql` writes either statement for this database.
-    ///
-    /// Its own flag again, and for the reason each of the others is: an index is
-    /// a different object from the table it is on, and a server this build can
-    /// drop a table on is not one it can necessarily index.
-    changes_indexes: bool,
-
-    /// The access methods offered for an index here, in the order a picker
-    /// should show them, and empty where the front end should draw no picker.
-    ///
-    /// A list rather than a flag because the answer is neither yes nor no. Empty
-    /// means "take the server's default", which is not the same as the server
-    /// having one method: MySQL takes `USING HASH` and InnoDB ignores it, so it
-    /// is left out rather than offered and quietly discarded.
-    index_methods: &'static [&'static str],
-
-    /// Whether `db_constraint_change_sql` writes either statement for this
-    /// database.
-    ///
-    /// Its own flag again, and SQLite is what stops it being a second reading of
-    /// `changes_indexes`: it makes and drops an index, and its `ALTER TABLE`
-    /// cannot write two of the three constraints. A front end reading one flag
-    /// for both would put an Add Foreign Key on a SQLite table that refuses
-    /// every time it is clicked.
-    ///
-    /// One flag for all three sorts, which is why SQLite answers false rather
-    /// than half-true: the library this build links does take a check
-    /// constraint, and a section drawn from a capability that is right about one
-    /// item in three is a section that lies about the other two.
-    changes_constraints: bool,
-
-    /// Whether `db_database_change_sql` writes anything at all for this
-    /// database.
-    ///
-    /// Not implied by `changes_relations` and deliberately not folded into it.
-    /// SQLite is the case: it drops and renames a table, and a database there is
-    /// a file rather than something a statement makes. One flag for both would
-    /// have to be wrong about one of them.
-    changes_databases: bool,
+    json_result(&h.conn.surface(), err)
 }
 
 /// Asks the database whether this connection is still good. 0 if it is, -1 if
@@ -624,7 +415,7 @@ pub unsafe extern "C" fn db_ping(handle: *mut DbHandle, err: *mut *mut c_char) -
         return -1;
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.server_info()) {
+    match runtime().block_on(h.conn.driver().server_info()) {
         Ok(_) => 0,
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -946,16 +737,14 @@ pub unsafe extern "C" fn db_schema_diff_json(
         return ptr::null_mut();
     };
     let (left, right) = (unsafe { &*left }, unsafe { &*right });
-    // Sequentially, although the two sides are independent. They may be the same
-    // connection — comparing two schemas on one server is the ordinary case —
-    // and a driver holding one session would then be asked two questions at once.
-    let read = runtime().block_on(async {
-        let this = dbdiff::read(left.driver.as_ref(), left_schema).await?;
-        let that = dbdiff::read(right.driver.as_ref(), right_schema).await?;
-        Ok::<_, dbconn::DbError>((this, that))
-    });
-    match read {
-        Ok((this, that)) => json_result(&dbdiff::compare(&this, &that), err),
+    // Sequentially and under each connection's lane: `dbengine::ops::diff::compare`.
+    match runtime().block_on(dbengine::ops::diff::compare(
+        &left.conn,
+        left_schema,
+        &right.conn,
+        right_schema,
+    )) {
+        Ok(report) => json_result(&report, err),
         Err(e) => {
             unsafe { set_err(err, e) };
             ptr::null_mut()
@@ -1101,15 +890,12 @@ pub unsafe extern "C" fn db_complete_json(
         }
     };
 
-    let question = dbsql::complete(text, caret, h.names.dialect());
-    let mut suggestions = runtime().block_on(h.names.suggest(&question));
-    // Cut here rather than in the catalog: the catalog's ranking is what decides
-    // which thousand survive, so it has to have ranked all of them first.
-    suggestions.truncate(SUGGESTION_CAP);
+    let answer = runtime().block_on(dbengine::ops::complete::offers(&h.conn, text, caret));
     let offers = Offers {
-        start: question.span.start,
-        end: question.span.end,
-        offers: suggestions
+        start: answer.span.start,
+        end: answer.span.end,
+        offers: answer
+            .suggestions
             .into_iter()
             .map(|s| Offer {
                 label: s.label,
@@ -1137,7 +923,7 @@ pub unsafe extern "C" fn db_names_forget(handle: *mut DbHandle) {
         return;
     }
     let h = unsafe { &*handle };
-    runtime().block_on(h.names.forget());
+    runtime().block_on(h.conn.names().forget());
 }
 
 /// Sets whether the editor's completion suggests the engine's own schemas.
@@ -1160,7 +946,7 @@ pub unsafe extern "C" fn db_names_include_system(handle: *mut DbHandle, include:
         return;
     }
     let h = unsafe { &*handle };
-    runtime().block_on(h.names.set_include_system(include != 0));
+    runtime().block_on(h.conn.names().set_include_system(include != 0));
 }
 
 /// The databases on this server as a JSON array, or JSON `null` where the
@@ -1183,7 +969,7 @@ pub unsafe extern "C" fn db_databases_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.databases()) {
+    match runtime().block_on(h.conn.driver().databases()) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1223,7 +1009,7 @@ pub unsafe extern "C" fn db_use_database(
             return -1;
         }
     };
-    match runtime().block_on(h.driver.use_database(wanted)) {
+    match runtime().block_on(h.conn.driver().use_database(wanted)) {
         Ok(()) => 0,
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1246,7 +1032,7 @@ pub unsafe extern "C" fn db_schemas_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.schemas()) {
+    match runtime().block_on(h.conn.driver().schemas()) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1277,7 +1063,7 @@ pub unsafe extern "C" fn db_relations_json(
             return ptr::null_mut();
         }
     };
-    match runtime().block_on(h.driver.relations(s)) {
+    match runtime().block_on(h.conn.driver().relations(s)) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1314,7 +1100,7 @@ pub unsafe extern "C" fn db_routines_json(
             return ptr::null_mut();
         }
     };
-    match runtime().block_on(h.driver.routines(s)) {
+    match runtime().block_on(h.conn.driver().routines(s)) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1349,7 +1135,7 @@ pub unsafe extern "C" fn db_sequences_json(
             return ptr::null_mut();
         }
     };
-    match runtime().block_on(h.driver.sequences(s)) {
+    match runtime().block_on(h.conn.driver().sequences(s)) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1381,7 +1167,7 @@ pub unsafe extern "C" fn db_processes_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.processes()) {
+    match runtime().block_on(h.conn.driver().processes()) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1436,7 +1222,7 @@ pub unsafe extern "C" fn db_end_process(
             return -1;
         }
     };
-    match runtime().block_on(h.driver.end_process(id, how)) {
+    match runtime().block_on(h.conn.driver().end_process(id, how)) {
         Ok(true) => 1,
         Ok(false) => 0,
         Err(e) => {
@@ -1469,7 +1255,7 @@ pub unsafe extern "C" fn db_variables_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.variables()) {
+    match runtime().block_on(h.conn.driver().variables()) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1502,7 +1288,7 @@ pub unsafe extern "C" fn db_login_info_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.driver.login_info()) {
+    match runtime().block_on(h.conn.driver().login_info()) {
         Ok(v) => json_result(&v, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -1553,7 +1339,7 @@ macro_rules! schema_and_name_metadata {
                     }
                 }
             };
-            match runtime().block_on(h.driver.$method(s, r)) {
+            match runtime().block_on(h.conn.driver().$method(s, r)) {
                 Ok(v) => json_result(&v, err),
                 Err(e) => {
                     unsafe { set_err(err, e) };
@@ -1620,23 +1406,6 @@ schema_and_name_metadata! {
     db_routine_definition_json => routine_definition
 }
 
-/// What a browse is asking for, as it crosses the boundary.
-///
-/// Owned, because the JSON it is decoded from is a C string this side does not
-/// keep; the borrowed [`dbconn::Browse`] is built from it a line later.
-#[derive(serde::Deserialize)]
-struct BrowseRequest {
-    schema: String,
-    relation: String,
-    filter: Option<String>,
-    order: Option<String>,
-    /// Absent means "no key columns", which is a relation with no primary key
-    /// rather than a caller who forgot.
-    #[serde(default)]
-    keys: Vec<String>,
-    limit: Option<u32>,
-}
-
 /// The statement that reads one relation's rows, as plain text. Release with
 /// `db_string_free`.
 ///
@@ -1682,14 +1451,7 @@ pub unsafe extern "C" fn db_browse_statement(
             return ptr::null_mut();
         }
     };
-    let statement = h.driver.browse(&dbconn::Browse {
-        schema: &requested.schema,
-        relation: &requested.relation,
-        filter: requested.filter.as_deref(),
-        order: requested.order.as_deref(),
-        keys: &requested.keys,
-        limit: requested.limit,
-    });
+    let statement = dbengine::ops::browse::statement(&h.conn, &requested);
     match CString::new(statement) {
         Ok(text) => text.into_raw(),
         Err(e) => {
@@ -1742,18 +1504,7 @@ pub unsafe extern "C" fn db_ddl_text(
             }
         }
     };
-    let written = runtime().block_on(async {
-        let Some(dialect) = h.dialect else {
-            return Err(dbconn::DbError::new(
-                "this build does not write DDL for this database",
-            ));
-        };
-        let listed = h.driver.relations(s).await?;
-        match listed.into_iter().find(|info| info.name == r) {
-            Some(info) => dbddl::definition(h.driver.as_ref(), dialect, &info).await,
-            None => Err(dbconn::DbError::new(format!("{s}.{r} is not there"))),
-        }
-    });
+    let written = runtime().block_on(dbengine::ops::structure::ddl(&h.conn, s, r));
     match written.and_then(|text| {
         CString::new(text).map_err(|e| dbconn::DbError::new(format!("DDL is not text: {e}")))
     }) {
@@ -1832,36 +1583,12 @@ pub unsafe extern "C" fn db_table_change_sql(
             }
         }
     };
-    // A rename with no name is caught here rather than reaching a renderer,
-    // because every renderer would have to catch it and each would word it
-    // differently. The empty string is the same mistake as the missing pointer:
-    // `ALTER TABLE t RENAME TO ""` is a statement some of these servers accept.
-    let change = match (verb, new_name) {
-        ("drop", _) => dbddl::TableChange::Drop,
-        ("truncate", _) => dbddl::TableChange::Truncate,
-        ("rename", Some(to)) if !to.is_empty() => dbddl::TableChange::Rename { to },
-        ("rename", _) => {
-            unsafe { set_err(err, "a rename needs a new name") };
-            return ptr::null_mut();
-        }
-        _ => {
-            unsafe { set_err(err, format!("{verb:?} is not a change to a relation")) };
-            return ptr::null_mut();
-        }
-    };
+    // The rule (a rename needs a name, the relation's kind is read, not taken) lives in
+    // `dbengine::ops::ddl::table_change`, shared with the Rust front ends.
     let h = unsafe { &*handle };
-    let written = runtime().block_on(async {
-        let Some(dialect) = h.dialect else {
-            return Err(dbconn::DbError::new(
-                "this build does not write DDL for this database",
-            ));
-        };
-        let listed = h.driver.relations(s).await?;
-        match listed.into_iter().find(|info| info.name == r) {
-            Some(info) => dbddl::table_change(dialect, &info, change),
-            None => Err(dbconn::DbError::new(format!("{s}.{r} is not there"))),
-        }
-    });
+    let written = runtime().block_on(dbengine::ops::ddl::table_change(
+        &h.conn, s, r, verb, new_name,
+    ));
     match written.and_then(|text| {
         CString::new(text)
             .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
@@ -1926,28 +1653,9 @@ pub unsafe extern "C" fn db_database_change_sql(
             }
         }
     };
-    // The empty name is caught here rather than by a renderer, for the reason
-    // the empty rename is: every renderer would have to catch it, and
-    // `CREATE DATABASE ""` is a statement some of these servers accept.
-    if name.is_empty() {
-        unsafe { set_err(err, "a database needs a name") };
-        return ptr::null_mut();
-    }
-    let change = match verb {
-        "create" => dbddl::DatabaseChange::Create { name },
-        "drop" => dbddl::DatabaseChange::Drop { name },
-        _ => {
-            unsafe { set_err(err, format!("{verb:?} is not a change to a database")) };
-            return ptr::null_mut();
-        }
-    };
+    // The rule lives in `dbengine::ops::ddl::database_change`.
     let h = unsafe { &*handle };
-    let written = match h.dialect {
-        Some(dialect) => dbddl::database_change(dialect, change),
-        None => Err(dbconn::DbError::new(
-            "this build does not write DDL for this database",
-        )),
-    };
+    let written = dbengine::ops::ddl::database_change(&h.conn, verb, name);
     match written.and_then(|text| {
         CString::new(text)
             .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
@@ -1958,55 +1666,6 @@ pub unsafe extern "C" fn db_database_change_sql(
             ptr::null_mut()
         }
     }
-}
-
-/// One change to one column, as it crosses the boundary.
-///
-/// Tagged rather than positional, unlike `db_table_change_sql`'s verb-and-name
-/// pair, because two of the four verbs carry more than a name: an argument list
-/// with eight strings on it, most of them null for most of the verbs, is a call
-/// nobody can read at the site. A tag serde does not know is refused rather than
-/// falling through to a verb, which is the property that matters here — the four
-/// destroy, keep, rename and rewrite respectively.
-#[derive(serde::Deserialize)]
-#[serde(tag = "change", rename_all = "snake_case")]
-enum ColumnChangeRequest {
-    Add {
-        column: NewColumnRequest,
-    },
-    Drop {
-        name: String,
-    },
-    Rename {
-        name: String,
-        to: String,
-    },
-    /// An absent `kind` or `nullable` leaves that property alone, which is what
-    /// makes this safe to send for a column whose type this build cannot spell:
-    /// only what was asked for is written.
-    Alter {
-        name: String,
-        #[serde(default)]
-        kind: Option<String>,
-        #[serde(default)]
-        nullable: Option<bool>,
-        #[serde(default)]
-        default: DefaultRequest,
-    },
-}
-
-/// What an alteration does to a column's default.
-///
-/// Three tagged answers rather than a nullable string, because a JSON null would
-/// have to mean both "leave it" and "take it away" — and taking a default away
-/// is the one of the two that runs a statement.
-#[derive(Default, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum DefaultRequest {
-    #[default]
-    Keep,
-    Drop,
-    Set(String),
 }
 
 /// The statement for one change to a column of a relation that is there, as
@@ -2075,82 +1734,17 @@ pub unsafe extern "C" fn db_column_change_sql(
             }
         }
     };
-    let requested: ColumnChangeRequest = match serde_json::from_str(change) {
+    let requested = match serde_json::from_str(change) {
         Ok(requested) => requested,
         Err(e) => {
             unsafe { set_err(err, format!("that is not a change to a column: {e}")) };
             return ptr::null_mut();
         }
     };
-    // The added column is built out here rather than inside the block below,
-    // because `dbddl::ColumnChange::Add` borrows it and the borrow has to outlive
-    // the call it is passed to.
-    let added = match &requested {
-        ColumnChangeRequest::Add { column } => match column.clone().into_column() {
-            Ok(column) => Some(column),
-            Err(e) => {
-                unsafe { set_err(err, e) };
-                return ptr::null_mut();
-            }
-        },
-        _ => None,
-    };
-    // Same again for an alteration's kind: parsed here so that a word this build
-    // does not know is refused by name rather than becoming text, which is the
-    // rule `NewColumnRequest::into_column` follows.
-    let altered = match &requested {
-        ColumnChangeRequest::Alter { kind, .. } => {
-            match kind.as_deref().map(dbddl::ColumnKind::parse) {
-                Some(Err(e)) => {
-                    unsafe { set_err(err, e) };
-                    return ptr::null_mut();
-                }
-                Some(Ok(kind)) => Some(kind),
-                None => None,
-            }
-        }
-        _ => None,
-    };
-    let change = match (&requested, &added) {
-        (ColumnChangeRequest::Add { .. }, Some(column)) => dbddl::ColumnChange::Add(column),
-        (ColumnChangeRequest::Drop { name }, _) => dbddl::ColumnChange::Drop { name },
-        (ColumnChangeRequest::Rename { name, to }, _) => dbddl::ColumnChange::Rename { name, to },
-        (
-            ColumnChangeRequest::Alter {
-                name,
-                nullable,
-                default,
-                ..
-            },
-            _,
-        ) => dbddl::ColumnChange::Alter {
-            name,
-            kind: altered,
-            nullable: *nullable,
-            default: match default {
-                DefaultRequest::Keep => dbddl::DefaultChange::Keep,
-                DefaultRequest::Drop => dbddl::DefaultChange::Drop,
-                DefaultRequest::Set(value) => dbddl::DefaultChange::Set(value),
-            },
-        },
-        (ColumnChangeRequest::Add { .. }, None) => unreachable!("an add always builds a column"),
-    };
-
     let h = unsafe { &*handle };
-    let written = runtime().block_on(async {
-        let Some(dialect) = h.dialect else {
-            return Err(dbconn::DbError::new(
-                "this build does not write DDL for this database",
-            ));
-        };
-        let listed = h.driver.relations(schema).await?;
-        match listed.into_iter().find(|info| info.name == relation) {
-            Some(info) => dbddl::column_change(dialect, &info, change),
-            None => Err(dbconn::DbError::new(format!(
-                "{schema}.{relation} is not there"
-            ))),
-        }
-    });
+    let written = runtime().block_on(dbengine::ops::ddl::column_change(
+        &h.conn, schema, relation, &requested,
+    ));
     match written.and_then(|text| {
         CString::new(text)
             .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
@@ -2161,31 +1755,6 @@ pub unsafe extern "C" fn db_column_change_sql(
             ptr::null_mut()
         }
     }
-}
-
-/// One change to one index, as it crosses the boundary.
-///
-/// Tagged like `db_column_change_sql`'s, and for the same reason: one of the two
-/// carries a whole index and the other carries a name.
-#[derive(serde::Deserialize)]
-#[serde(tag = "change", rename_all = "snake_case")]
-enum IndexChangeRequest {
-    Create { index: NewIndexRequest },
-    Drop { name: String },
-}
-
-/// An index that does not exist yet, as it crosses the boundary.
-#[derive(serde::Deserialize)]
-struct NewIndexRequest {
-    name: String,
-    columns: Vec<String>,
-    #[serde(default)]
-    unique: bool,
-    /// Absent takes the server's default, which is what every one of these
-    /// writes when nothing is said. A method the server does not have is refused
-    /// by the server, by name, when the statement runs.
-    #[serde(default)]
-    method: Option<String>,
 }
 
 /// The statement for making or removing an index of a relation, as text. Release
@@ -2243,47 +1812,17 @@ pub unsafe extern "C" fn db_index_change_sql(
             }
         }
     };
-    let requested: IndexChangeRequest = match serde_json::from_str(change) {
+    let requested = match serde_json::from_str(change) {
         Ok(requested) => requested,
         Err(e) => {
             unsafe { set_err(err, format!("that is not a change to an index: {e}")) };
             return ptr::null_mut();
         }
     };
-    // Built out here for the reason the added column is: `IndexChange::Create`
-    // borrows it, and the borrow has to outlive the call it is passed to.
-    let created = match &requested {
-        IndexChangeRequest::Create { index } => Some(dbddl::NewIndex {
-            name: index.name.clone(),
-            columns: index.columns.clone(),
-            unique: index.unique,
-            method: index.method.clone(),
-        }),
-        IndexChangeRequest::Drop { .. } => None,
-    };
-    let change = match (&requested, &created) {
-        (IndexChangeRequest::Create { .. }, Some(index)) => dbddl::IndexChange::Create(index),
-        (IndexChangeRequest::Drop { name }, _) => dbddl::IndexChange::Drop { name },
-        (IndexChangeRequest::Create { .. }, None) => {
-            unreachable!("a create always builds an index")
-        }
-    };
-
     let h = unsafe { &*handle };
-    let written = runtime().block_on(async {
-        let Some(dialect) = h.dialect else {
-            return Err(dbconn::DbError::new(
-                "this build does not write DDL for this database",
-            ));
-        };
-        let listed = h.driver.relations(schema).await?;
-        match listed.into_iter().find(|info| info.name == relation) {
-            Some(info) => dbddl::index_change(dialect, &info, change),
-            None => Err(dbconn::DbError::new(format!(
-                "{schema}.{relation} is not there"
-            ))),
-        }
-    });
+    let written = runtime().block_on(dbengine::ops::ddl::index_change(
+        &h.conn, schema, relation, &requested,
+    ));
     match written.and_then(|text| {
         CString::new(text)
             .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
@@ -2294,129 +1833,6 @@ pub unsafe extern "C" fn db_index_change_sql(
             ptr::null_mut()
         }
     }
-}
-
-/// Which of the three sorts a constraint statement is about, as it crosses the
-/// boundary.
-///
-/// Spelled rather than numbered, for the reason every other tag here is: a sort
-/// that shifted by one because somebody inserted a variant would drop a foreign
-/// key with the noun for a unique constraint, and on MySQL that is a statement
-/// the server parses and refuses with a message about the wrong object.
-#[derive(Clone, Copy, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ConstraintSortRequest {
-    Unique,
-    Check,
-    ForeignKey,
-}
-
-impl From<ConstraintSortRequest> for dbddl::ConstraintSort {
-    fn from(sort: ConstraintSortRequest) -> Self {
-        match sort {
-            ConstraintSortRequest::Unique => dbddl::ConstraintSort::Unique,
-            ConstraintSortRequest::Check => dbddl::ConstraintSort::Check,
-            ConstraintSortRequest::ForeignKey => dbddl::ConstraintSort::ForeignKey,
-        }
-    }
-}
-
-/// A constraint that does not exist yet, as it crosses the boundary.
-///
-/// Tagged on `sort` rather than carrying every field and leaving two-thirds of
-/// them null, because that is the shape of the thing: a check has no columns and
-/// a unique constraint has no table to point at. A sort this library does not
-/// know is refused by serde rather than falling through to one it does.
-#[derive(serde::Deserialize)]
-#[serde(tag = "sort", rename_all = "snake_case")]
-enum NewConstraintRequest {
-    Unique {
-        name: String,
-        columns: Vec<String>,
-    },
-    Check {
-        name: String,
-        expression: String,
-    },
-    ForeignKey {
-        name: String,
-        columns: Vec<String>,
-        /// Absent means the front end had nothing to call the container, which
-        /// is what `db_new_table_sql` reads an empty schema as: the table the
-        /// connection would have found anyway rather than a container called
-        /// nothing.
-        #[serde(default)]
-        other_schema: String,
-        other_table: String,
-        other_columns: Vec<String>,
-        /// Absent takes the server's own default, which is `NO ACTION` on every
-        /// one of these and is written as nothing at all. A word this build does
-        /// not know is refused by name rather than quietly becoming that
-        /// default — a key that stopped cascading without saying so is a key
-        /// that runs and does the wrong thing.
-        #[serde(default)]
-        on_delete: Option<String>,
-        #[serde(default)]
-        on_update: Option<String>,
-    },
-}
-
-impl NewConstraintRequest {
-    /// The constraint this describes, or a refusal naming what it asked for.
-    fn into_constraint(self) -> dbconn::DbResult<dbddl::NewConstraint> {
-        Ok(match self {
-            NewConstraintRequest::Unique { name, columns } => {
-                dbddl::NewConstraint::Unique { name, columns }
-            }
-            NewConstraintRequest::Check { name, expression } => {
-                dbddl::NewConstraint::Check { name, expression }
-            }
-            NewConstraintRequest::ForeignKey {
-                name,
-                columns,
-                other_schema,
-                other_table,
-                other_columns,
-                on_delete,
-                on_update,
-            } => dbddl::NewConstraint::ForeignKey {
-                name,
-                columns,
-                other_schema,
-                other_table,
-                other_columns,
-                on_delete: rule(on_delete)?,
-                on_update: rule(on_update)?,
-            },
-        })
-    }
-}
-
-/// The referential action `word` names, or the server's default where nothing
-/// was said.
-fn rule(word: Option<String>) -> dbconn::DbResult<dbddl::ReferentialAction> {
-    match word {
-        None => Ok(dbddl::ReferentialAction::NoAction),
-        Some(word) => dbddl::ReferentialAction::parse(&word),
-    }
-}
-
-/// One change to one constraint, as it crosses the boundary.
-///
-/// Tagged like `db_index_change_sql`'s, and the drop carries a sort as well as a
-/// name — which is one more field than the index drop needs and is not
-/// redundant: MySQL spells the drop three different ways for the three sorts,
-/// and the name alone would leave nothing to choose the noun with.
-#[derive(serde::Deserialize)]
-#[serde(tag = "change", rename_all = "snake_case")]
-enum ConstraintChangeRequest {
-    Create {
-        constraint: NewConstraintRequest,
-    },
-    Drop {
-        name: String,
-        sort: ConstraintSortRequest,
-    },
 }
 
 /// The statement for adding or removing a constraint of a relation, as text.
@@ -2485,50 +1901,17 @@ pub unsafe extern "C" fn db_constraint_change_sql(
             }
         }
     };
-    let requested: ConstraintChangeRequest = match serde_json::from_str(change) {
+    let requested = match serde_json::from_str(change) {
         Ok(requested) => requested,
         Err(e) => {
             unsafe { set_err(err, format!("that is not a change to a constraint: {e}")) };
             return ptr::null_mut();
         }
     };
-    // Built out here for the reason the added column and the new index are:
-    // `ConstraintChange::Create` borrows it, and the borrow has to outlive the
-    // call it is passed to.
-    let (created, drop) = match requested {
-        ConstraintChangeRequest::Create { constraint } => match constraint.into_constraint() {
-            Ok(constraint) => (Some(constraint), None),
-            Err(e) => {
-                unsafe { set_err(err, e) };
-                return ptr::null_mut();
-            }
-        },
-        ConstraintChangeRequest::Drop { name, sort } => (None, Some((name, sort))),
-    };
-    let change = match (&created, &drop) {
-        (Some(constraint), _) => dbddl::ConstraintChange::Create(constraint),
-        (None, Some((name, sort))) => dbddl::ConstraintChange::Drop {
-            name,
-            sort: (*sort).into(),
-        },
-        (None, None) => unreachable!("every request is a create or a drop"),
-    };
-
     let h = unsafe { &*handle };
-    let written = runtime().block_on(async {
-        let Some(dialect) = h.dialect else {
-            return Err(dbconn::DbError::new(
-                "this build does not write DDL for this database",
-            ));
-        };
-        let listed = h.driver.relations(schema).await?;
-        match listed.into_iter().find(|info| info.name == relation) {
-            Some(info) => dbddl::constraint_change(dialect, &info, change),
-            None => Err(dbconn::DbError::new(format!(
-                "{schema}.{relation} is not there"
-            ))),
-        }
-    });
+    let written = runtime().block_on(dbengine::ops::ddl::constraint_change(
+        &h.conn, schema, relation, &requested,
+    ));
     match written.and_then(|text| {
         CString::new(text)
             .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
@@ -2547,31 +1930,6 @@ pub unsafe extern "C" fn db_constraint_change_sql(
 /// `kind` is [`dbddl::ColumnKind`]'s own word rather than a database's type name,
 /// which is what keeps the front end out of the business of spelling SQL for a
 /// server it does not know.
-#[derive(Clone, serde::Deserialize)]
-struct NewColumnRequest {
-    name: String,
-    kind: String,
-    nullable: bool,
-    /// Absent means no default, which is not the same as an empty one: `DEFAULT`
-    /// with nothing after it is a syntax error, and a column with no default is
-    /// the ordinary case.
-    default: Option<String>,
-    primary_key: bool,
-}
-
-impl NewColumnRequest {
-    /// The column this describes, or a refusal naming the kind it asked for.
-    fn into_column(self) -> dbconn::DbResult<dbddl::NewColumn> {
-        Ok(dbddl::NewColumn {
-            kind: dbddl::ColumnKind::parse(&self.kind)?,
-            name: self.name,
-            nullable: self.nullable,
-            default: self.default,
-            primary_key: self.primary_key,
-        })
-    }
-}
-
 /// The `CREATE TABLE` for a table described column by column, as text. Release
 /// with `db_string_free`.
 ///
@@ -2639,16 +1997,7 @@ pub unsafe extern "C" fn db_new_table_sql(
     };
 
     let h = unsafe { &*handle };
-    let written = requested
-        .into_iter()
-        .map(NewColumnRequest::into_column)
-        .collect::<dbconn::DbResult<Vec<_>>>()
-        .and_then(|columns| match h.dialect {
-            Some(dialect) => dbddl::new_table(dialect, schema, name, &columns),
-            None => Err(dbconn::DbError::new(
-                "this build does not write DDL for this database",
-            )),
-        });
+    let written = dbengine::ops::ddl::new_table(&h.conn, schema, name, requested);
     match written.and_then(|text| {
         CString::new(text)
             .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
@@ -2713,20 +2062,9 @@ pub unsafe extern "C" fn db_edit_sql_json(
             return ptr::null_mut();
         }
     };
-    // The connection's own dialect and not the editor's guess, for the reason
-    // `DbHandle::dialect` gives: an UPDATE written in PostgreSQL's quoting for a
-    // database that is not PostgreSQL is a statement somebody's data goes into.
-    //
-    // And where there is no dialect, the driver's own writer rather than a
-    // refusal. Two of the fifteen have a statement language that is not SQL and
-    // can say "change this row" in it; the rest fall through to the default in
-    // `Driver::write_rows`, which is the refusal this used to write here.
-    let written = match h.dialect {
-        Some(dialect) => {
-            runtime().block_on(dbedit::statements(h.driver.as_ref(), dialect, &requested))
-        }
-        None => runtime().block_on(h.driver.write_rows(&requested)),
-    };
+    // The rule (the connection's own dialect, else the driver's `write_rows`) lives in
+    // `dbengine::ops::edit::statements`, shared with the Rust front ends.
+    let written = runtime().block_on(dbengine::ops::edit::statements(&h.conn, &requested));
     match written {
         Ok(statements) => json_result(&statements, err),
         Err(e) => {
@@ -2789,7 +2127,7 @@ pub unsafe extern "C" fn db_filter_clause(
             return ptr::null_mut();
         }
     };
-    let Some(dialect) = h.dialect else {
+    let Some(dialect) = h.conn.dialect() else {
         unsafe {
             set_err(
                 err,
@@ -2799,7 +2137,7 @@ pub unsafe extern "C" fn db_filter_clause(
         return ptr::null_mut();
     };
     match runtime().block_on(dbedit::filter_clause(
-        h.driver.as_ref(),
+        h.conn.driver().as_ref(),
         dialect,
         &requested,
     )) {
@@ -2865,7 +2203,7 @@ pub unsafe extern "C" fn db_filter_columns_json(
     // decides what may be offered, not just what may be written: the answer to
     // "can this database escape a LIKE" is what keeps `contains` off a popup for
     // the databases that cannot.
-    let Some(dialect) = h.dialect else {
+    let Some(dialect) = h.conn.dialect() else {
         unsafe {
             set_err(
                 err,
@@ -2874,7 +2212,12 @@ pub unsafe extern "C" fn db_filter_columns_json(
         };
         return ptr::null_mut();
     };
-    match runtime().block_on(dbedit::filter_columns(h.driver.as_ref(), dialect, s, r)) {
+    match runtime().block_on(dbedit::filter_columns(
+        h.conn.driver().as_ref(),
+        dialect,
+        s,
+        r,
+    )) {
         Ok(columns) => json_result(&columns, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -2929,7 +2272,7 @@ pub unsafe extern "C" fn db_row_identity_json(
             }
         }
     };
-    match runtime().block_on(dbedit::identity(h.driver.as_ref(), s, r)) {
+    match runtime().block_on(dbedit::identity(h.conn.driver().as_ref(), s, r)) {
         Ok(identity) => json_result(&identity, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -2962,7 +2305,7 @@ pub unsafe extern "C" fn db_tx_state_json(
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
-    json_result(&h.session.state(h.driver.as_ref()), err)
+    json_result(&h.conn.session().state(h.conn.driver().as_ref()), err)
 }
 
 /// Turns autocommit on (non-zero) or off (0). Returns 0 on success, -1 on
@@ -2986,7 +2329,11 @@ pub unsafe extern "C" fn db_tx_autocommit(
         return -1;
     }
     let h = unsafe { &*handle };
-    match h.session.set_autocommit(h.driver.as_ref(), on != 0) {
+    match h
+        .conn
+        .session()
+        .set_autocommit(h.conn.driver().as_ref(), on != 0)
+    {
         Ok(()) => 0,
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -3008,7 +2355,7 @@ pub unsafe extern "C" fn db_tx_commit(handle: *mut DbHandle, err: *mut *mut c_ch
         return -1;
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.session.commit(h.driver.as_ref())) {
+    match runtime().block_on(h.conn.session().commit(h.conn.driver().as_ref())) {
         Ok(()) => 0,
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -3028,7 +2375,7 @@ pub unsafe extern "C" fn db_tx_rollback(handle: *mut DbHandle, err: *mut *mut c_
         return -1;
     }
     let h = unsafe { &*handle };
-    match runtime().block_on(h.session.rollback(h.driver.as_ref())) {
+    match runtime().block_on(h.conn.session().rollback(h.conn.driver().as_ref())) {
         Ok(()) => 0,
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -3070,7 +2417,7 @@ macro_rules! savepoint_step {
                     return -1;
                 }
             };
-            match runtime().block_on(h.session.$method(h.driver.as_ref(), n)) {
+            match runtime().block_on(h.conn.session().$method(h.conn.driver().as_ref(), n)) {
                 Ok(()) => 0,
                 Err(e) => {
                     unsafe { set_err(err, e) };
@@ -3132,15 +2479,11 @@ pub unsafe extern "C" fn db_query(
             return ptr::null_mut();
         }
     };
-    // Where a transaction opens in manual-commit mode, so that the `BEGIN` and
-    // the statement it belongs to are one call from the front end's point of
-    // view — two would be two chances to get the order wrong, on the one path
-    // where the order is the whole point.
-    if let Err(e) = runtime().block_on(h.session.before_statement(h.driver.as_ref())) {
-        unsafe { set_err(err, e) };
-        return ptr::null_mut();
-    }
-    match runtime().block_on(h.driver.query(s, batch_rows)) {
+    // `run` starts the session's transaction first (manual-commit mode), so that the `BEGIN`
+    // and the statement it belongs to are one call from the front end's point of view — two
+    // would be two chances to get the order wrong, on the one path where the order is the
+    // whole point.
+    match runtime().block_on(dbengine::ops::query::run(&h.conn, s, batch_rows)) {
         Ok(stream) => Box::into_raw(Box::new(DbQuery { stream })),
         Err(e) => {
             if let (false, Some(p)) = (err_position.is_null(), e.statement_position()) {
@@ -3296,11 +2639,10 @@ pub unsafe extern "C" fn db_cursor(
             return ptr::null_mut();
         }
     };
-    match runtime().block_on(h.driver.cursor(s, batch_rows)) {
-        Ok(cursor) => {
-            let cancel = cursor.canceller();
-            Box::into_raw(Box::new(DbCursor { cursor, cancel }))
-        }
+    match runtime().block_on(dbengine::ops::browse::cursor_and_canceller(
+        &h.conn, s, batch_rows,
+    )) {
+        Ok((cursor, cancel)) => Box::into_raw(Box::new(DbCursor { cursor, cancel })),
         Err(e) => {
             if let (false, Some(p)) = (err_position.is_null(), e.statement_position()) {
                 unsafe { *err_position = c_int::try_from(p).unwrap_or(0) };
@@ -3451,31 +2793,6 @@ fn row_limit_of(row_limit: i64) -> Option<u64> {
     (row_limit > 0).then_some(row_limit as u64)
 }
 
-/// Trims `batch` to what `remaining` still allows, or ends the export.
-///
-/// Returns `None` once the limit is spent, which is what stops the iterator —
-/// and stops it without another round trip to the server, since the batch that
-/// would have overshot is the last one fetched.
-fn take_up_to(
-    batch: arrow::array::RecordBatch,
-    remaining: &mut Option<u64>,
-) -> Option<arrow::array::RecordBatch> {
-    let Some(left) = remaining else {
-        return Some(batch);
-    };
-    if *left == 0 {
-        return None;
-    }
-    let rows = batch.num_rows() as u64;
-    if rows <= *left {
-        *left -= rows;
-        return Some(batch);
-    }
-    let wanted = *left as usize;
-    *left = 0;
-    Some(batch.slice(0, wanted))
-}
-
 /// Drains `cursor` into the file at `path`, written as `format` — one of the
 /// extensions `Format::from_extension` knows.
 ///
@@ -3536,56 +2853,22 @@ pub unsafe extern "C" fn db_export(
             return -1;
         }
     };
-    // Created before a row is fetched, so an unwritable location is reported
-    // instead of a query being run for a file that was never going to open.
-    let file = match std::fs::File::create(path_str) {
-        Ok(f) => f,
-        Err(e) => {
-            unsafe { set_err(err, e) };
-            return -1;
-        }
-    };
-    let writer = std::io::BufWriter::new(file);
     let c = unsafe { &mut (*cursor).cursor };
-    // The driver's error is kept whole rather than folded into the ArrowError
-    // that stops the writer: `ArrowError` has nowhere to put `cancelled`, and
-    // the difference between "the server refused this" and "you pressed Stop"
-    // is the difference between an error banner and none.
-    let mut failure = None;
-    let mut remaining = row_limit_of(row_limit);
-    let rows = {
-        // One `block_on` per batch, as `db_cursor_next` does — this call owns
-        // the thread for the length of the export, and the front end runs it
-        // off its own.
-        let batches = std::iter::from_fn(|| match runtime().block_on(c.fetch()) {
-            Ok(Some(batch)) => Some(Ok(take_up_to(batch, &mut remaining)?)),
-            Ok(None) => None,
-            Err(e) => {
-                let message = e.to_string();
-                failure = Some(e);
-                Some(Err(arrow::error::ArrowError::ComputeError(message)))
-            }
-        });
-        dbtransfer::export(batches, format, writer)
-    };
+    // The file is created before a row is fetched, and removed on failure; see
+    // `dbengine::ops::transfer`.
+    let rows = dbengine::ops::transfer::export(
+        c.as_mut(),
+        format,
+        std::path::Path::new(path_str),
+        row_limit_of(row_limit),
+        &mut |_| true,
+    );
     match rows {
         Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
         Err(e) => {
-            // The partial file goes: it was truncated on create, so there is no
-            // earlier version to preserve, and one that stops mid-result looks
-            // exactly like a complete one to whoever opens it next.
-            let _ = std::fs::remove_file(path_str);
-            match failure {
-                Some(f) => {
-                    let cancelled = f.is_cancelled();
-                    unsafe { set_err(err, f) };
-                    if cancelled { -2 } else { -1 }
-                }
-                None => {
-                    unsafe { set_err(err, e) };
-                    -1
-                }
-            }
+            let cancelled = e.is_cancelled();
+            unsafe { set_err(err, e) };
+            if cancelled { -2 } else { -1 }
         }
     }
 }
@@ -3636,60 +2919,25 @@ pub unsafe extern "C" fn db_export_sql(
             return -1;
         }
     };
-    let Some(dialect) = h.dialect else {
+    let Some(dialect) = h.conn.dialect() else {
         unsafe { set_err(err, "this build has no dialect for this database") };
         return -1;
     };
-    // Created before a row is fetched, so an unwritable location is reported
-    // instead of a query being run for a file that was never going to open.
-    let file = match std::fs::File::create(path_str) {
-        Ok(f) => f,
-        Err(e) => {
-            unsafe { set_err(err, e) };
-            return -1;
-        }
-    };
-    let writer = std::io::BufWriter::new(file);
     let c = unsafe { &mut (*cursor).cursor };
-    // The driver's error is kept whole rather than folded into the ArrowError
-    // that stops the writer: `ArrowError` has nowhere to put `cancelled`, and
-    // the difference between "the server refused this" and "you pressed Stop"
-    // is the difference between an error banner and none.
-    let mut failure = None;
-    let mut remaining = row_limit_of(row_limit);
-    let rows = {
-        // One `block_on` per batch, as `db_cursor_next` does — this call owns
-        // the thread for the length of the export, and the front end runs it
-        // off its own.
-        let batches = std::iter::from_fn(|| match runtime().block_on(c.fetch()) {
-            Ok(Some(batch)) => Some(Ok(take_up_to(batch, &mut remaining)?)),
-            Ok(None) => None,
-            Err(e) => {
-                let message = e.to_string();
-                failure = Some(e);
-                Some(Err(arrow::error::ArrowError::ComputeError(message)))
-            }
-        });
-        dbtransfer::export_sql(batches, dialect, table_str.to_string(), writer)
-    };
+    let rows = dbengine::ops::transfer::export_sql(
+        c.as_mut(),
+        Some(dialect),
+        table_str,
+        std::path::Path::new(path_str),
+        row_limit_of(row_limit),
+        &mut |_| true,
+    );
     match rows {
         Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
         Err(e) => {
-            // The partial file goes: it was truncated on create, so there is no
-            // earlier version to preserve, and one that stops mid-result looks
-            // exactly like a complete one to whoever opens it next.
-            let _ = std::fs::remove_file(path_str);
-            match failure {
-                Some(f) => {
-                    let cancelled = f.is_cancelled();
-                    unsafe { set_err(err, f) };
-                    if cancelled { -2 } else { -1 }
-                }
-                None => {
-                    unsafe { set_err(err, e) };
-                    -1
-                }
-            }
+            let cancelled = e.is_cancelled();
+            unsafe { set_err(err, e) };
+            if cancelled { -2 } else { -1 }
         }
     }
 }
@@ -3697,7 +2945,7 @@ pub unsafe extern "C" fn db_export_sql(
 /// Starts moving a cursor's rows into `table` on `target`, one batch per call.
 ///
 /// The dialect comes from the target connection, because the statements are
-/// written for the database they are being sent to — a DuckDB cursor feeding
+/// written for the database they are being sent to — a SQLite cursor feeding
 /// a PostgreSQL target needs PostgreSQL quoting, and the source's dialect is
 /// irrelevant to the INSERTs that reach the server.
 ///
@@ -3735,10 +2983,6 @@ pub unsafe extern "C" fn db_transfer_start(
         }
     };
     let t = unsafe { &*target };
-    let Some(dialect) = t.dialect else {
-        unsafe { set_err(err, "this build has no dialect for this database") };
-        return ptr::null_mut();
-    };
 
     // Taken apart rather than held whole: the cursor and its canceller are used
     // by two entry points that run at the same time, and keeping them in one
@@ -3748,8 +2992,17 @@ pub unsafe extern "C" fn db_transfer_start(
         cursor,
         cancel: source_cancel,
     } = *unsafe { Box::from_raw(cursor) };
-    let moving = dbtransfer::Transfer::new(t.driver.clone(), dialect, table_str);
-    let stopper = moving.stopper(Arc::from(source_cancel));
+    let (moving, stopper) = match dbengine::ops::transfer::transfer_start(
+        &t.conn,
+        &table_str,
+        Arc::from(source_cancel),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            unsafe { set_err(err, e) };
+            return ptr::null_mut();
+        }
+    };
     Box::into_raw(Box::new(DbTransfer {
         cursor,
         transfer: moving,
@@ -3899,7 +3152,7 @@ pub unsafe extern "C" fn db_file_columns_json(
         unsafe { set_err(err, format!("no importer reads {format_str:?} files")) };
         return ptr::null_mut();
     };
-    match dbtransfer::file_columns(std::path::Path::new(path_str), format) {
+    match dbengine::ops::transfer::file_columns(std::path::Path::new(path_str), format) {
         Ok(names) => json_result(&names, err),
         Err(e) => {
             unsafe { set_err(err, e) };
@@ -3966,16 +3219,16 @@ pub unsafe extern "C" fn db_create_table_sql(
         return ptr::null_mut();
     };
     let h = unsafe { &*handle };
-    let Some(dialect) = h.dialect else {
-        unsafe { set_err(err, "this build does not write DDL for this database") };
-        return ptr::null_mut();
-    };
-    let written = dbtransfer::infer_schema(std::path::Path::new(path_str), format)
-        .and_then(|columns| dbddl::create_table(dialect, table_str, &columns))
-        .and_then(|text| {
-            CString::new(text)
-                .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
-        });
+    let written = dbengine::ops::transfer::create_table_sql(
+        &h.conn,
+        format,
+        std::path::Path::new(path_str),
+        table_str,
+    )
+    .and_then(|text| {
+        CString::new(text)
+            .map_err(|e| dbconn::DbError::new(format!("the statement is not text: {e}")))
+    });
     match written {
         Ok(text) => text.into_raw(),
         Err(e) => {
@@ -4038,10 +3291,6 @@ pub unsafe extern "C" fn db_import_start(
         return ptr::null_mut();
     };
     let t = unsafe { &*target };
-    let Some(dialect) = t.dialect else {
-        unsafe { set_err(err, "this build has no dialect for this database") };
-        return ptr::null_mut();
-    };
     let mapping = if mapping.is_null() {
         None
     } else {
@@ -4060,21 +3309,17 @@ pub unsafe extern "C" fn db_import_start(
             }
         }
     };
-    match runtime().block_on(dbtransfer::Import::open(
-        std::path::Path::new(path_str),
+    match runtime().block_on(dbengine::ops::transfer::import_start(
+        &t.conn,
         format,
-        t.driver.clone(),
-        dialect,
-        table_str.to_string(),
+        std::path::Path::new(path_str),
+        table_str,
         mapping,
     )) {
-        Ok(reading) => {
-            let stopper = reading.stopper();
-            Box::into_raw(Box::new(DbImport {
-                import: reading,
-                stopper,
-            }))
-        }
+        Ok((reading, stopper)) => Box::into_raw(Box::new(DbImport {
+            import: reading,
+            stopper,
+        })),
         Err(e) => {
             unsafe { set_err(err, e) };
             ptr::null_mut()

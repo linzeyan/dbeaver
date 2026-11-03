@@ -1,0 +1,82 @@
+import { Button, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ToolFrame } from "sheet.slint";
+
+export struct InfoRow {
+    label: string,
+    value: string,
+}
+
+// Database ▸ Connection Privileges…: who this login is and what it may do. Nothing to edit.
+export global PrivilegesUi {
+    in property <bool> can-open;
+    in property <bool> open;
+    in property <string> title;
+    in property <[InfoRow]> rows;
+    in property <bool> busy;
+    in property <string> failure;
+    in property <string> empty;
+
+    callback show();
+    callback close();
+}
+
+export component PrivilegesSheet inherits ToolFrame {
+    title: PrivilegesUi.title;
+    card-width: 560px;
+    card-height: 380px;
+    close => {
+        PrivilegesUi.close();
+    }
+
+    ListView {
+        vertical-stretch: 1;
+        for row in PrivilegesUi.rows: Rectangle {
+            height: 24px;
+            HorizontalLayout {
+                spacing: Theme.space-m;
+                Text {
+                    width: 180px;
+                    text: row.label;
+                    color: Theme.text-tertiary;
+                    font-size: 12px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: row.value;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if PrivilegesUi.failure != "": Text {
+        text: PrivilegesUi.failure;
+        color: Theme.semantic-danger-text;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    if PrivilegesUi.empty != "": Text {
+        text: PrivilegesUi.empty;
+        color: Theme.text-secondary;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        Button {
+            text: PrivilegesUi.busy ? "Reading…" : "Close";
+            clicked => {
+                PrivilegesUi.close();
+            }
+        }
+    }
+}

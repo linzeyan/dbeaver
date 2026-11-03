@@ -1,27 +1,42 @@
 //! A file's rows arriving in a table.
 //!
-//! One in-memory DuckDB is enough here: what is under test is the reading and
-//! the round trip through the table, and DuckDB is a real database with real
-//! column types. Each test writes its own file, because the suite runs in
+//! One SQLite database, in a file in a temporary directory, is enough here: what
+//! is under test is the reading and the round trip through the table, and
+//! SQLite is a real database. Each test writes its own file, because the suite runs in
 //! parallel and a shared name is a shared file.
 
-use arrow::array::{Array, Int32Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use dbtransfer::{Format, Import, file_columns, import};
-use driver_duckdb::DuckSource;
+use driver_sqlite::SqliteSource;
 use std::path::PathBuf;
 
-async fn database() -> DuckSource {
-    DuckSource::connect(":memory:").await.unwrap()
+/// An empty database file named `name` in `dir`, opened.
+///
+/// The file has to exist first: `SqliteSource::connect` is opened without
+/// `SQLITE_OPEN_CREATE`, so that a mistyped path is an error rather than a new
+/// empty database. A zero-byte file is a valid empty SQLite database.
+async fn open_new(dir: &tempfile::TempDir, name: &str) -> SqliteSource {
+    let path = dir.path().join(name);
+    std::fs::File::create(&path).expect("the temp database file must be creatable");
+    SqliteSource::connect(path.to_str().unwrap()).await.unwrap()
+}
+
+/// The directory is returned so the caller holds it: dropping it deletes the
+/// file while the connection is still open.
+async fn database() -> (tempfile::TempDir, SqliteSource) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_new(&dir, "db.db").await;
+    (dir, db)
 }
 
 /// Runs a statement to completion, which is what executes it.
-async fn run(conn: &DuckSource, statement: &str) {
+async fn run(conn: &SqliteSource, statement: &str) {
     let mut stream = conn.query(statement, 1).await.unwrap();
     while stream.next_batch().await.unwrap().is_some() {}
 }
 
 /// Every `(id, note)` row in `t`, in id order.
-async fn rows_of(conn: &DuckSource) -> Vec<(i32, Option<String>)> {
+async fn rows_of(conn: &SqliteSource) -> Vec<(i64, Option<String>)> {
     let mut stream = conn
         .query("SELECT id, note FROM t ORDER BY id", 1)
         .await
@@ -31,7 +46,7 @@ async fn rows_of(conn: &DuckSource) -> Vec<(i32, Option<String>)> {
         let ids = batch
             .column(0)
             .as_any()
-            .downcast_ref::<Int32Array>()
+            .downcast_ref::<Int64Array>()
             .unwrap();
         let notes = batch
             .column(1)
@@ -46,7 +61,7 @@ async fn rows_of(conn: &DuckSource) -> Vec<(i32, Option<String>)> {
     rows
 }
 
-async fn count(conn: &DuckSource, sql: &str) -> i64 {
+async fn count(conn: &SqliteSource, sql: &str) -> i64 {
     let mut stream = conn.query(sql, 1).await.unwrap();
     let batch = stream
         .next_batch()
@@ -69,17 +84,17 @@ fn file_of(name: &str, body: &str) -> PathBuf {
 }
 
 /// A table with the two columns every test here reads back.
-async fn table(conn: &DuckSource) {
-    run(conn, "CREATE TABLE t (id INTEGER, note VARCHAR)").await;
+async fn table(conn: &SqliteSource) {
+    run(conn, "CREATE TABLE t (id INTEGER, note TEXT)").await;
 }
 
 #[tokio::test]
 async fn a_files_rows_arrive_in_the_table() {
-    let db = database().await;
+    let (_dir, db) = database().await;
     table(&db).await;
     let path = file_of("plain", "id,note\n1,hello\n2,world\n");
 
-    let rows = import(&path, Format::Csv, &db, &dbsql::DUCKDB, "t".to_string())
+    let rows = import(&path, Format::Csv, &db, &dbsql::SQLITE, "t".to_string())
         .await
         .expect("import failed");
 
@@ -92,11 +107,11 @@ async fn a_files_rows_arrive_in_the_table() {
 
 #[tokio::test]
 async fn the_header_names_the_columns_and_is_not_one_of_the_rows() {
-    let db = database().await;
+    let (_dir, db) = database().await;
     table(&db).await;
     let path = file_of("header", "id,note\n1,hello\n");
 
-    let rows = import(&path, Format::Csv, &db, &dbsql::DUCKDB, "t".to_string())
+    let rows = import(&path, Format::Csv, &db, &dbsql::SQLITE, "t".to_string())
         .await
         .expect("import failed");
 
@@ -113,11 +128,11 @@ async fn the_header_names_the_columns_and_is_not_one_of_the_rows() {
 
 #[tokio::test]
 async fn an_empty_field_arrives_as_a_null() {
-    let db = database().await;
+    let (_dir, db) = database().await;
     table(&db).await;
     let path = file_of("null", "id,note\n1,\n2,x\n");
 
-    import(&path, Format::Csv, &db, &dbsql::DUCKDB, "t".to_string())
+    import(&path, Format::Csv, &db, &dbsql::SQLITE, "t".to_string())
         .await
         .expect("import failed");
 
@@ -133,11 +148,11 @@ async fn an_empty_field_arrives_as_a_null() {
 
 #[tokio::test]
 async fn an_apostrophe_survives_the_trip() {
-    let db = database().await;
+    let (_dir, db) = database().await;
     table(&db).await;
     let path = file_of("apostrophe", "id,note\n1,O'Brien\n");
 
-    import(&path, Format::Csv, &db, &dbsql::DUCKDB, "t".to_string())
+    import(&path, Format::Csv, &db, &dbsql::SQLITE, "t".to_string())
         .await
         .expect("import failed");
 
@@ -147,7 +162,7 @@ async fn an_apostrophe_survives_the_trip() {
 
 #[tokio::test]
 async fn a_file_longer_than_one_statement_arrives_whole() {
-    let db = database().await;
+    let (_dir, db) = database().await;
     table(&db).await;
     let mut body = String::from("id,note\n");
     for i in 0..500 {
@@ -155,7 +170,7 @@ async fn a_file_longer_than_one_statement_arrives_whole() {
     }
     let path = file_of("long", &body);
 
-    let rows = import(&path, Format::Csv, &db, &dbsql::DUCKDB, "t".to_string())
+    let rows = import(&path, Format::Csv, &db, &dbsql::SQLITE, "t".to_string())
         .await
         .expect("import failed");
 
@@ -168,7 +183,7 @@ async fn a_file_longer_than_one_statement_arrives_whole() {
 }
 
 /// Exports `source` and imports it back into `t`, and answers (nulls, empties).
-async fn round_trip(db: &DuckSource, format: Format, extension: &str) -> (i64, i64) {
+async fn round_trip(db: &SqliteSource, format: Format, extension: &str) -> (i64, i64) {
     let mut stream = db
         .query("SELECT id, note FROM source ORDER BY id", 1024)
         .await
@@ -182,7 +197,7 @@ async fn round_trip(db: &DuckSource, format: Format, extension: &str) -> (i64, i
     let file = std::fs::File::create(&path).unwrap();
     assert_eq!(dbtransfer::export(batches, format, file).unwrap(), 3);
 
-    let read = import(&path, format, db, &dbsql::DUCKDB, "t".to_string())
+    let read = import(&path, format, db, &dbsql::SQLITE, "t".to_string())
         .await
         .expect("import failed");
     assert_eq!(read, 3, "every row came back");
@@ -195,8 +210,8 @@ async fn round_trip(db: &DuckSource, format: Format, extension: &str) -> (i64, i
 
 /// A NULL, an empty string, and a value — the three cases a round trip can
 /// confuse.
-async fn three_cases(db: &DuckSource) {
-    run(db, "CREATE TABLE source (id INTEGER, note VARCHAR)").await;
+async fn three_cases(db: &SqliteSource) {
+    run(db, "CREATE TABLE source (id INTEGER, note TEXT)").await;
     run(db, "INSERT INTO source VALUES (1, NULL), (2, ''), (3, 'x')").await;
     table(db).await;
 }
@@ -205,7 +220,7 @@ async fn three_cases(db: &DuckSource) {
 async fn json_lines_bring_back_what_they_took_away() {
     // The round trip that keeps its promises. JSON has a null of its own, so
     // the distinction the exporter preserves survives being read back.
-    let db = database().await;
+    let (_dir, db) = database().await;
     three_cases(&db).await;
 
     let (nulls, empties) = round_trip(&db, Format::JsonLines, "jsonl").await;
@@ -215,7 +230,7 @@ async fn json_lines_bring_back_what_they_took_away() {
 
 #[tokio::test]
 async fn parquet_brings_back_what_it_took_away() {
-    let db = database().await;
+    let (_dir, db) = database().await;
     three_cases(&db).await;
 
     let (nulls, empties) = round_trip(&db, Format::Parquet, "parquet").await;
@@ -232,7 +247,7 @@ async fn a_csv_round_trip_keeps_the_empty_string() {
     // thrown away on the way back in, silently. `DelimitedReader` is the fix —
     // reading by hand the way the file is written by hand — and this test is
     // now the proof that the round trip keeps its promise.
-    let db = database().await;
+    let (_dir, db) = database().await;
     three_cases(&db).await;
 
     let (nulls, empties) = round_trip(&db, Format::Csv, "csv").await;
@@ -245,7 +260,7 @@ async fn a_tsv_round_trip_keeps_it_too() {
     // TSV shares the writer, the reader and therefore the promise; only the
     // delimiter differs. Pinned separately because it used to share the CSV
     // defect too, through the same shared path.
-    let db = database().await;
+    let (_dir, db) = database().await;
     three_cases(&db).await;
 
     let (nulls, empties) = round_trip(&db, Format::Tsv, "tsv").await;
@@ -255,12 +270,12 @@ async fn a_tsv_round_trip_keeps_it_too() {
 
 #[tokio::test]
 async fn importing_into_a_table_that_is_not_there_fails() {
-    let db = database().await;
+    let (_dir, db) = database().await;
     let path = file_of("missing", "id,note\n1,hello\n");
 
     // The schema probe is the first thing `import` does, so this fails before a
     // row is read rather than part way through writing one.
-    let error = import(&path, Format::Csv, &db, &dbsql::DUCKDB, "t".to_string())
+    let error = import(&path, Format::Csv, &db, &dbsql::SQLITE, "t".to_string())
         .await
         .expect_err("a missing table must not import");
     assert!(
@@ -278,7 +293,8 @@ async fn importing_into_a_table_that_is_not_there_fails() {
 /// is an ordinary import.
 #[tokio::test]
 async fn a_mapping_says_which_column_goes_where() {
-    let db = std::sync::Arc::new(database().await);
+    let (_dir, db) = database().await;
+    let db = std::sync::Arc::new(db);
     table(&db).await;
     let path = file_of("mapped", "remark,ignored,number\nhello,x,1\nworld,y,2\n");
 
@@ -286,7 +302,7 @@ async fn a_mapping_says_which_column_goes_where() {
         &path,
         Format::Csv,
         db.clone(),
-        &dbsql::DUCKDB,
+        &dbsql::SQLITE,
         "t".to_string(),
         Some(vec![Some("note".to_string()), None, Some("id".to_string())]),
     )
@@ -311,7 +327,8 @@ async fn a_mapping_says_which_column_goes_where() {
 /// this pins.
 #[tokio::test]
 async fn a_skipped_column_is_not_parsed() {
-    let db = std::sync::Arc::new(database().await);
+    let (_dir, db) = database().await;
+    let db = std::sync::Arc::new(db);
     table(&db).await;
     let path = file_of("skipped", "id,junk\n1,not a number at all\n");
 
@@ -319,7 +336,7 @@ async fn a_skipped_column_is_not_parsed() {
         &path,
         Format::Csv,
         db.clone(),
-        &dbsql::DUCKDB,
+        &dbsql::SQLITE,
         "t".to_string(),
         Some(vec![Some("id".to_string()), None]),
     )
@@ -335,7 +352,8 @@ async fn a_skipped_column_is_not_parsed() {
 /// moves, and the message says which name.
 #[tokio::test]
 async fn a_mapping_onto_a_column_that_is_not_there_is_refused() {
-    let db = std::sync::Arc::new(database().await);
+    let (_dir, db) = database().await;
+    let db = std::sync::Arc::new(db);
     table(&db).await;
     let path = file_of("nocolumn", "a,b\n1,2\n");
 
@@ -343,7 +361,7 @@ async fn a_mapping_onto_a_column_that_is_not_there_is_refused() {
         &path,
         Format::Csv,
         db.clone(),
-        &dbsql::DUCKDB,
+        &dbsql::SQLITE,
         "t".to_string(),
         Some(vec![Some("id".to_string()), Some("nowhere".to_string())]),
     )
@@ -363,7 +381,8 @@ async fn a_mapping_onto_a_column_that_is_not_there_is_refused() {
 /// window has said it is importing.
 #[tokio::test]
 async fn a_mapping_that_keeps_nothing_is_refused() {
-    let db = std::sync::Arc::new(database().await);
+    let (_dir, db) = database().await;
+    let db = std::sync::Arc::new(db);
     table(&db).await;
     let path = file_of("nothing", "a,b\n1,2\n");
 
@@ -371,7 +390,7 @@ async fn a_mapping_that_keeps_nothing_is_refused() {
         &path,
         Format::Csv,
         db.clone(),
-        &dbsql::DUCKDB,
+        &dbsql::SQLITE,
         "t".to_string(),
         Some(vec![None, None]),
     )

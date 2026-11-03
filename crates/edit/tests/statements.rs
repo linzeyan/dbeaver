@@ -293,17 +293,6 @@ async fn a_row_of_nothing_takes_each_database_at_its_own_word() {
     // Backticks because `lines` is one of MySQL's own keywords, which is the
     // same quoting every other statement in this file gets there.
     assert_eq!(mysql, ["INSERT INTO public.`lines` () VALUES ()"]);
-
-    // Named rather than approximated. A database with no way to say this gets a
-    // refusal carrying both halves of the reason — which table, and which
-    // database — because a statement invented here would fail at the server
-    // with a syntax error that points at nothing the user did.
-    let why = dbedit::statements(&Fake, &dbsql::CLICKHOUSE, &edits)
-        .await
-        .expect_err("clickhouse has no spelling for a row of defaults")
-        .to_string();
-    assert!(why.contains("public.lines"), "{why}");
-    assert!(why.contains("clickhouse"), "{why}");
 }
 
 #[tokio::test]
@@ -632,22 +621,6 @@ async fn a_like_filter_matches_the_characters_that_were_typed() {
     );
 }
 
-/// A database with no `ESCAPE` clause is refused by name rather than handed a
-/// pattern whose wildcards it will read.
-#[tokio::test]
-async fn a_dialect_without_an_escape_clause_gets_no_like_filter() {
-    let filter: dbedit::RowFilter = serde_json::from_str(
-        r#"{"schema":"public","relation":"lines","rules":[
-            {"column":"sku","op":"contains","value":"a"}]}"#,
-    )
-    .unwrap();
-    let why = dbedit::filter_clause(&Fake, &dbsql::CLICKHOUSE, &filter)
-        .await
-        .expect_err("a LIKE this build cannot escape is not a filter")
-        .to_string();
-    assert!(why.contains("ESCAPE"), "{why}");
-}
-
 /// An operator added since the cell menu, with nothing to compare against, is a
 /// row still being typed and is refused.
 ///
@@ -798,17 +771,6 @@ async fn a_column_is_offered_what_its_type_can_answer() {
     // writes available on the column they write it about.
     assert!(columns["shipped_at"].contains(&"between".to_string()));
     assert!(!columns["shipped_at"].contains(&"contains".to_string()));
-}
-
-/// A database that cannot be told how to escape a wildcard is not offered the
-/// operators that need one, even on a text column.
-#[tokio::test]
-async fn a_dialect_with_no_escape_clause_is_offered_no_like_operators() {
-    let columns = offered(&dbsql::CLICKHOUSE).await;
-    assert!(!columns["sku"].contains(&"contains".to_string()));
-    // The orderings are untouched: it is the escape clause that is missing, not
-    // the column's order.
-    assert!(columns["sku"].contains(&"between".to_string()));
 }
 
 /// Everything a column is offered can actually be written against it.

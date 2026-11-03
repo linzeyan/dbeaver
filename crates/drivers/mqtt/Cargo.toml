@@ -1,0 +1,23 @@
+[package]
+name = "driver-mqtt"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dbconn = { path = "../../conn" }
+dbstream = { path = "../../stream" }
+# `use-rustls-no-provider`, not the default `use-rustls`: the default turns on
+# tokio-rustls/default, which can pull aws-lc. The ClientConfig is built here
+# with the ring provider, as crates/drivers/postgres/src/tls.rs does.
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+percent-encoding = "2"
+url.workspace = true
+webpki-roots = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

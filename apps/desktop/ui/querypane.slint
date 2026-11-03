@@ -1,0 +1,408 @@
+import { Button, LineEdit, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { GridArea } from "contentpane.slint";
+import { QueryUi, BufferItem, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
+import { SqlEditor } from "editor.slint";
+import { HistoryPanel } from "history-panel.slint";
+
+component BufferTab {
+    in property <BufferItem> item;
+
+    min-width: 96px;
+    max-width: 200px;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        background: root.item.active ? Theme.surface-canvas : (area.has-hover ? Theme.surface-overlay : Theme.surface-raised);
+
+        Rectangle {
+            y: parent.height - 2px;
+            height: 2px;
+            background: root.item.active ? Theme.accent-selection : transparent;
+        }
+
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            background: Theme.border-hairline;
+        }
+
+        // Underneath the name field, which therefore still gets its own clicks.
+        area := TouchArea {
+            clicked => {
+                QueryUi.activate-buffer(root.item.id);
+            }
+            double-clicked => {
+                QueryUi.renaming-id = root.item.id;
+            }
+            accessible-role: tab;
+            accessible-label: root.item.name;
+            accessible-checkable: true;
+            accessible-checked: root.item.active;
+            accessible-action-default => {
+                QueryUi.activate-buffer(root.item.id);
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-xs;
+            spacing: Theme.space-xs;
+
+            if QueryUi.renaming-id != root.item.id: Text {
+                text: root.item.name;
+                color: root.item.active ? Theme.text-primary : Theme.text-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            // Return commits, Escape cancels. A blank name is refused and the field stays.
+            if QueryUi.renaming-id == root.item.id: LineEdit {
+                horizontal-stretch: 1;
+                font-size: 12px;
+                text: root.item.name;
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted(text) => {
+                    if QueryUi.rename-commit(root.item.id, text) {
+                        QueryUi.renaming-id = -1;
+                    }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        QueryUi.renaming-id = -1;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            if QueryUi.can-close-buffer && QueryUi.renaming-id != root.item.id: close-area := TouchArea {
+                width: 18px;
+                clicked => {
+                    QueryUi.close-buffer(root.item.id);
+                }
+                accessible-role: button;
+                accessible-label: "Close " + root.item.name;
+                accessible-action-default => {
+                    QueryUi.close-buffer(root.item.id);
+                }
+
+                Rectangle {
+                    background: close-area.has-hover ? Theme.surface-overlay : transparent;
+                    border-radius: 4px;
+                    Text {
+                        text: "×";
+                        color: Theme.text-secondary;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component OutcomeLine {
+    in property <OutcomeRow> line;
+
+    height: 22px;
+
+    Rectangle {
+        background: root.line.selected ? Theme.surface-overlay : (area.has-hover ? Theme.surface-raised : transparent);
+
+        area := TouchArea {
+            clicked => {
+                QueryUi.outcome-selected(root.line.index);
+            }
+            accessible-role: button;
+            accessible-label: "Statement " + (root.line.index + 1) + ": " + root.line.result;
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            spacing: Theme.space-m;
+
+            Text {
+                width: 24px;
+                text: "" + (root.line.index + 1);
+                color: Theme.text-tertiary;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.line.text;
+                color: Theme.text-primary;
+                font-size: 11px;
+                font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                width: 220px;
+                text: root.line.result;
+                color: root.line.failed ? Theme.semantic-danger-text : Theme.text-secondary;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                width: 64px;
+                text: root.line.millis;
+                color: Theme.text-tertiary;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+// The plan as an indented tree.
+component PlanView inherits Rectangle {
+    background: Theme.surface-canvas;
+    ListView {
+        for step in QueryUi.plan-rows: Rectangle {
+            height: step.detail != "" || step.figures != "" ? 38px : 22px;
+            VerticalLayout {
+                padding-left: Theme.space-m + step.indent * 16px;
+                padding-right: Theme.space-m;
+                alignment: center;
+                Text {
+                    text: (step.indent > 0 ? "└ " : "") + step.label;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+                    overflow: elide;
+                }
+
+                if step.figures != "": Text {
+                    text: step.figures;
+                    color: Theme.accent-execute;
+                    font-size: 10px;
+                    overflow: elide;
+                }
+
+                if step.detail != "": Text {
+                    text: step.detail;
+                    color: Theme.text-tertiary;
+                    font-size: 10px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+// The Query view: buffer strip, toolbar, editor, outcome list, results.
+export component QueryPane {
+    // Rust asks for a caret by bumping `QueryUi.select-serial`.
+    private property <int> select-serial: QueryUi.select-serial;
+    changed select-serial => {
+        editor.set-selection-offsets(QueryUi.select-anchor, QueryUi.select-focus);
+        editor.focus-editor();
+    }
+
+    VerticalLayout {
+        // Buffer strip.
+        Rectangle {
+            height: 28px;
+            background: Theme.surface-raised;
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border-hairline;
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                for item in QueryUi.buffers: BufferTab {
+                    item: item;
+                }
+
+                add-area := TouchArea {
+                    width: 28px;
+                    clicked => {
+                        QueryUi.new-buffer();
+                    }
+                    accessible-role: button;
+                    accessible-label: "New query tab";
+                    accessible-action-default => {
+                        QueryUi.new-buffer();
+                    }
+
+                    Rectangle {
+                        background: add-area.has-hover ? Theme.surface-overlay : transparent;
+                        Text {
+                            text: "+";
+                            color: Theme.text-secondary;
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Toolbar: Run and Stop share one slot.
+        HorizontalLayout {
+            padding: Theme.space-s;
+            spacing: Theme.space-s;
+            Button {
+                width: 76px;
+                text: QueryUi.running ? "Stop" : "Run";
+                primary: !QueryUi.running;
+                enabled: QueryUi.running || QueryUi.can-run;
+                accessible-label: QueryUi.running ? "Stop" : "Run";
+                clicked => {
+                    if QueryUi.running {
+                        QueryUi.stop();
+                    } else {
+                        QueryUi.run();
+                    }
+                }
+            }
+
+            Button {
+                text: "Run Script";
+                enabled: QueryUi.can-run;
+                accessible-label: "Run Script";
+                clicked => {
+                    QueryUi.run-script();
+                }
+            }
+
+            Button {
+                text: "Format";
+                enabled: QueryUi.can-run && QueryUi.can-format;
+                accessible-label: "Format";
+                clicked => {
+                    QueryUi.format();
+                }
+            }
+
+            Button {
+                text: "Explain";
+                enabled: QueryUi.can-run && QueryUi.can-explain && !QueryUi.running;
+                accessible-label: "Explain";
+                clicked => {
+                    QueryUi.explain();
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            Button {
+                text: "History";
+                accessible-label: "History and Favorites";
+                clicked => {
+                    QueryUi.history-open = !QueryUi.history-open;
+                    QueryUi.panel-toggled();
+                }
+            }
+
+            if QueryUi.has-plan: Button {
+                text: QueryUi.showing-plan ? "Show Result" : "Show Plan";
+                clicked => {
+                    QueryUi.showing-plan = !QueryUi.showing-plan;
+                }
+            }
+        }
+
+        editor := SqlEditor {
+            vertical-stretch: 1;
+            min-height: 96px;
+            font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+            text <=> QueryUi.editor-text;
+            edited(text) => {
+                QueryUi.text-edited(text);
+                QueryUi.typed();
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        // Run Script: one line per statement.
+        if QueryUi.outcomes.length > 0: Rectangle {
+            height: min(QueryUi.outcomes.length * 22px, 132px) + 1px;
+            background: Theme.surface-canvas;
+
+            ListView {
+                width: parent.width;
+                height: parent.height - 1px;
+                for entry in QueryUi.outcomes: OutcomeLine {
+                    line: entry;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border-hairline;
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 2;
+            min-height: 80px;
+
+            if QueryUi.showing-plan && QueryUi.has-plan: PlanView {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if !(QueryUi.showing-plan && QueryUi.has-plan) && QueryUi.has-result: GridArea {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if !(QueryUi.showing-plan && QueryUi.has-plan) && !QueryUi.has-result && QueryUi.message != "": Text {
+                text: QueryUi.message;
+                color: QueryUi.message-is-error ? Theme.semantic-danger-text : Theme.text-data-faint;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+        }
+
+        if QueryUi.history-open: HistoryPanel {
+            height: 190px;
+        }
+
+        if QueryUi.footer != "": Rectangle {
+            height: 22px;
+            background: Theme.surface-raised;
+
+            Text {
+                x: Theme.space-m;
+                width: parent.width - 2 * Theme.space-m;
+                text: QueryUi.footer;
+                color: QueryUi.footer-is-error ? Theme.semantic-danger-text : Theme.text-secondary;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: text;
+            }
+        }
+    }
+}

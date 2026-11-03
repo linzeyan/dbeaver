@@ -4,12 +4,13 @@ import Foundation
 /// Executable checks for the Arrow reader's walk into `children`, run by
 /// `--verify-nested`.
 ///
-/// Three drivers hand the server's own Arrow schema across the FFI with no type
-/// table in between — Flight SQL, BigQuery and Databricks each decode an IPC
-/// stream and keep what it describes — so a `LIST`, a `STRUCT` or a `MAP` from
-/// any of them arrives with its values in children rather than in the column's
-/// own buffers. Until this reader followed them, every cell of such a column drew
-/// its Arrow format string: `<+l>`, which is neither a value nor a null.
+/// A driver that hands a server's own Arrow schema across the FFI with no type
+/// table in between delivers a `LIST`, a `STRUCT` or a `MAP` with its values in
+/// children rather than in the column's own buffers. Until this reader followed
+/// them, every cell of such a column drew its Arrow format string: `<+l>`, which
+/// is neither a value nor a null. No driver in this build does that today — they
+/// all flatten nesting to text first — so these checks run on hand-built
+/// fixtures only.
 ///
 /// The fixtures are built here as the C data interface lays them out, pointer by
 /// pointer, rather than read off a server. That is the point of them. What this
@@ -63,7 +64,8 @@ enum NestedValueChecks {
 
     // MARK: - The four shapes that have been seen to arrive
 
-    /// `SELECT [1, 2, 3]` over Flight SQL, which is `list<l: int32>` on the wire.
+    /// `SELECT [1, 2, 3]` as a server would send it, which is `list<l: int32>` on
+    /// the wire.
     ///
     /// The second assertion is the whole case: before this, the cell held the
     /// characters `<+l>` — the format string itself, in every row, for a column
@@ -81,7 +83,7 @@ enum NestedValueChecks {
         release(table, arena)
     }
 
-    /// `struct<qty: int32, unit: string>`, the shape a DuckDB `STRUCT` takes.
+    /// `struct<qty: int32, unit: string>`, the shape a struct column takes.
     ///
     /// A struct's children are one array each, indexed by the row — not by the
     /// field — so a reader that walked them the way it walks a list would answer
@@ -115,7 +117,7 @@ enum NestedValueChecks {
         release(table, arena)
     }
 
-    /// `fixed_size_list<: string>[2]`, a DuckDB `VARCHAR[2]`.
+    /// `fixed_size_list<: string>[2]`, a two-element string array.
     ///
     /// The one shape with no offsets buffer: the width is in the format string
     /// and row *i* owns elements `i * N ..< (i + 1) * N`. A reader that took the
@@ -500,10 +502,10 @@ enum NestedValueChecks {
 
     /// The strip names a nested column in Arrow's words.
     ///
-    /// Arrow's rather than SQL's, for the reason the scalar labels give: DuckDB
-    /// spells this `STRUCT(qty INTEGER, unit VARCHAR)` and ClickHouse spells it
-    /// `Tuple(qty Int32, unit String)`, and a column arriving over Flight SQL has
-    /// no catalogue entry to borrow either from.
+    /// Arrow's rather than SQL's, for the reason the scalar labels give: one engine
+    /// spells this `STRUCT(qty INTEGER, unit VARCHAR)` and another spells it
+    /// `Tuple(qty Int32, unit String)`, and a column arriving with its
+    /// server's own Arrow schema has no catalogue entry to borrow either from.
     @MainActor private static func checkTheLabelIsArrowsSpellingOfTheColumn() {
         let arena = Arena()
         let table = structs(arena)
@@ -518,9 +520,10 @@ enum NestedValueChecks {
     ///
     /// The hazard is the one `.binary` already records: what is on screen is this
     /// reader's JSON of buffers that have no text form, so a box seeded from it
-    /// would offer to write a rendering into a `STRUCT`. Flight SQL carries a
-    /// dialect, which is what `edits_rows` asks for, so its tables are editable —
-    /// this is a refusal somebody can reach rather than a precaution.
+    /// would offer to write a rendering into a `STRUCT`. A driver that passes a
+    /// server's schema across and carries a dialect is editable under
+    /// `edits_rows`, so this is a refusal somebody can reach rather than a
+    /// precaution.
     @MainActor private static func checkANestedColumnIsNotOfferedToTheEditor() {
         let arena = Arena()
         let table = structs(arena)

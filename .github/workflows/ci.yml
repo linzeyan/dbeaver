@@ -11,7 +11,7 @@
 #
 # Three layers, each one deciding whether the next is worth paying for:
 # `changes` says which jobs this push needs at all, `core` compiles and checks
-# the workspace on one runner, and only then do ten container jobs and a macOS
+# the workspace on one runner, and only then do six container jobs and a macOS
 # runner start. Before that ordering existed, a clippy warning cost a full run —
 # thirteen runners, a dozen containers, about 270 runner-minutes, and the macOS
 # ones billed at ten times the rest — to discover something the first five
@@ -19,10 +19,10 @@
 #
 # `core` compiles for all of them. It hands the container jobs a nextest archive
 # and a prebuilt readiness probe, and those jobs then run tests without a
-# compiler: nothing under `crates/` is built eleven times any more. What that
+# compiler: nothing under `crates/` is built once per container job any more. What that
 # was costing is not an estimate — every integration job spent about twenty
 # minutes compiling before it reached its first test, and Redis, whose container
-# is ready in a second, took the same twenty-one minutes as Cassandra.
+# is ready in a second, still spent twenty-one minutes compiling.
 name: CI
 
 on:
@@ -128,20 +128,22 @@ jobs:
               # TiDB and StarRocks ride along for the same reason: one driver.
               {"name": "MySQL", "up": "db-up-mysql db-up-tidb db-up-starrocks",
                "test": "test-mysql", "driver": "mysql"},
+              {"name": "Elasticsearch", "up": "db-up-elastic",
+               "test": "test-elastic", "driver": "elasticsearch"},
+              {"name": "etcd", "up": "db-up-etcd",
+               "test": "test-etcd", "driver": "etcd"},
               {"name": "SQL Server", "up": "db-up-mssql",
                "test": "test-mssql", "driver": "mssql"},
-              {"name": "ClickHouse", "up": "db-up-clickhouse",
-               "test": "test-clickhouse", "driver": "clickhouse"},
               {"name": "MongoDB", "up": "db-up-mongo",
                "test": "test-mongodb", "driver": "mongodb"},
               {"name": "Redis", "up": "db-up-redis",
                "test": "test-redis", "driver": "redis"},
-              {"name": "Cassandra", "up": "db-up-cassandra",
-               "test": "test-cassandra", "driver": "cassandra"},
-              {"name": "Trino", "up": "db-up-trino",
-               "test": "test-trino", "driver": "trino"},
-              {"name": "Arrow Flight SQL", "up": "db-up-flightsql",
-               "test": "test-flightsql", "driver": "flightsql"},
+              {"name": "MQTT", "up": "db-up-mqtt",
+               "test": "test-mqtt", "driver": "mqtt"},
+              {"name": "Kafka", "up": "db-up-kafka",
+               "test": "test-kafka", "driver": "kafka"},
+              {"name": "NATS", "up": "db-up-nats",
+               "test": "test-nats", "driver": "nats"},
               # Not a database family: an SSH bastion, and the PostgreSQL above
               # it reached through one. `test-tunnel` declares both containers
               # itself, and they are named here anyway so this row reads like the
@@ -212,7 +214,9 @@ jobs:
           # integration jobs lean on that: they are gated on `core` having
           # passed, which would silently never happen if these two could
           # disagree.
-          core = rebuild or any(f.startswith("crates/") for f in files)
+          core = rebuild or any(
+              f.startswith("crates/") or f.startswith("apps/desktop/") for f in files
+          )
           # `.swift-format` asks for the macOS job alone: it is the one file in
           # the tree that decides whether `make fmt-check` passes and means
           # nothing to any of the Rust jobs.
@@ -273,6 +277,14 @@ jobs:
       # the macOS job.
       - name: Format (Rust)
         run: cargo fmt --all -- --check
+
+      # The Slint desktop app (`apps/desktop`) is a workspace member, so clippy
+      # compiles it here. Slint's winit backend wants the X11 development
+      # packages (the first four are the ones its docs list) and fontconfig for
+      # font discovery. Unverified until the next push: this was written without
+      # being able to run CI.
+      - name: Slint system libraries
+        run: sudo apt-get update && sudo apt-get install -y libx11-xcb-dev libxcursor-dev libxkbcommon-x11-dev libx11-dev libfontconfig1-dev
 
       - name: Lint
         run: make lint
@@ -337,7 +349,7 @@ jobs:
     if: needs.changes.outputs.servers != '[]'
     strategy:
       # These jobs are a partition of one suite, not attempts at the same thing.
-      # Cancelling the rest because MySQL failed would hide whatever ClickHouse
+      # Cancelling the rest because MySQL failed would hide whatever SQL Server
       # was about to say.
       fail-fast: false
       matrix:
@@ -476,10 +488,8 @@ jobs:
   # argument-contract half needs no database and is written to run under plain
   # `cargo test`; its live half is `#[ignore]`, so no container is implied.
   #
-  # Second, this is the first time anything here *links*. DuckDB is C++ compiled
-  # into the staticlib, which is why the macOS package carries an explicit
-  # `.linkedLibrary("c++")`; whatever the MSVC equivalent of that turns out to
-  # be, a test binary is what finds it.
+  # Second, this is the first time anything here *links*: a test binary is what
+  # finds any system library the staticlib needs on MSVC.
   #
   # Third, `cargo test` rather than nextest, because `cargo test --workspace` is
   # exactly what `make test` runs on the Linux side: the two jobs should differ
@@ -582,7 +592,7 @@ jobs:
       #
       # `apps/windows/ffi-check` asks that question with no UI framework in the
       # way, so a red run here is about the core rather than about XAML. It links
-      # the staticlib and then uses it: DuckDB in memory, one query, and the
+      # the staticlib and then uses it: SQLite in a temporary file, one query, and the
       # batch read back through the Arrow C Data Interface with its values
       # checked against what the SQL fixed. That second half is there because
       # `dbffi.h` is written by hand and nothing else compares it against the
@@ -596,8 +606,8 @@ jobs:
       # bearing. rustc finds the MSVC linker on its own; putting MSVC on PATH
       # does not help it and actively breaks it, because under `shell: bash` Git
       # ships a coreutils `link` in `/usr/bin` that wins the lookup. A cargo
-      # build after this step dies inside `libduckdb-sys` with `/usr/bin/link:
-      # extra operand`, which reads like a DuckDB problem and is a PATH problem.
+      # build after this step dies inside a build script with `/usr/bin/link:
+      # extra operand`, which reads like a crate problem and is a PATH problem.
       # Only `cl` needs what this sets up.
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Use the core from C++, and draw with it

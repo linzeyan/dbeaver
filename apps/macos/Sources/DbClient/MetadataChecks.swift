@@ -187,8 +187,8 @@ enum MetadataChecks {
             both?.changesDatabases, true,
             "and a create and a drop for a whole database, which is a separate question")
 
-        // Cassandra's answer, which is the one `cancel_stops_the_statement`
-        // exists to carry — and Redis's for the field beside it.
+        // A driver that cannot stop a statement, which is what
+        // `cancel_stops_the_statement` exists to carry — and Redis's for the field beside it.
         let neither: Capabilities? = decode(
             #"""
             {"transactional":false,"cancel_stops_the_statement":false,"switches_database":false,

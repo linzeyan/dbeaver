@@ -342,7 +342,7 @@ async fn table_schema(
     Ok(stream.schema())
 }
 
-type Batches = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>>>;
+type Batches = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>> + Send>;
 
 fn reader(file: File, format: Format, schema: SchemaRef) -> DbResult<Batches> {
     let batches: Batches = match format {

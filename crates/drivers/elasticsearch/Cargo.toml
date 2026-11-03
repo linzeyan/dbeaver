@@ -1,0 +1,21 @@
+[package]
+name = "driver-elasticsearch"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+dbconn = { path = "../../conn" }
+dbhttp = { path = "../../http" }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+serde_json = "1"
+http = "1"
+url.workspace = true
+
+[dev-dependencies]
+dbhttp = { path = "../../http" }
+url.workspace = true
+tokio = { workspace = true, features = ["full"] }

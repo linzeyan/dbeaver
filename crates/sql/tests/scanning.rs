@@ -9,7 +9,7 @@
 //! differently, and reading it the other database's way leaves the scanner one
 //! quote out of step for the rest of the buffer.
 
-use dbsql::{CLICKHOUSE, DUCKDB, Dialect, MSSQL, MYSQL, Origin, POSTGRES, SQLITE, TokenKind};
+use dbsql::{Dialect, MSSQL, MYSQL, Origin, POSTGRES, SQLITE, TokenKind};
 
 /// The statements `script` splits into, as text.
 fn split(script: &str, dialect: &Dialect) -> Vec<String> {
@@ -294,7 +294,6 @@ fn a_backslash_escapes_a_quote_where_the_database_says_it_does() {
     // a backslash, so what follows is outside it.
     assert_eq!(split(r"SELECT 'a\'; SELECT 2", &MYSQL).len(), 1);
     assert_eq!(split(r"SELECT 'a\'; SELECT 2", &POSTGRES).len(), 2);
-    assert_eq!(split(r"SELECT 'a\'; SELECT 2", &CLICKHOUSE).len(), 1);
 }
 
 #[test]
@@ -320,23 +319,20 @@ fn a_dollar_body_is_a_string_only_where_the_database_has_them() {
     // real boundaries.
     assert_eq!(split("SELECT $$ a; b $$", &POSTGRES).len(), 1);
     assert_eq!(split("SELECT $$ a; b $$", &MYSQL).len(), 2);
-    assert_eq!(split("SELECT $$ a; b $$", &DUCKDB).len(), 1);
 }
 
 #[test]
 fn each_database_paints_the_words_that_are_its_own() {
-    // Eight words is DuckDB's whole delta from PostgreSQL's vocabulary, and
-    // this is one of them.
-    assert!(painted("SELECT * FROM t QUALIFY x", &DUCKDB).contains(&"Keyword:QUALIFY".to_string()));
+    // `QUALIFY` is in MySQL's list and not in PostgreSQL's.
+    assert!(painted("SELECT * FROM t QUALIFY x", &MYSQL).contains(&"Keyword:QUALIFY".to_string()));
     assert!(
         !painted("SELECT * FROM t QUALIFY x", &POSTGRES).contains(&"Keyword:QUALIFY".to_string())
     );
 
-    assert!(painted("SELECT a PREWHERE b", &CLICKHOUSE).contains(&"Keyword:PREWHERE".to_string()));
     assert!(painted("SELECT TOP 10 a", &MSSQL).contains(&"Keyword:TOP".to_string()));
     assert!(painted("SELECT a FROM t LIMIT 1", &MYSQL).contains(&"Keyword:LIMIT".to_string()));
 
-    // And the common vocabulary is common: SELECT is a keyword in all six.
+    // And the common vocabulary is common: SELECT is a keyword in all four.
     for dialect in dbsql::ALL {
         assert!(
             painted("SELECT 1", dialect).contains(&"Keyword:SELECT".to_string()),
@@ -363,11 +359,6 @@ fn a_placeholder_is_not_painted_as_a_name() {
     assert_eq!(
         painted("SELECT :x", &SQLITE),
         ["Keyword:SELECT", "Parameter::x"]
-    );
-    // `::` is a cast, not a placeholder, in the dialects that have both.
-    assert_eq!(
-        painted("SELECT x::int", &DUCKDB),
-        ["Keyword:SELECT", "Keyword:int"]
     );
 }
 

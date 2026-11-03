@@ -1,0 +1,129 @@
+import { Button, ListView, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ToolFrame } from "sheet.slint";
+
+export struct VarRow {
+    name: string,
+    value: string,
+    scope: string,
+}
+
+// Database ▸ Server Variables…: what the server is running with, read-only.
+export global VariablesUi {
+    in property <bool> can-open;
+    in property <bool> open;
+    in property <string> title;
+    in property <[VarRow]> rows;
+    in property <string> count;
+    in property <bool> busy;
+    in property <string> failure;
+
+    callback show();
+    callback filter-edited(string);
+    callback close();
+}
+
+export component VariablesSheet inherits ToolFrame {
+    title: VariablesUi.title;
+    close => {
+        VariablesUi.close();
+    }
+
+    LineEdit {
+        placeholder-text: "Filter by name or value";
+        accessible-label: "Filter variables";
+        init => {
+            self.focus();
+        }
+        edited(t) => {
+            VariablesUi.filter-edited(t);
+        }
+    }
+
+    HorizontalLayout {
+        height: 20px;
+        padding-left: Theme.space-s;
+        spacing: Theme.space-s;
+        Text {
+            width: 240px;
+            text: "Name";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: "Value";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+        }
+
+        Text {
+            width: 64px;
+            text: "Scope";
+            color: Theme.text-tertiary;
+            font-size: 11px;
+        }
+    }
+
+    ListView {
+        vertical-stretch: 1;
+        for row in VariablesUi.rows: Rectangle {
+            height: 22px;
+            HorizontalLayout {
+                padding-left: Theme.space-s;
+                spacing: Theme.space-s;
+                Text {
+                    width: 240px;
+                    text: row.name;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: row.value;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    width: 64px;
+                    text: row.scope;
+                    color: Theme.text-tertiary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if VariablesUi.failure != "": Text {
+        text: VariablesUi.failure;
+        color: Theme.semantic-danger-text;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        Text {
+            horizontal-stretch: 1;
+            text: VariablesUi.busy ? "Reading…" : VariablesUi.count;
+            color: Theme.text-tertiary;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        Button {
+            text: "Close";
+            clicked => {
+                VariablesUi.close();
+            }
+        }
+    }
+}

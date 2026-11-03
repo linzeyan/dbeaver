@@ -22,7 +22,7 @@ enum KeepAliveChecks {
     static func run() -> Bool {
         failures = 0
         defer { ScratchDefaults.release() }
-        checkTheOfferFollowsTheWireOrRestSplit()
+        checkTheOfferFollowsTheWireFamilies()
         checkAnEntrySaysNothingUntilSomebodyTypesAnInterval()
         checkTheSettingsDefaultFillsInWhenTheFormSaysNothing()
         checkATypedIntervalOutranksTheSettingsDefault()
@@ -45,34 +45,38 @@ enum KeepAliveChecks {
 
     /// The form offers keep-alive exactly to the wire families.
     ///
-    /// Spelled out driver by driver rather than as a count, because the split is
+    /// Spelled out driver by driver rather than as a count, because the list is
     /// the decision: a wire connection is an idle socket somebody's middlebox
-    /// will drop, and a REST connection is a billed API with no socket to lose.
-    /// The list lives in Swift (see `DriverInfo.supportsKeepAlive`), which is
-    /// exactly how it can drift from `docs/drivers.md` — and this check is the
-    /// tripwire for a new scheme arriving in the core without a decision here.
-    private static func checkTheOfferFollowsTheWireOrRestSplit() {
+    /// will drop. The list lives in Swift (see `DriverInfo.supportsKeepAlive`),
+    /// which is exactly how it can drift from `docs/drivers.md` — and this check
+    /// is the tripwire for a new scheme arriving in the core without a decision
+    /// here.
+    private static func checkTheOfferFollowsTheWireFamilies() {
         let wire = [
-            "postgres", "mysql", "sqlserver", "sqlite", "clickhouse", "duckdb",
-            "mongodb", "cassandra", "redis"
+            "postgres", "mysql", "singlestore", "sqlserver", "sqlite", "mongodb", "redis"
         ]
-        let rest = ["trino", "flightsql", "snowflake", "databricks", "bigquery", "athena"]
+        // Decided against: each request is its own HTTP exchange, so there is no
+        // idle socket for a middlebox to drop.
+        // etcd is reached through its HTTP gateway, the same arrangement.
+        // MQTT is a message broker that runs its own keepalive (PINGREQ) inside the protocol.
+        // Kafka (sessions) and NATS (PING/PONG) do the same.
+        let notWire = ["elasticsearch", "etcd", "mqtt", "kafka", "nats"]
         for scheme in wire {
             expect(
                 DriverCatalog.named(scheme)?.supportsKeepAlive, true,
                 "\(scheme) is a wire protocol and is offered keep-alive")
         }
-        for scheme in rest {
+        for scheme in notWire {
             expect(
                 DriverCatalog.named(scheme)?.supportsKeepAlive, false,
-                "\(scheme) answers over REST, where a ping costs money, and is not")
+                "\(scheme) has no idle connection and is not offered keep-alive")
         }
-        // The tripwire itself: every driver the core reports has been sorted
-        // into one of the two lists above, so a new one fails here rather than
-        // quietly getting whichever answer the default hands out.
+        // The tripwire itself: every driver the core reports has been decided in
+        // one of the lists above, so a new one fails here rather than quietly
+        // getting whichever answer the default hands out.
         expect(
-            Set(DriverCatalog.all.map(\.scheme)), Set(wire + rest),
-            "every driver in the catalog has been decided one way or the other")
+            Set(DriverCatalog.all.map(\.scheme)), Set(wire + notWire),
+            "every driver in the catalog has been decided")
     }
 
     // MARK: - What the entry on disk means

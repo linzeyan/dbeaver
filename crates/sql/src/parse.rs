@@ -15,8 +15,8 @@
 //! walks past, which is what makes broken input cost nothing.
 //!
 //! The dialect reaches this only through the token stream. There is no branch
-//! on which database is being read, which is the point: `QUALIFY` is a keyword
-//! in DuckDB and a column name in PostgreSQL, and that difference is already
+//! on which database is being read, which is the point: `PRAGMA` is a keyword
+//! in SQLite and a column name in PostgreSQL, and that difference is already
 //! settled by the time a token gets here.
 
 use crate::dialect::Dialect;
@@ -349,7 +349,7 @@ impl Walk<'_> {
         let mut name = self.name(first);
         self.at += 1;
 
-        // Two levels are taken and no more. DuckDB and SQL Server have three,
+        // Two levels are taken and no more. SQL Server has three,
         // and the catalog level is dropped rather than mistaken for a schema:
         // a wrong schema sends completion to look somewhere that exists and is
         // not where the table is, which is worse than looking in the default.

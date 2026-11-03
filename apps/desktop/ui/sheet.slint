@@ -1,0 +1,551 @@
+import { Button, LineEdit, ComboBox, ListView, TextEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One column row of the New Table form.
+export struct DdlColumn {
+    name: string,
+    kind: int,
+    precision: string,
+    scale: string,
+    nullable: bool,
+    default-text: string,
+    primary-key: bool,
+}
+
+// What the open DDL sheet shows. Rust owns the input, the SQL the core wrote for it, and
+// whether that SQL still belongs to the input; these are a projection of it.
+export global DdlUi {
+    in property <bool> open;
+    // 0 New Table, 1 one name field (rename / new database), 2 confirm only (drops, empty),
+    // 3 column sheet, 4 index sheet, 5 constraint sheet (their forms live in columnsheet.slint etc.).
+    in property <int> form;
+    in property <string> title;
+    in property <string> what-name;
+    in property <string> what-kind;
+    in property <string> sql;
+    // What the form itself refuses with, shown in the form; empty when it is satisfied.
+    in property <string> form-error;
+    in property <string> consequence;
+    // What the server answered to an Apply that failed.
+    in property <string> failure;
+    in property <bool> destructive;
+    in property <bool> can-apply;
+    in property <bool> rewriting;
+    in property <bool> applying;
+    in property <string> apply-label: "Apply";
+    in property <string> name-label;
+    in property <string> name;
+    in property <string> schema;
+    in property <bool> show-schema;
+    in property <string> schema-label: "Schema";
+    in property <[string]> kind-names;
+    in property <[DdlColumn]> columns;
+
+    // Menu and footer availability, from the connection's surface.
+    in property <bool> can-new-table;
+    in property <bool> can-new-database;
+
+    callback new-table();
+    callback new-database();
+    callback name-edited(string);
+    callback schema-edited(string);
+    callback add-column();
+    callback remove-column(int);
+    callback column-name(int, string);
+    callback column-kind(int, int);
+    callback column-precision(int, string);
+    callback column-scale(int, string);
+    callback column-nullable(int, bool);
+    callback column-default(int, string);
+    callback column-primary-key(int, bool);
+    callback apply();
+    callback cancel();
+}
+
+// The shared modal of every DDL action: title, what is acted on, a form slot, the exact SQL
+// (read-only), one sentence of consequence, Cancel and Apply.
+//
+// A destructive sheet has no default action: Return does nothing. A non-destructive one
+// applies on Return when Apply is enabled. Escape cancels either.
+export component PreviewApplySheet inherits Rectangle {
+    in property <string> title;
+    in property <string> what-name;
+    in property <string> what-kind;
+    in property <string> sql;
+    in property <string> consequence;
+    in property <string> failure;
+    in property <bool> destructive;
+    in property <bool> can-apply;
+    in property <bool> busy;
+    in property <string> apply-label: "Apply";
+    callback apply();
+    callback cancel();
+
+    background: #00000066;
+
+    TouchArea { }
+
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            if event.text == Key.Return && root.destructive {
+                // No default action on a destructive sheet.
+                return accept;
+            }
+            if event.text == Key.Return && root.can-apply {
+                root.apply();
+                return accept;
+            }
+            return reject;
+        }
+
+    Rectangle {
+        width: min(680px, parent.width - 48px);
+        height: min(card.preferred-height, parent.height - 48px);
+        background: Theme.surface-raised;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.destructive ? Theme.semantic-danger : Theme.border-control;
+
+        card := VerticalLayout {
+            padding: Theme.space-l;
+            spacing: Theme.space-m;
+
+            Text {
+                text: root.title;
+                color: root.destructive ? Theme.semantic-danger-text : Theme.text-primary;
+                font-size: 14px;
+                font-weight: 600;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-s;
+                Text {
+                    text: root.what-kind;
+                    color: Theme.text-tertiary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.what-name;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+
+            @children
+
+            Text {
+                text: "SQL";
+                color: Theme.text-tertiary;
+                font-size: 11px;
+            }
+
+            TextEdit {
+                height: 96px;
+                text: root.sql;
+                read-only: true;
+                font-size: 12px;
+                font-family: "Menlo";
+                enabled: true;
+                accessible-label: "SQL that will run";
+            }
+
+            Text {
+                text: root.consequence;
+                color: Theme.semantic-warning;
+                font-size: 12px;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+
+            if root.failure != "": Text {
+                text: root.failure;
+                color: Theme.semantic-danger-text;
+                font-size: 12px;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-s;
+                alignment: end;
+
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+
+                Button {
+                    text: root.busy ? "Working…" : root.apply-label;
+                    primary: !root.destructive;
+                    enabled: root.can-apply;
+                    clicked => {
+                        root.apply();
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+// A check box that does not own its state: Rust says whether it is checked, so a change the
+// model makes (PK clearing Null) shows even after the user has clicked it.
+export component Check {
+    in property <string> text;
+    in property <bool> checked;
+    callback toggled(bool);
+
+    min-width: 52px;
+    height: 28px;
+
+    HorizontalLayout {
+        spacing: Theme.space-xs;
+        alignment: start;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            border-width: 1px;
+            border-color: Theme.border-control;
+            background: root.checked ? Theme.accent-selection : transparent;
+
+            Text {
+                text: root.checked ? "✓" : "";
+                color: #FFFFFF;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+
+    TouchArea {
+        clicked => {
+            root.toggled(!root.checked);
+        }
+        accessible-role: checkbox;
+        accessible-label: root.text;
+        accessible-checkable: true;
+        accessible-checked: root.checked;
+        accessible-action-default => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+component ColumnRow {
+    in property <DdlColumn> entry;
+    in property <int> index;
+    height: 32px;
+
+    HorizontalLayout {
+        spacing: Theme.space-xs;
+
+        LineEdit {
+            horizontal-stretch: 2;
+            placeholder-text: "column";
+            text: root.entry.name;
+            accessible-label: "Column name";
+            edited(t) => {
+                DdlUi.column-name(root.index, t);
+            }
+        }
+
+        ComboBox {
+            width: 104px;
+            model: DdlUi.kind-names;
+            current-index: root.entry.kind;
+            accessible-label: "Column kind";
+            selected(v) => {
+                DdlUi.column-kind(root.index, self.current-index);
+            }
+        }
+
+        if root.entry.kind == 3: LineEdit {
+            width: 40px;
+            text: root.entry.precision;
+            accessible-label: "Precision";
+            edited(t) => {
+                DdlUi.column-precision(root.index, t);
+            }
+        }
+
+        if root.entry.kind == 3: LineEdit {
+            width: 40px;
+            text: root.entry.scale;
+            accessible-label: "Scale";
+            edited(t) => {
+                DdlUi.column-scale(root.index, t);
+            }
+        }
+
+        LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "default";
+            text: root.entry.default-text;
+            accessible-label: "Default";
+            edited(t) => {
+                DdlUi.column-default(root.index, t);
+            }
+        }
+
+        Check {
+            text: "Null";
+            checked: root.entry.nullable;
+            toggled(on) => {
+                DdlUi.column-nullable(root.index, on);
+            }
+        }
+
+        Check {
+            text: "PK";
+            checked: root.entry.primary-key;
+            toggled(on) => {
+                DdlUi.column-primary-key(root.index, on);
+            }
+        }
+
+        Button {
+            text: "−";
+            width: 28px;
+            accessible-label: "Remove column";
+            clicked => {
+                DdlUi.remove-column(root.index);
+            }
+        }
+    }
+}
+
+// The shared modal with every property bound to `DdlUi`; each sheet inherits it and adds its form.
+export component DdlSheetBase inherits PreviewApplySheet {
+    title: DdlUi.title;
+    what-name: DdlUi.what-name;
+    what-kind: DdlUi.what-kind;
+    sql: DdlUi.sql;
+    consequence: DdlUi.consequence;
+    failure: DdlUi.failure;
+    destructive: DdlUi.destructive;
+    can-apply: DdlUi.can-apply;
+    busy: DdlUi.applying || DdlUi.rewriting;
+    apply-label: DdlUi.apply-label;
+    apply => {
+        DdlUi.apply();
+    }
+    cancel => {
+        DdlUi.cancel();
+    }
+}
+
+// Labelled form row shared by the Phase 14 sheets.
+export component FormRow inherits HorizontalLayout {
+    in property <string> label;
+    spacing: Theme.space-s;
+    min-height: 28px;
+    Text {
+        width: 96px;
+        text: root.label;
+        color: Theme.text-secondary;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    @children
+}
+
+export component FormError inherits Text {
+    color: Theme.semantic-danger-text;
+    font-size: 12px;
+    wrap: word-wrap;
+    accessible-role: text;
+}
+
+// The sheet as the app uses it for New Table, rename and the confirm-only drops.
+export component DdlSheet inherits DdlSheetBase {
+    if DdlUi.form == 0: VerticalLayout {
+        spacing: Theme.space-s;
+
+        if DdlUi.show-schema: HorizontalLayout {
+            spacing: Theme.space-s;
+            Text {
+                width: 64px;
+                text: DdlUi.schema-label;
+                color: Theme.text-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            LineEdit {
+                text: DdlUi.schema;
+                accessible-label: "Schema";
+                edited(t) => {
+                    DdlUi.schema-edited(t);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-s;
+            Text {
+                width: 64px;
+                text: "Table";
+                color: Theme.text-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            LineEdit {
+                placeholder-text: "table name";
+                text: DdlUi.name;
+                accessible-label: "Table name";
+                init => {
+                    self.focus();
+                }
+                edited(t) => {
+                    DdlUi.name-edited(t);
+                }
+                accepted => {
+                    if DdlUi.can-apply {
+                        DdlUi.apply();
+                    }
+                }
+            }
+        }
+
+        ListView {
+            height: min(200px, DdlUi.columns.length * 32px + 4px);
+            for entry[index] in DdlUi.columns: ColumnRow {
+                entry: entry;
+                index: index;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Add Column";
+                clicked => {
+                    DdlUi.add-column();
+                }
+            }
+        }
+
+        if DdlUi.form-error != "": Text {
+            text: DdlUi.form-error;
+            color: Theme.semantic-danger-text;
+            font-size: 12px;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+    }
+
+    if DdlUi.form == 1: VerticalLayout {
+        spacing: Theme.space-s;
+
+        HorizontalLayout {
+            spacing: Theme.space-s;
+            Text {
+                width: 80px;
+                text: DdlUi.name-label;
+                color: Theme.text-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            LineEdit {
+                text: DdlUi.name;
+                accessible-label: DdlUi.name-label;
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                edited(t) => {
+                    DdlUi.name-edited(t);
+                }
+                accepted => {
+                    if DdlUi.can-apply {
+                        DdlUi.apply();
+                    }
+                }
+            }
+        }
+
+        if DdlUi.form-error != "": Text {
+            text: DdlUi.form-error;
+            color: Theme.semantic-danger-text;
+            font-size: 12px;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+    }
+}
+
+// The frame of the server-tool sheets (processes, variables, privileges, compare): a scrim, a
+// card of the given size, a title, and Escape closes. `capture-key-pressed` so Escape also
+// works while a field inside the card has the focus.
+export component ToolFrame inherits Rectangle {
+    in property <string> title;
+    in property <length> card-width: 720px;
+    in property <length> card-height: 420px;
+    callback close();
+
+    background: #00000066;
+
+    TouchArea { }
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        init => {
+            self.focus();
+        }
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: min(root.card-width, parent.width - 48px);
+            height: min(root.card-height, parent.height - 48px);
+            background: Theme.surface-raised;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-control;
+
+            VerticalLayout {
+                padding: Theme.space-l;
+                spacing: Theme.space-m;
+
+                Text {
+                    text: root.title;
+                    color: Theme.text-primary;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+
+                @children
+            }
+        }
+    }
+}

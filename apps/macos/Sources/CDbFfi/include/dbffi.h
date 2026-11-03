@@ -489,8 +489,7 @@ char* db_database_change_sql(DbHandle* handle, const char* change, const char* n
 // Whether this connection writes DDL at all is db_capabilities_json's
 // writes_statements. There is no narrower flag: every dialect this build renders
 // makes a table. What one of them will not do is answered here in place of the
-// statement — ClickHouse stores a table in the order of its primary key, which is
-// not something this form chooses.
+// statement.
 char* db_new_table_sql(DbHandle* handle, const char* schema, const char* name,
                        const char* columns, char** err);
 
@@ -886,7 +885,7 @@ int64_t db_export_sql(DbHandle* handle, DbCursor* cursor, const char* table, con
 // Moves a cursor's rows into `table` on `target`, one batch per call.
 //
 // The dialect comes from the target connection, because the statements are
-// written for the database they are being sent to — a DuckDB cursor feeding
+// written for the database they are being sent to — a SQLite cursor feeding
 // a PostgreSQL target needs PostgreSQL quoting, and the source's dialect is
 // irrelevant to the INSERTs that reach the server.
 //
