@@ -135,9 +135,19 @@ impl AppState {
     /// of its own with no title, which is what the tab strip and the picker read as "unbound". Run
     /// stays disabled until the picker binds it ([`AppState::rebind_query_tab`]).
     pub fn new_unbound_query_tab(&mut self) -> TabId {
+        // Each unbound tab has a throwaway session, and the strip shows its name with no connection
+        // after it: number it after every unbound tab already open, or two would both read `Query 1`.
+        let unbound: Vec<String> = self
+            .tabs_with_sessions()
+            .filter(|(t, s)| t.kind == TabKind::Query && s.title.is_empty())
+            .map(|(t, _)| t.query.active().name.clone())
+            .collect();
         let session = self.sessions.add();
         if let Some(s) = self.sessions.get_mut(session) {
             s.title.clear();
+            for name in &unbound {
+                s.saw_query_name(name);
+            }
         }
         self.new_query_tab(session)
     }
@@ -562,6 +572,19 @@ mod tests {
         assert_eq!(titles, ["Query 1 · Shop", "Query 2 · Shop"]);
         let next = state.new_query_tab(shop);
         assert_eq!(state.tabs.get(next).unwrap().query.active().name, "Query 3");
+    }
+
+    /// Unbound tabs show no connection after their name, so two of them must not share a number.
+    #[test]
+    fn unbound_tabs_never_share_a_title() {
+        let mut state = AppState::new();
+        let a = state.new_unbound_query_tab();
+        let b = state.new_unbound_query_tab();
+        let titles: Vec<String> = [a, b]
+            .iter()
+            .map(|t| state.tab_label(state.tabs.get(*t).unwrap()).0)
+            .collect();
+        assert_eq!(titles, ["Query 1", "Query 2"]);
     }
 
     #[test]

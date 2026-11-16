@@ -56,7 +56,11 @@ fn an_unbound_query_tab_cannot_run_until_a_connection_is_chosen_and_restores_as_
 
     // ⌘T on the unbound tab (no session) opens another unbound one.
     chord(ui, &[Key::Control], "t");
-    assert_eq!(tab_titles(ui), ["Query 1", "Query 1"]);
+    assert_eq!(
+        tab_titles(ui),
+        ["Query 1", "Query 2"],
+        "two unbound tabs never share a title"
+    );
     click_tab(ui, "Query 1");
 
     // Choosing a connection enables Run, and the tab is named after it.
@@ -78,13 +82,13 @@ fn an_unbound_query_tab_cannot_run_until_a_connection_is_chosen_and_restores_as_
     wait_idle(ui);
 
     // The second, still unbound tab goes to Other; both are then written as they stand.
-    click_tab(ui, "Query 1");
+    click_tab(ui, "Query 2");
     type_into(ui, "SQL editor", "SELECT 1");
     click(ui, "Query connection");
     click(ui, "Use connection Other");
     pump_until_with(
         &|| format!("the second tab to bind to Other; {:?}", tab_titles(ui)),
-        || tab_titles(ui).len() == 2 && tab_titles(ui)[1] == query_tab("Other"),
+        || tab_titles(ui).len() == 2 && tab_titles(ui)[1] == "Query 2 · Other",
     );
     // ⌘T on a tab whose session has no connection (a form) opens an unbound tab: that one is what
     // must come back unbound.
@@ -103,7 +107,7 @@ fn an_unbound_query_tab_cannot_run_until_a_connection_is_chosen_and_restores_as_
     let titles = tab_titles(ui);
     assert_eq!(titles.len(), 4, "{titles:?}");
     assert_eq!(titles[0], query_tab("Shop"));
-    assert_eq!(titles[1], query_tab("Other"));
+    assert_eq!(titles[1], "Query 2 · Other", "a bound tab keeps its number");
     assert_eq!(titles[3], "Query 1", "unbound stays unbound");
     click_tab(ui, "Query 1");
     assert_eq!(value(ui, "Query connection"), "");
