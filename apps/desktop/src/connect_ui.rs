@@ -146,7 +146,9 @@ pub fn kinds() -> (Vec<SharedString>, Vec<KindInfo>) {
         .iter()
         .map(|d| KindInfo {
             is_file: matches!(d.shape, Shape::File),
-            honours_ssl: d.honours_sslmode,
+            // SQL Server has no `sslmode`, but a development server's self-signed certificate
+            // can only be accepted from this Mode picker (see `store::connections::url`).
+            honours_ssl: d.honours_sslmode || d.scheme == "sqlserver",
             api_key: matches!(d.scheme, "elasticsearch" | "nats"),
             bootstrap: d.scheme == "kafka",
             default_port: d

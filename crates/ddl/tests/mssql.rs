@@ -510,6 +510,14 @@ async fn the_script_it_writes_is_one_the_server_accepts() {
         .await
         .replace("dbo.", "replay.");
 
+    // The copy a previous run left. The fixture drops it only when it is
+    // rebuilt, which a stamped container skips, so without this the second run
+    // against the same server fails on "already an object named 'parts'".
+    run(
+        &source,
+        "IF OBJECT_ID('replay.parts') IS NOT NULL DROP TABLE replay.parts",
+    )
+    .await;
     run(&source, &script).await;
 
     let copy = relation("replay", "parts", RelationKind::Table);

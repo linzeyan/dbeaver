@@ -132,6 +132,11 @@ component Row {
             accessible-label: root.entry.label;
             accessible-item-selectable: true;
             accessible-item-selected: root.entry.selected;
+            // "Activate" is what a double-click does (select, then open the table / expand the folder).
+            accessible-action-default => {
+                NavState.row-clicked(root.index);
+                NavState.row-double-clicked(root.index);
+            }
             accessible-expandable: root.entry.expandable;
             accessible-expanded: root.entry.expanded;
         }

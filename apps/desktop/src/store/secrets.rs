@@ -34,14 +34,19 @@ fn get(id: &Uuid, suffix: &str) -> Option<String> {
     entry(id, suffix).ok()?.get_password().ok()
 }
 
-/// Empty deletes, since there is nothing to remember for a password-less connection.
+/// Deletes and adds rather than updating in place, as `ConnectionKeychain.save` does: an
+/// update finds the item by reading its secret, and an item written by another build — the
+/// Swift app, or this one before a rebuild changed its signature — cannot be read without
+/// the Keychain asking. A delete asks nothing, and the add leaves the item readable by the
+/// build that wrote it. Empty stops after the delete: nothing to remember.
 fn set(id: &Uuid, suffix: &str, secret: &str) -> Result<(), String> {
     let entry = entry(id, suffix).map_err(|e| e.to_string())?;
+    match entry.delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => {}
+        Err(e) => return Err(e.to_string()),
+    }
     if secret.is_empty() {
-        return match entry.delete_credential() {
-            Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        };
+        return Ok(());
     }
     entry.set_password(secret).map_err(|e| e.to_string())
 }

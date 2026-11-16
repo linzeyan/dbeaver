@@ -55,6 +55,10 @@ impl Driver for PgSource {
         Ok(PgSource::schemas(self).await?)
     }
 
+    async fn default_schema(&self) -> DbResult<Option<String>> {
+        Ok(PgSource::default_schema(self).await?)
+    }
+
     async fn relations(&self, schema: &str) -> DbResult<Vec<RelationInfo>> {
         Ok(PgSource::relations(self, schema).await?)
     }

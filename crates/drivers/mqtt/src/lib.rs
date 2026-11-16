@@ -177,7 +177,30 @@ impl MqttBroker {
             let mut ready = Some(ready_tx);
             loop {
                 let event = tokio::select! {
-                    _ = &mut shutdown_rx => break,
+                    _ = &mut shutdown_rx => {
+                        // The connection was dropped (a closed tab): say goodbye with a
+                        // DISCONNECT, so the broker sees a client leaving and not one that
+                        // vanished (it would log the latter, and publish a will message).
+                        // The packet is written by the event loop, so poll it until it has been
+                        // — bounded, a dead socket must not keep this task alive.
+                        if task_client.try_disconnect().is_ok() {
+                            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                // Stop at the DISCONNECT itself: requests queued behind it (a
+                                // subscription's UNSUBSCRIBE on drop) must not follow it onto the
+                                // wire — Mosquitto answers those with a protocol error.
+                                while let Ok(event) = eventloop.poll().await {
+                                    if matches!(
+                                        event,
+                                        Event::Outgoing(rumqttc::Outgoing::Disconnect)
+                                    ) {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await;
+                        }
+                        break;
+                    }
                     event = eventloop.poll() => event,
                 };
                 match event {

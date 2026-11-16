@@ -485,6 +485,18 @@ pub fn connection_url(c: &SavedConnection, password: &str) -> String {
         text.push_str(&utf8_percent_encode(password, NON_ALPHANUMERIC).to_string());
     }
 
+    // SQL Server spells TLS in its own settings: `Require` encrypts without verifying the
+    // certificate (what a development server with a self-signed one needs), `Disable` asks for
+    // no encryption; Prefer (the default) and the Verify modes leave the driver's default, which
+    // verifies.
+    if c.scheme == "sqlserver" {
+        match c.ssl_mode.as_str() {
+            "require" => text.push_str("?TrustServerCertificate=true"),
+            "disable" => text.push_str("?Encrypt=false"),
+            _ => {}
+        }
+    }
+
     if c.driver().is_some_and(|d| d.honours_sslmode) {
         let mut query: Vec<String> = Vec::new();
         if c.ssl_mode != "prefer" && SSL_MODES.contains(&c.ssl_mode.as_str()) {

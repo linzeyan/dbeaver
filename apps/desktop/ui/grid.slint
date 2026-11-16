@@ -32,6 +32,12 @@ component HeaderCell {
             }
             accessible-role: button;
             accessible-label: root.column.name;
+            accessible-enabled: root.sortable;
+            accessible-action-default => {
+                if root.sortable {
+                    ContentState.sort-clicked(root.index);
+                }
+            }
         }
 
         HorizontalLayout {
@@ -146,6 +152,16 @@ component GridRow {
             }
             double-clicked => {
                 EditUi.begin-edit(root.row-index, c);
+            }
+            // A cell is read as "<column> row N" with its displayed text as the value; the default
+            // action selects it (the grid's keys, Return to edit, then act on the selection).
+            accessible-role: button;
+            accessible-label: ContentState.columns[c].name + " row " + (root.row-index + 1);
+            accessible-value: parent.is-null ? "NULL" : text;
+            // The staged mark the background colour carries (amber / red / green), said in words.
+            accessible-description: root.data.state == 2 ? "deleted" : (root.data.state == 3 ? "new row" : (cell.edited ? "edited" : ""));
+            accessible-action-default => {
+                root.cell-clicked(c);
             }
         }
 

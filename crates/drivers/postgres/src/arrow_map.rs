@@ -201,6 +201,10 @@ pub fn arrow_field(name: &str, column: &ColumnType) -> Result<Field, PgError> {
         Type::DATE => DataType::Date32,
         Type::TIME => DataType::Time64(TimeUnit::Microsecond),
         Type::UUID => DataType::Utf8,
+        // `SELECT pg_sleep(1)`, `SELECT set_config(..)`-style calls: the value is `void`, which
+        // has no text form worth showing. It is a text column of NULLs rather than an error that
+        // stops the statement from running.
+        Type::VOID => DataType::Utf8,
         Type::BYTEA => DataType::Binary,
         ref other => {
             return Err(PgError::UnsupportedType {
@@ -231,6 +235,8 @@ pub enum ColBuilder {
     Utf8(StringBuilder),
     Json(StringBuilder),
     Uuid(StringBuilder),
+    /// A `void` result (`pg_sleep`): nothing to read, one NULL per row.
+    Void(StringBuilder),
     Timestamp(TimestampMicrosecondBuilder),
     TimestampTz(TimestampMicrosecondBuilder),
     Date(Date32Builder),
@@ -260,6 +266,7 @@ impl ColBuilder {
                 Self::Json(StringBuilder::with_capacity(capacity, capacity * 32))
             }
             Type::UUID => Self::Uuid(StringBuilder::with_capacity(capacity, capacity * 36)),
+            Type::VOID => Self::Void(StringBuilder::with_capacity(capacity, 0)),
             Type::TIMESTAMP => {
                 Self::Timestamp(TimestampMicrosecondBuilder::with_capacity(capacity))
             }
@@ -287,6 +294,7 @@ impl ColBuilder {
                 let v = row.try_get::<_, Option<Decimal>>(idx)?;
                 b.append_option(v.map(|d| rescale_decimal(d, scale)).transpose()?);
             }
+            Self::Void(b) => b.append_null(),
             Self::Utf8(b) => b.append_option(row.try_get::<_, Option<&str>>(idx)?),
             Self::Json(b) => {
                 b.append_option(row.try_get::<_, Option<JsonText<'_>>>(idx)?.map(|j| j.0))
@@ -325,7 +333,7 @@ impl ColBuilder {
             Self::Float32(b) => Arc::new(b.finish()),
             Self::Float64(b) => Arc::new(b.finish()),
             Self::Decimal(b, _) => Arc::new(b.finish()),
-            Self::Utf8(b) | Self::Json(b) | Self::Uuid(b) => Arc::new(b.finish()),
+            Self::Utf8(b) | Self::Json(b) | Self::Uuid(b) | Self::Void(b) => Arc::new(b.finish()),
             Self::Timestamp(b) => Arc::new(b.finish()),
             Self::TimestampTz(b) => Arc::new(b.finish().with_timezone("UTC")),
             Self::Date(b) => Arc::new(b.finish()),
@@ -500,6 +508,8 @@ mod tests {
             (Type::TEXT, DataType::Utf8),
             (Type::JSONB, DataType::Utf8),
             (Type::UUID, DataType::Utf8),
+            // `SELECT pg_sleep(1)` must run, not be refused for its `void` result.
+            (Type::VOID, DataType::Utf8),
             (Type::BYTEA, DataType::Binary),
             (Type::DATE, DataType::Date32),
             (Type::TIME, DataType::Time64(TimeUnit::Microsecond)),

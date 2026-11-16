@@ -62,15 +62,26 @@ pub fn change_int(s: &mut Settings, key: &str, value: i32) -> bool {
     true
 }
 
+/// The Settings window has its own `Theme` and `Palette`, so it cannot learn "dark" from the
+/// system itself (a fresh window reads light). It copies what the main window resolved instead:
+/// the appearance (which `--appearance` may have set, bypassing the stored setting) and what the
+/// system said when the main window started, so `System` lands on the same side in both.
+fn follow_main_theme(window: &SettingsWindow, ui: &AppWindow) {
+    let main = ui.global::<Theme>();
+    let theirs = window.global::<Theme>();
+    theirs.set_appearance(main.get_appearance());
+    theirs.set_system_dark(main.get_system_dark());
+}
+
 /// Applies one run of the settings to the main window and to what it drives.
 pub(crate) fn apply(shell: &Rc<Shell>, ui: &AppWindow, appearance_too: bool) {
     let s = shell.settings.borrow().clone();
     if appearance_too {
-        let index = appearance_index(s.appearance);
-        ui.global::<Theme>().set_appearance(index);
-        if let Some(window) = shell.settings_window.borrow().as_ref() {
-            window.global::<Theme>().set_appearance(index);
-        }
+        ui.global::<Theme>()
+            .set_appearance(appearance_index(s.appearance));
+    }
+    if let Some(window) = shell.settings_window.borrow().as_ref() {
+        follow_main_theme(window, ui);
     }
     ui.global::<QueryUi>()
         .set_editor_font_size(f32::from(s.font_size));
@@ -196,9 +207,9 @@ fn open_window(shell: &Rc<Shell>) {
             eprintln!("dbclient: could not build the Settings window");
             return;
         };
-        window
-            .global::<Theme>()
-            .set_appearance(appearance_index(shell.settings.borrow().appearance));
+        if let Some(ui) = shell.ui.upgrade() {
+            follow_main_theme(&window, &ui);
+        }
         window.on_set_bool({
             let shell = shell.clone();
             move |key, value| {

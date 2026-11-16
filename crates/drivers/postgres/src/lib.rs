@@ -480,6 +480,14 @@ impl PgSource {
         result
     }
 
+    /// The schema an unqualified name resolves in: `current_schema()`, which
+    /// is null when nothing on the `search_path` exists.
+    pub async fn default_schema(&self) -> Result<Option<String>, PgError> {
+        let conn = self.acquire_connection().await?;
+        let row = conn.query_one("SELECT current_schema()", &[]).await?;
+        Ok(row.get::<_, Option<String>>(0))
+    }
+
     /// Tables, views, and other relations within a schema.
     pub async fn relations(&self, schema: &str) -> Result<Vec<RelationInfo>, PgError> {
         let conn = self.acquire_connection().await?;

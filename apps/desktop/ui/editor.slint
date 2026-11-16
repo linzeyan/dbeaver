@@ -54,7 +54,8 @@ export component SqlEditor inherits Rectangle {
             selection-background-color: Theme.accent-selection.with-alpha(0.32);
             selection-foreground-color: Theme.editor-plain;
             page-height: scroll.visible-height;
-            accessible-role: none;
+            accessible-role: text-input;
+            accessible-label: "SQL editor";
 
             property <length> cursor-x;
             property <length> cursor-y;

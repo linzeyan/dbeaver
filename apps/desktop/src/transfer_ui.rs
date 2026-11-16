@@ -55,6 +55,8 @@ struct Task {
     kind: Kind,
     rows: u64,
     stopping: bool,
+    /// A transfer writes into another tab's connection: closing that tab must end it too.
+    target_tab: Option<TabId>,
     running: Option<RunningTask>,
 }
 
@@ -220,6 +222,7 @@ fn register(shell: &Rc<Shell>, tab: TabId, kind: Kind) -> Option<(u64, Handle)> 
             kind,
             rows: 0,
             stopping: false,
+            target_tab: None,
             running: Some(RunningTask::new(kind.label(), move || stop.press())),
         },
     );
@@ -346,7 +349,22 @@ fn export(shell: &Rc<Shell>, index: i32) {
     start_export(shell, src.tab, src.conn, src.statement, format, None, path);
 }
 
+/// Test seam: the OS file picker cannot be driven headlessly, so a debug build (and only a debug
+/// build) takes the path from `DBCLIENT_TEST_FILE` when it is set. Release builds never read it.
+#[cfg(debug_assertions)]
+fn forced_path() -> Option<PathBuf> {
+    std::env::var_os("DBCLIENT_TEST_FILE").map(PathBuf::from)
+}
+
+#[cfg(not(debug_assertions))]
+fn forced_path() -> Option<PathBuf> {
+    None
+}
+
 fn save_dialog(base: &str, format: ExportFormat) -> Option<PathBuf> {
+    if let Some(path) = forced_path() {
+        return Some(path);
+    }
     rfd::FileDialog::new()
         .set_title(format!("Export Result as {}", format.label()))
         .set_file_name(default_file_name(base, format))
@@ -475,6 +493,9 @@ fn format_of(path: &Path) -> Result<Format, String> {
 }
 
 fn open_dialog(title: &str) -> Option<PathBuf> {
+    if let Some(path) = forced_path() {
+        return Some(path);
+    }
     rfd::FileDialog::new()
         .set_title(title)
         .add_filter("Data files", &["csv", "tsv", "jsonl", "ndjson", "parquet"])
@@ -880,6 +901,9 @@ fn start_transfer(shell: &Rc<Shell>, sheet: TransferSheet) {
     let Some((serial, handle)) = register(shell, tab, Kind::Transfer) else {
         return;
     };
+    if let Some(task) = shell.transfer.tasks.borrow_mut().get_mut(&tab) {
+        task.target_tab = Some(target_tab);
+    }
     let report = reporter(shell.ui.clone(), tab, serial);
     let table = sheet.table.trim().to_owned();
     let into = table.clone();
@@ -1113,6 +1137,7 @@ fn edit_schema(shell: &Rc<Shell>, text: String) {
 /// Pushes menu availability, the open sheet and the running task's line into the window.
 pub(crate) fn push(shell: &Rc<Shell>) {
     let Some(ui) = shell.ui.upgrade() else { return };
+    stop_orphans(shell);
     let g = ui.global::<TransferUi>();
     let (tab, has_conn, dialect, writes) = {
         let state = shell.state.borrow();
@@ -1250,6 +1275,29 @@ fn project_sheet(shell: &Rc<Shell>, g: &TransferUi<'_>) {
             );
             g.set_can_apply(obstacle.is_none());
             g.set_apply_label("Transfer".into());
+        }
+    }
+}
+
+/// A task holds its own connections, so nothing else would end it when its tab closes: stop it.
+/// That is its own tab, or, for a transfer, the tab it writes into.
+fn stop_orphans(shell: &Rc<Shell>) {
+    let gone: Vec<TabId> = {
+        let state = shell.state.borrow();
+        let open = |id: TabId| state.tabs.iter().any(|t| t.id == id);
+        shell
+            .transfer
+            .tasks
+            .borrow()
+            .iter()
+            .filter(|(id, task)| !open(**id) || task.target_tab.is_some_and(|t| !open(t)))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    for id in gone {
+        let task = shell.transfer.tasks.borrow_mut().remove(&id);
+        if let Some(running) = task.and_then(|t| t.running) {
+            running.stop();
         }
     }
 }

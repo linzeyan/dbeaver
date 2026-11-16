@@ -43,15 +43,18 @@ component Cell {
     in property <string> text;
     in property <bool> header;
     in property <length> fixed-width: 0px;
+    // Takes no room at all (the key-badge column, whose badge is drawn after the name).
+    in property <bool> collapsed;
 
-    horizontal-stretch: root.fixed-width > 0px ? 0 : 1;
-    min-width: root.fixed-width > 0px ? root.fixed-width : 60px;
-    max-width: root.fixed-width > 0px ? root.fixed-width : 100000px;
-    preferred-width: root.fixed-width > 0px ? root.fixed-width : 120px;
+    horizontal-stretch: root.collapsed || root.fixed-width > 0px ? 0 : 1;
+    min-width: root.collapsed ? 0px : (root.fixed-width > 0px ? root.fixed-width : 60px);
+    max-width: root.collapsed ? 0px : (root.fixed-width > 0px ? root.fixed-width : 100000px);
+    preferred-width: root.collapsed ? 0px : (root.fixed-width > 0px ? root.fixed-width : 120px);
 
     Text {
         x: 0px;
         width: parent.width - Theme.space-s;
+        visible: !root.collapsed;
         text: root.text;
         color: root.header ? Theme.text-secondary : Theme.text-primary;
         font-size: root.header ? 11px : 12px;
@@ -69,7 +72,10 @@ component SectionBlock inherits Rectangle {
     min-height: body.min-height;
 
     // Width of the first cell: fixed for label/value facts (no headers) and for the key-badge column.
-    private property <length> first-width: root.section.headers.length == 0 ? 160px : (root.section.headers[0] == "" ? 28px : 0px);
+    // A leading key-badge column is not a column of its own: the badge trails the name, so the
+    // first visible cell starts at the heading's edge like every other table's.
+    private property <bool> has-badge: root.section.headers.length > 0 && root.section.headers[0] == "";
+    private property <length> first-width: root.section.headers.length == 0 ? 160px : 0px;
 
     body := VerticalLayout {
         spacing: 2px;
@@ -100,6 +106,7 @@ component SectionBlock inherits Rectangle {
         if root.section.headers.length > 0 && root.section.rows.length > 0: HorizontalLayout {
             height: 22px;
             for h[i] in root.section.headers: Cell {
+                collapsed: i == 0 && root.has-badge;
                 text: h;
                 header: true;
                 fixed-width: i == 0 ? root.first-width : 0px;
@@ -120,7 +127,8 @@ component SectionBlock inherits Rectangle {
 
             HorizontalLayout {
                 for cell[c] in row: Cell {
-                    text: cell;
+                    collapsed: c == 0 && root.has-badge;
+                    text: root.has-badge && c == 1 && row[0] != "" ? cell + "  " + row[0] : cell;
                     fixed-width: c == 0 ? root.first-width : 0px;
                 }
             }

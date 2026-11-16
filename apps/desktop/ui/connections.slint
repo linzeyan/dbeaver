@@ -354,11 +354,14 @@ component Field {
 component SectionTitle {
     in property <string> text;
 
+    // Without a layout the Text is centred in the root; it takes the full width and starts at the left.
     Text {
+        width: parent.width;
         text: root.text;
         color: Theme.text-tertiary;
         font-size: 11px;
         font-weight: 600;
+        horizontal-alignment: left;
     }
 }
 
@@ -444,6 +447,7 @@ export component ConnectionForm {
                         Field {
                             label: "Name";
                             LineEdit {
+                                accessible-label: "Name";
                                 text <=> ConnectionsState.form.name;
                                 placeholder-text: "Optional";
                                 edited => {
@@ -455,6 +459,7 @@ export component ConnectionForm {
                         Field {
                             label: "Folder";
                             LineEdit {
+                                accessible-label: "Folder";
                                 text <=> ConnectionsState.form.folder;
                                 placeholder-text: "Optional, e.g. clients/acme";
                                 edited => {
@@ -482,6 +487,7 @@ export component ConnectionForm {
                         Field {
                             label: "Kind";
                             ComboBox {
+                                accessible-label: "Kind";
                                 model: ConnectionsState.kind-labels;
                                 current-index <=> ConnectionsState.form.kind;
                                 selected => {
@@ -495,6 +501,7 @@ export component ConnectionForm {
                             HorizontalLayout {
                                 spacing: Theme.space-s;
                                 LineEdit {
+                                    accessible-label: "Path";
                                     text <=> ConnectionsState.form.path;
                                     placeholder-text: "/path/to/database.db";
                                     edited => {
@@ -516,6 +523,7 @@ export component ConnectionForm {
                             Field {
                                 label: root.bootstrap ? "Bootstrap servers" : "Host";
                                 LineEdit {
+                                    accessible-label: root.bootstrap ? "Bootstrap servers" : "Host";
                                     text <=> ConnectionsState.form.host;
                                     // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
                                     // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
@@ -531,6 +539,7 @@ export component ConnectionForm {
                                 width: 96px;
                                 label: "Port";
                                 LineEdit {
+                                    accessible-label: "Port";
                                     text <=> ConnectionsState.form.port;
                                     // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
                                     // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
@@ -546,6 +555,7 @@ export component ConnectionForm {
                         if root.bootstrap: Field {
                             label: "SASL mechanism";
                             ComboBox {
+                                accessible-label: "SASL mechanism";
                                 model: ["None", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"];
                                 current-index: ConnectionsState.form.database == "plain" ? 1 : (ConnectionsState.form.database == "scram-sha-256" ? 2 : (ConnectionsState.form.database == "scram-sha-512" ? 3 : 0));
                                 selected(value) => {
@@ -558,6 +568,7 @@ export component ConnectionForm {
                         if !root.is-file && !root.bootstrap: Field {
                             label: "Database";
                             LineEdit {
+                                accessible-label: "Database";
                                 text <=> ConnectionsState.form.database;
                                 edited => {
                                     ConnectionsState.form-edited();
@@ -568,6 +579,7 @@ export component ConnectionForm {
                         if !root.is-file: Field {
                             label: "User";
                             LineEdit {
+                                accessible-label: "User";
                                 text <=> ConnectionsState.form.user;
                                 edited => {
                                     ConnectionsState.form-edited();
@@ -580,6 +592,7 @@ export component ConnectionForm {
                             VerticalLayout {
                                 spacing: Theme.space-xs;
                                 LineEdit {
+                                    accessible-label: root.bootstrap ? "Password" : (root.api-key ? "Password / API key or token" : "Password");
                                     text <=> ConnectionsState.form.password;
                                     input-type: password;
                                     placeholder-text: ConnectionsState.is-saved && ConnectionsState.form.saves-password ? "Leave empty to use the saved password" : (root.api-key ? "With no user: an API key or token" : "");
@@ -605,6 +618,7 @@ export component ConnectionForm {
                         if root.honours-ssl: Field {
                             label: "Mode";
                             ComboBox {
+                                accessible-label: "Mode";
                                 model: ["Disable", "Prefer", "Require", "Verify CA", "Verify Full"];
                                 current-index <=> ConnectionsState.form.ssl-mode;
                                 selected => {
@@ -616,6 +630,7 @@ export component ConnectionForm {
                         if root.honours-ssl && root.verifies: Field {
                             label: "Root certificate";
                             LineEdit {
+                                accessible-label: "Root certificate";
                                 text <=> ConnectionsState.form.ssl-root-cert;
                                 placeholder-text: "/path/to/ca.pem";
                                 edited => {
@@ -633,6 +648,7 @@ export component ConnectionForm {
                             Field {
                                 label: "SSH host";
                                 LineEdit {
+                                    accessible-label: "SSH host";
                                     text <=> ConnectionsState.form.ssh-host;
                                     // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
                                     // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
@@ -648,6 +664,7 @@ export component ConnectionForm {
                                 width: 96px;
                                 label: "Port";
                                 LineEdit {
+                                    accessible-label: "SSH port";
                                     text <=> ConnectionsState.form.ssh-port;
                                     // The std LineEdit's own minimum (~158 px) is wider than the 96 px Port column and
                                     // pushed it 44 px past the card; in a Host/Port row the field takes what it is given.
@@ -663,6 +680,7 @@ export component ConnectionForm {
                         if !root.is-file && ConnectionsState.form.ssh-host != "": Field {
                             label: "SSH user";
                             LineEdit {
+                                accessible-label: "SSH user";
                                 text <=> ConnectionsState.form.ssh-user;
                                 edited => {
                                     ConnectionsState.form-edited();
@@ -673,6 +691,7 @@ export component ConnectionForm {
                         if !root.is-file && ConnectionsState.form.ssh-host != "": Field {
                             label: "SSH password, or key passphrase";
                             LineEdit {
+                                accessible-label: "SSH password, or key passphrase";
                                 text <=> ConnectionsState.form.ssh-secret;
                                 input-type: password;
                                 placeholder-text: "Empty: use the ssh-agent";
@@ -687,6 +706,7 @@ export component ConnectionForm {
                             HorizontalLayout {
                                 spacing: Theme.space-s;
                                 LineEdit {
+                                    accessible-label: "SSH key file";
                                     text <=> ConnectionsState.form.ssh-key-path;
                                     placeholder-text: "Empty: password or agent";
                                     edited => {
@@ -710,6 +730,7 @@ export component ConnectionForm {
                         Field {
                             label: "Timeout (seconds)";
                             LineEdit {
+                                accessible-label: "Timeout (seconds)";
                                 width: 96px;
                                 horizontal-alignment: left;
                                 text <=> ConnectionsState.form.timeout;

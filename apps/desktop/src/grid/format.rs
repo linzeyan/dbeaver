@@ -194,13 +194,35 @@ fn display(text: &str) -> String {
 }
 
 /// The type shown under a column's name: what the server declared when the driver said so
-/// (`dbclient.declared_type`), else Arrow's name for what arrived.
+/// (`dbclient.declared_type`), else a plain word for what arrived (a computed column has no
+/// declaration). Never Arrow's own spelling: `Utf8` means nothing to someone reading a result.
 pub fn column_type_label(field: &Field) -> String {
-    field
-        .metadata()
-        .get(DECLARED_TYPE)
-        .cloned()
-        .unwrap_or_else(|| field.data_type().to_string())
+    match field.metadata().get(DECLARED_TYPE) {
+        Some(declared) => declared.clone(),
+        None => plain_type(field.data_type()).to_owned(),
+    }
+}
+
+fn plain_type(t: &DataType) -> &'static str {
+    use DataType::*;
+    match t {
+        Null => "null",
+        Boolean => "boolean",
+        Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => "integer",
+        Float16 | Float32 | Float64 => "real",
+        Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..) => "decimal",
+        Utf8 | LargeUtf8 | Utf8View => "text",
+        Binary | LargeBinary | BinaryView | FixedSizeBinary(_) => "binary",
+        Date32 | Date64 => "date",
+        Time32(_) | Time64(_) => "time",
+        Timestamp(..) => "timestamp",
+        Duration(_) | Interval(_) => "interval",
+        List(_) | LargeList(_) | FixedSizeList(..) | ListView(_) | LargeListView(_) => "list",
+        Struct(_) | Union(..) => "object",
+        Map(..) => "map",
+        Dictionary(_, value) => plain_type(value),
+        RunEndEncoded(_, value) => plain_type(value.data_type()),
+    }
 }
 
 // ---- nested values as JSON text -------------------------------------------------------------
@@ -423,7 +445,13 @@ mod tests {
     #[test]
     fn the_column_type_is_the_declared_one_when_there_is_one() {
         let plain = Field::new("a", DataType::Int64, true);
-        assert_eq!(column_type_label(&plain), "Int64");
+        assert_eq!(column_type_label(&plain), "integer");
+        let computed = Field::new("g", DataType::Utf8, true);
+        assert_eq!(column_type_label(&computed), "text");
+        assert_eq!(
+            column_type_label(&Field::new("r", DataType::Float64, true)),
+            "real"
+        );
         let declared = Field::new("a", DataType::Utf8, true).with_metadata(
             [(DECLARED_TYPE.to_string(), "varchar(64)".to_string())]
                 .into_iter()

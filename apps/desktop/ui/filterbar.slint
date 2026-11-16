@@ -26,6 +26,7 @@ component FilterRow {
         }
 
         ComboBox {
+            accessible-label: "Filter column";
             min-width: 140px;
             model: ContentState.filter-columns;
             current-index: ContentState.filter-rows[root.index].column;
@@ -35,6 +36,7 @@ component FilterRow {
         }
 
         ComboBox {
+            accessible-label: "Filter operator";
             min-width: 120px;
             model: ContentState.filter-ops[ContentState.filter-rows[root.index].column];
             current-index: ContentState.filter-rows[root.index].op;
@@ -48,6 +50,7 @@ component FilterRow {
             min-width: 80px;
             text: ContentState.filter-rows[root.index].value;
             placeholder-text: "value";
+            accessible-label: "Filter value";
             edited(text) => {
                 ContentState.filter-value-edited(root.index, text);
             }
@@ -61,6 +64,7 @@ component FilterRow {
             min-width: 80px;
             text: ContentState.filter-rows[root.index].second;
             placeholder-text: "and";
+            accessible-label: "Filter second value";
             edited(text) => {
                 ContentState.filter-second-edited(root.index, text);
             }
@@ -115,6 +119,7 @@ export component FilterBar {
                 text: ContentState.custom;
                 enabled: !ContentState.custom-read-only;
                 read-only: ContentState.custom-read-only;
+                accessible-label: "Custom WHERE";
                 placeholder-text: ContentState.custom-hint != "" ? ContentState.custom-hint : (ContentState.custom-only ? "Filter document or key pattern" : "Custom, e.g. amount > 100");
                 edited(text) => {
                     ContentState.custom-edited(text);

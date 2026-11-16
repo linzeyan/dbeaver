@@ -583,6 +583,16 @@ pub trait Driver: Send + Sync {
 
     async fn schemas(&self) -> DbResult<Vec<SchemaInfo>>;
 
+    /// The schema an unqualified name resolves in on this session, where the
+    /// server says (PostgreSQL's `current_schema()`).
+    ///
+    /// `None` leaves the choice to the caller, which takes the first schema
+    /// `schemas()` lists. That is a poor guess on a server where somebody has
+    /// made a schema that sorts before `public`.
+    async fn default_schema(&self) -> DbResult<Option<String>> {
+        Ok(None)
+    }
+
     async fn relations(&self, schema: &str) -> DbResult<Vec<RelationInfo>>;
 
     /// The functions and procedures in `schema`.

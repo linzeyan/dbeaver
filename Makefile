@@ -595,6 +595,19 @@ SHOT ?= target/desktop-shot.png
 desktop-shot: ## Render the Slint window off-screen to $(SHOT) (PNG)
 	cargo run -q -p dbclient-desktop -- --screenshot $(SHOT) $(SHOT_ARGS)
 
+# Every `--screenshot-scenario` (apps/desktop/src/scenarios.rs `NAMES`) in light and dark, as
+# `<scenario>-<light|dark>.png` in $(SHOTS). One process per image: Slint's platform is installed once.
+SHOTS ?= target/shots
+SHOT_SCENARIOS := connections navigator-grid filter edits save-preview query query-error plan structure value-pane history settings-general settings-connections settings-grid settings-editor settings-sidebar settings-mcp about
+.PHONY: desktop-shots
+desktop-shots: ## Render every screenshot scenario, light and dark, into $(SHOTS)
+	cargo build -q -p dbclient-desktop
+	@mkdir -p "$(SHOTS)"
+	@set -e; for s in $(SHOT_SCENARIOS); do for a in light dark; do \
+	  target/debug/dbclient --screenshot "$(SHOTS)/$$s-$$a.png" --screenshot-scenario $$s --appearance $$a; \
+	done; done
+	@echo "desktop-shots: $$(ls $(SHOTS)/*.png | wc -l | tr -d ' ') images in $(SHOTS)"
+
 ##@ Quality
 
 .PHONY: fmt

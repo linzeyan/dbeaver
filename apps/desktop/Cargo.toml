@@ -14,6 +14,8 @@ name = "dbclient"
 path = "src/main.rs"
 
 [dependencies]
+# `--screenshot-scenario` builds its SQLite fixture with it (also what the UI tests use).
+rusqlite = { version = "0.40", features = ["bundled"] }
 # Default features plus `renderer-software`, which the default set already contains:
 # `--screenshot` renders with it, so the dependency is written down rather than
 # inherited. `renderer-skia` would download and build Skia.
@@ -67,3 +69,6 @@ slint-build = "1.18"
 
 [dev-dependencies]
 tempfile = "3"
+# Headless UI tests (`tests/ui_*.rs`): the testing backend plus its element search API. Pinned to
+# the slint version in Cargo.lock; already in the registry (slint's own dependency tree).
+i-slint-backend-testing = "=1.18.1"

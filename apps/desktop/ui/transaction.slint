@@ -47,6 +47,11 @@ export component TransactionControl inherits HorizontalLayout {
             accessible-label: "Manual Commit";
             accessible-checkable: true;
             accessible-checked: TxUi.manual;
+            accessible-action-default => {
+                if TxUi.transactional {
+                    TxUi.set-manual(!TxUi.manual);
+                }
+            }
         }
     }
 

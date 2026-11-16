@@ -693,7 +693,7 @@ impl Reach {
         if id == 0 {
             return Ok(());
         }
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = open_connection(&self.client).await?;
         let unblocked: i64 = redis::cmd("CLIENT")
             .arg("UNBLOCK")
             .arg(id)
@@ -756,6 +756,24 @@ impl Held {
     }
 }
 
+/// A multiplexed connection with redis-rs's two default deadlines taken off.
+///
+/// The crate gives every connection a one-second connect timeout and a
+/// half-second response timeout. The second is wrong for a client: `BLPOP k 0`,
+/// `XREAD BLOCK 0` and a `SCAN` over a large keyspace all legitimately outlast
+/// half a second, and each came back as "timed out" with the server still
+/// working. The first is the app's to decide — `Connection::open` already bounds
+/// a connect by the user's own timeout — and one second is too tight for a cold
+/// or busy server, including the second connection a cancel opens.
+async fn open_connection(client: &Client) -> redis::RedisResult<MultiplexedConnection> {
+    let config = redis::AsyncConnectionConfig::new()
+        .set_connection_timeout(None)
+        .set_response_timeout(None);
+    client
+        .get_multiplexed_async_connection_with_config(&config)
+        .await
+}
+
 async fn client_id(conn: &mut MultiplexedConnection) -> Result<i64, RedisError> {
     Ok(redis::cmd("CLIENT").arg("ID").query_async(conn).await?)
 }
@@ -778,7 +796,7 @@ impl RedisSource {
         let client = Client::open(info.set_redis_settings(settings))?;
         // Opened eagerly, so a wrong password is a failure to connect rather
         // than a failure at the first metadata call.
-        let mut conn = client.get_multiplexed_async_connection().await?;
+        let mut conn = open_connection(&client).await?;
         let id = client_id(&mut conn).await?;
         Ok(Self {
             reach: Reach {
@@ -803,7 +821,7 @@ impl RedisSource {
     async fn hold(&self) -> Result<Held, RedisError> {
         let mut slot = Arc::clone(&self.session).lock_owned().await;
         if slot.is_none() {
-            let mut conn = self.client.get_multiplexed_async_connection().await?;
+            let mut conn = open_connection(&self.client).await?;
             let id = client_id(&mut conn).await?;
             self.reach.id.store(id, Ordering::Release);
             *slot = Some(conn);
@@ -815,7 +833,7 @@ impl RedisSource {
     pub(crate) async fn ask(&self, command: Cmd) -> Result<Value, RedisError> {
         let mut slot = self.meta.lock().await;
         if slot.is_none() {
-            *slot = Some(self.client.get_multiplexed_async_connection().await?);
+            *slot = Some(open_connection(&self.client).await?);
         }
         let conn = slot.as_mut().unwrap();
         match command.query_async(conn).await {
@@ -904,7 +922,7 @@ impl RedisSource {
         // A connection of its own, held for as long as somebody is paging. On
         // the session connection a browse would keep every other statement
         // waiting behind a scrollbar.
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = open_connection(&self.client).await?;
         let id = client_id(&mut conn).await?;
         let reach = Reach {
             client: self.client.clone(),

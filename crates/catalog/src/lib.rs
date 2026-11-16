@@ -117,7 +117,8 @@ impl Names {
 
     /// The schema an unqualified name is looked for in.
     ///
-    /// The first one the driver lists, which is the driver's own ordering and
+    /// What the driver says the session resolves names in; failing that, the
+    /// first one it lists, which is the driver's own ordering and
     /// not a guess made here — `schemas()` answers with the navigator root, and
     /// for the databases with no schema layer of their own that is the one
     /// container they have.
@@ -125,7 +126,12 @@ impl Names {
         if let Some(name) = self.default_schema.read().await.clone() {
             return Ok(Some(name));
         }
-        let first = self.schemas().await?.first().cloned();
+        // The server's own answer first; the first listed schema only when the
+        // driver has none, or cannot say.
+        let first = match self.driver.default_schema().await {
+            Ok(Some(name)) => Some(name),
+            _ => self.schemas().await?.first().cloned(),
+        };
         if let Some(name) = &first {
             *self.default_schema.write().await = Some(name.clone());
         }

@@ -338,12 +338,48 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
         .map(|s| slice_chars(&text, s).to_owned())
         .collect();
 
-    // A production tab asks before a statement that changes what a relation is.
-    let production = shell.state.borrow().tabs.active().safety.production;
-    if production && !confirmed && explain.is_none() && splits {
+    // A read-only connection runs nothing that writes: the same refusal the grid's edits give.
+    let safety = shell.state.borrow().tabs.active().safety;
+    if safety.read_only && explain.is_none() {
         let worst = statements
             .iter()
-            .map(|s| dbsql::danger(s, dialect))
+            .map(|s| {
+                if splits {
+                    dbsql::danger(s, dialect)
+                } else {
+                    non_sql_danger(conn.scheme(), s)
+                }
+            })
+            .max()
+            .unwrap_or(dbsql::Danger::Safe);
+        if worst >= dbsql::Danger::Modify
+            && let Err(refusal) = crate::state::safety::guard_safety(&safety)
+        {
+            let mut st = tr.st.borrow_mut();
+            *st = RunState {
+                message: format!("Not run: {refusal} (a {} statement)", worst.name()),
+                ..RunState::default()
+            };
+            drop(st);
+            reset_result(&tr);
+            push(shell);
+            return;
+        }
+    }
+
+    // A production tab asks before a statement that changes what a relation is.
+    let production = shell.state.borrow().tabs.active().safety.production;
+    let redis = conn.scheme() == "redis";
+    if production && !confirmed && explain.is_none() && (splits || redis) {
+        let worst = statements
+            .iter()
+            .map(|s| {
+                if redis {
+                    redis_danger(s)
+                } else {
+                    dbsql::danger(s, dialect)
+                }
+            })
             .max()
             .unwrap_or(dbsql::Danger::Safe);
         if worst >= dbsql::Danger::Dangerous {
@@ -617,6 +653,12 @@ fn apply(shell: &Rc<Shell>, key: Key, number: u64, event: Event) {
                 if !st.is_script {
                     match &ending {
                         Ending::Failed(message) => {
+                            // A driver that fails on its first page (Elasticsearch) has already
+                            // announced columns; an empty grid would hide the message below.
+                            if st.held == Some(index) && tr.model.rows() == 0 {
+                                st.held = None;
+                                reset_result(&tr);
+                            }
                             st.message = message.clone();
                             st.message_is_error = true;
                         }
@@ -684,12 +726,248 @@ fn apply(shell: &Rc<Shell>, key: Key, number: u64, event: Event) {
         }
     }
     push(shell);
+    // A statement in manual-commit mode opens (or a failure leaves open) a transaction: the
+    // Commit / Rollback buttons and the "transaction open" mark follow the session.
+    crate::editing::push(shell);
     if failed_statement {
         // One immediate ping: a statement that failed because the connection is gone says so now.
         crate::health::statement_failed(shell, key.0);
     }
     if let Some((byte, snapshot)) = caret {
         place_caret(shell, key, byte, &snapshot);
+    }
+}
+
+/// Whether a Redis or MongoDB statement writes (`Modify`) or only reads (`Safe`), for the
+/// read-only guard: SQL's classifier does not read either language. Redis is a deny list (its
+/// command set is open-ended and most of it reads); MongoDB is an allow list, because a command
+/// document that is not a known read is better refused than run on a connection that promised
+/// not to write; Elasticsearch and etcd are classified by method / command. Other schemes are not
+/// classified here.
+fn non_sql_danger(scheme: &str, statement: &str) -> dbsql::Danger {
+    const REDIS_WRITES: &[&str] = &[
+        "SET",
+        "SETNX",
+        "SETEX",
+        "PSETEX",
+        "MSET",
+        "MSETNX",
+        "SETRANGE",
+        "SETBIT",
+        "APPEND",
+        "GETSET",
+        "GETDEL",
+        "GETEX",
+        "INCR",
+        "INCRBY",
+        "INCRBYFLOAT",
+        "DECR",
+        "DECRBY",
+        "DEL",
+        "UNLINK",
+        "EXPIRE",
+        "PEXPIRE",
+        "EXPIREAT",
+        "PEXPIREAT",
+        "PERSIST",
+        "RENAME",
+        "RENAMENX",
+        "MOVE",
+        "COPY",
+        "RESTORE",
+        "SORT",
+        "HSET",
+        "HSETNX",
+        "HMSET",
+        "HDEL",
+        "HINCRBY",
+        "HINCRBYFLOAT",
+        "LPUSH",
+        "RPUSH",
+        "LPUSHX",
+        "RPUSHX",
+        "LPOP",
+        "RPOP",
+        "LSET",
+        "LINSERT",
+        "LREM",
+        "LTRIM",
+        "LMOVE",
+        "RPOPLPUSH",
+        "BLPOP",
+        "BRPOP",
+        "BLMOVE",
+        "BRPOPLPUSH",
+        "LMPOP",
+        "BLMPOP",
+        "SADD",
+        "SREM",
+        "SPOP",
+        "SMOVE",
+        "SINTERSTORE",
+        "SUNIONSTORE",
+        "SDIFFSTORE",
+        "ZADD",
+        "ZREM",
+        "ZINCRBY",
+        "ZPOPMIN",
+        "ZPOPMAX",
+        "BZPOPMIN",
+        "BZPOPMAX",
+        "ZMPOP",
+        "BZMPOP",
+        "ZREMRANGEBYRANK",
+        "ZREMRANGEBYSCORE",
+        "ZREMRANGEBYLEX",
+        "ZUNIONSTORE",
+        "ZINTERSTORE",
+        "ZDIFFSTORE",
+        "ZRANGESTORE",
+        "PFADD",
+        "PFMERGE",
+        "GEOADD",
+        "GEOSEARCHSTORE",
+        "BITOP",
+        "BITFIELD",
+        "XADD",
+        "XDEL",
+        "XTRIM",
+        "XGROUP",
+        "XACK",
+        "XCLAIM",
+        "XAUTOCLAIM",
+        "XREADGROUP",
+        "XSETID",
+        "JSON.SET",
+        "JSON.DEL",
+        "FLUSHDB",
+        "FLUSHALL",
+        "SWAPDB",
+        "EVAL",
+        "EVALSHA",
+        "EVAL_RO",
+        "FCALL",
+        "FUNCTION",
+        "SCRIPT",
+        "PUBLISH",
+        "SPUBLISH",
+        "CONFIG",
+        "SHUTDOWN",
+        "DEBUG",
+        "REPLICAOF",
+        "SLAVEOF",
+        "MIGRATE",
+        "ACL",
+        "BGSAVE",
+        "BGREWRITEAOF",
+        "SAVE",
+        "MODULE",
+        "CLIENT",
+    ];
+    const MONGO_READS: &[&str] = &[
+        "find",
+        "aggregate",
+        "count",
+        "distinct",
+        "explain",
+        "listCollections",
+        "listIndexes",
+        "listDatabases",
+        "getMore",
+        "ping",
+        "buildInfo",
+        "hello",
+        "isMaster",
+        "dbStats",
+        "collStats",
+        "serverStatus",
+        "connectionStatus",
+        "hostInfo",
+        "listSearchIndexes",
+    ];
+    // Elasticsearch: a request is `METHOD /path` (+ body), or SQL. GET and HEAD read; POST reads
+    // only on the endpoints that take a body to ask a question (an allow list, as for MongoDB);
+    // every other method writes. etcd: `put` and `del` write.
+    const ES_READ_ENDPOINTS: &[&str] = &[
+        "_search",
+        "_count",
+        "_msearch",
+        "_mget",
+        "_mtermvectors",
+        "_termvectors",
+        "_validate",
+        "_explain",
+        "_field_caps",
+        "_analyze",
+        "_sql",
+        "_eql",
+        "_async_search",
+        "_knn_search",
+        "_terms_enum",
+        "_render",
+        "_rank_eval",
+    ];
+    let write = if scheme.starts_with("elasticsearch") {
+        let head = statement.trim_start();
+        let mut words = head.split_whitespace();
+        let method = words.next().unwrap_or_default().to_ascii_uppercase();
+        let path = words.next().unwrap_or_default();
+        match method.as_str() {
+            "GET" | "HEAD" => false,
+            "POST" => {
+                let path = path.split('?').next().unwrap_or_default();
+                !path.split('/').any(|seg| ES_READ_ENDPOINTS.contains(&seg))
+            }
+            // SQL (`SELECT`, `SHOW`, `DESCRIBE`) and anything the driver will not parse.
+            "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "" => false,
+            _ => true,
+        }
+    } else if scheme.starts_with("etcd") {
+        statement
+            .split_whitespace()
+            .next()
+            .is_some_and(|c| matches!(c.to_ascii_lowercase().as_str(), "put" | "del"))
+    } else if scheme == "redis" {
+        statement
+            .split_whitespace()
+            .next()
+            .is_some_and(|c| REDIS_WRITES.contains(&c.to_ascii_uppercase().as_str()))
+    } else if scheme.starts_with("mongodb") {
+        match serde_json::from_str::<serde_json::Value>(statement.trim()) {
+            Ok(serde_json::Value::Object(command)) => match command.keys().next() {
+                // `$out` / `$merge` make an aggregate write a collection.
+                Some(verb) if verb == "aggregate" => {
+                    statement.contains("\"$out\"") || statement.contains("\"$merge\"")
+                }
+                Some(verb) => !MONGO_READS.contains(&verb.as_str()),
+                None => false,
+            },
+            // Not a command document: the driver will say so; nothing is written.
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if write {
+        dbsql::Danger::Modify
+    } else {
+        dbsql::Danger::Safe
+    }
+}
+
+/// What a Redis command can destroy. SQL's classifier does not read Redis, so a production
+/// connection would run `FLUSHDB` without a word; only the commands that empty or stop a server
+/// are named here (everything else is left as it was: not asked about).
+fn redis_danger(command: &str) -> dbsql::Danger {
+    match command
+        .split_whitespace()
+        .next()
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        Some("FLUSHDB" | "FLUSHALL") => dbsql::Danger::Fatal,
+        Some("SHUTDOWN" | "DEBUG" | "REPLICAOF" | "SLAVEOF") => dbsql::Danger::Dangerous,
+        _ => dbsql::Danger::Safe,
     }
 }
 
@@ -1040,6 +1318,37 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
 mod tests {
     use super::*;
     use dbengine::ConnectRequest;
+
+    #[test]
+    fn a_read_only_connection_recognises_elasticsearch_and_etcd_writes() {
+        use dbsql::Danger::{Modify, Safe};
+        let es = |s: &str| non_sql_danger("elasticsearch", s);
+        for write in [
+            "DELETE /orders",
+            "PUT /orders\n{}",
+            "POST /orders/_doc\n{\"a\":1}",
+            "post /orders/_delete_by_query\n{}",
+            "POST /_bulk\n{}",
+            "DELETE /_search/scroll",
+        ] {
+            assert_eq!(es(write), Modify, "{write}");
+        }
+        for read in [
+            "GET /_cat/indices",
+            "HEAD /orders",
+            "POST /orders/_search?size=2\n{}",
+            "POST /orders/_count",
+            "SELECT * FROM orders",
+            "show tables",
+        ] {
+            assert_eq!(es(read), Safe, "{read}");
+        }
+        let etcd = |s: &str| non_sql_danger("etcds", s);
+        assert_eq!(etcd("put k v"), Modify);
+        assert_eq!(etcd("DEL --prefix k"), Modify);
+        assert_eq!(etcd("get --prefix k"), Safe);
+    }
+
     use std::sync::Mutex;
 
     async fn sqlite() -> (tempfile::TempDir, Arc<Connection>) {

@@ -429,14 +429,32 @@ async fn the_cursor_pages_the_keyspace_forward() {
 #[tokio::test]
 #[ignore = "requires a Redis server"]
 async fn cancelling_a_blocking_command_stops_it_without_ending_the_session() {
-    let (source, _conn) = fixture(6).await;
+    let (source, mut conn) = fixture(6).await;
     let source = Arc::new(source);
 
     let running = Arc::clone(&source);
     let blocked = tokio::spawn(async move { running.query("BLPOP nothing 0", 10).await });
-    // Long enough for the command to have reached the server and blocked; the
-    // assertion below fails loudly rather than hanging if it has not.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Until the server says a client is blocked, rather than for a fixed time:
+    // 200 ms was enough on an idle machine and not when a dozen test processes
+    // were starting at once, and a cancel sent before the command arrives has
+    // nothing to unblock. Fails after ten seconds rather than hanging.
+    let mut waited = Duration::ZERO;
+    loop {
+        let info: String = redis::cmd("INFO")
+            .arg("clients")
+            .query_async(&mut conn)
+            .await
+            .expect("INFO clients");
+        if info.lines().any(|l| l.trim() == "blocked_clients:1") {
+            break;
+        }
+        assert!(
+            waited < Duration::from_secs(10),
+            "the command never blocked on the server"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += Duration::from_millis(20);
+    }
     source.cancel().await.expect("cancel should be delivered");
 
     let outcome = blocked.await.expect("the task should not panic");
@@ -493,7 +511,28 @@ async fn cancelling_a_browse_ends_the_connection_and_says_it_was_cancelled() {
     let running = Arc::clone(&source);
     let browsing =
         tokio::spawn(async move { running.query("SELECT 3\nSCAN 0 TYPE string", 100).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Not a fixed sleep: wait until the server itself has seen the browse's first SCAN (a client's
+    // `cmd=` in CLIENT LIST is the last command it ran), so the cancel cannot beat the statement
+    // to the server on a loaded host.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let clients: String = redis::cmd("CLIENT")
+            .arg("LIST")
+            .query_async(&mut conn)
+            .await
+            .expect("CLIENT LIST");
+        if clients
+            .lines()
+            .any(|l| l.contains(" db=3 ") && l.contains(" cmd=scan"))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server never saw the SCAN"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     source.cancel().await.expect("cancel should be delivered");
 
     let err = browsing
@@ -620,7 +659,10 @@ async fn a_command_that_fails_points_at_its_own_line() {
 #[tokio::test]
 #[ignore = "requires a Redis server"]
 async fn the_count_on_a_browse_is_the_number_of_rows_it_stops_at() {
-    let (source, mut conn) = fixture(12).await;
+    // Database 9, which no other test touches: this one counts every key in the
+    // database, and sharing 12 with the RESP-type test made the count 101
+    // whenever that test's seed was in place.
+    let (source, mut conn) = fixture(9).await;
     let mut seed = redis::pipe();
     for i in 1..=100 {
         seed.cmd("SET").arg(format!("nums:{i}")).arg(i).ignore();
@@ -631,7 +673,7 @@ async fn the_count_on_a_browse_is_the_number_of_rows_it_stops_at() {
         let source = &source;
         async move {
             let statement = source.browse(&Browse {
-                schema: "db12",
+                schema: "db9",
                 relation: "string",
                 filter: None,
                 order: None,

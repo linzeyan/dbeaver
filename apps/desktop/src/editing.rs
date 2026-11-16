@@ -35,7 +35,7 @@ use crate::state::{TabId, ViewTab};
 use crate::store::history::Origin;
 
 /// `GridMetrics.row-height` in grid.slint.
-const ROW_HEIGHT: f32 = 24.0;
+pub(crate) const ROW_HEIGHT: f32 = 24.0;
 
 // ---- per-tab state ----------------------------------------------------------------------------
 

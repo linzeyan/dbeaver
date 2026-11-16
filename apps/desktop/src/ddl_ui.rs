@@ -801,21 +801,44 @@ fn apply(shell: &Rc<Shell>) {
     };
     shell.render();
     let in_transaction = !input.needs_no_transaction();
+    // The relation this tab is reading is about to change under its open cursor: close the cursor
+    // first, or the statement waits for the cursor's transaction (and its lock) for ever.
+    let slot = match &input {
+        Input::Relation { schema, name, .. } => {
+            crate::content::slot_showing(shell, tab, schema, name)
+        }
+        _ => None,
+    };
+    let released = slot.is_some();
     bridge::spawn(
         &ui.as_weak(),
         async move {
+            if let Some(slot) = &slot {
+                crate::content::release_cursor(&conn, slot).await;
+            }
             dbengine::ops::ddl::apply(&conn, &sql, in_transaction)
                 .await
                 .map_err(|e| e.to_string())
         },
         move |_ui, result: Result<(), String>| {
-            with_shell(|shell| applied(shell, tab, input, result))
+            with_shell(|shell| applied(shell, tab, input, result, released))
         },
     );
 }
 
-fn applied(shell: &Rc<Shell>, tab: TabId, input: Input, result: Result<(), String>) {
+fn applied(
+    shell: &Rc<Shell>,
+    tab: TabId,
+    input: Input,
+    result: Result<(), String>,
+    released: bool,
+) {
     if let Err(message) = result {
+        if released {
+            // The browse's cursor was closed for the statement, which did not change anything:
+            // read the relation again so paging keeps working.
+            crate::content::rebrowse(shell, tab);
+        }
         if let Some(plan) = shell.ddl.plan.borrow_mut().as_mut() {
             plan.applying = false;
             plan.failure = Some(message);

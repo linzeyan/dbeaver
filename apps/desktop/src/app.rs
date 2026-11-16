@@ -167,6 +167,27 @@ pub struct Started {
     pub(crate) shell: Rc<Shell>,
 }
 
+impl Started {
+    /// Whether the Settings window (once opened) resolves to the dark theme; a test seam.
+    pub fn settings_window_dark(&self) -> Option<bool> {
+        let window = self.shell.settings_window.borrow();
+        window.as_ref().map(|w| w.global::<Theme>().get_dark())
+    }
+
+    /// What `run` does once the event loop has ended: write the session the next start restores.
+    /// A method so a test can end a "run" the same way without an event loop of its own.
+    pub fn write_session(&self) {
+        crate::session_ui::write(&self.shell);
+    }
+
+    /// What the window-activation handler does (`session_ui`, macOS app delegate): ask every
+    /// connected tab whether its connection is still there. A method so a test can trigger the
+    /// same ping without a native window event.
+    pub fn ping_all(&self) {
+        crate::health::ping_all(&self.shell);
+    }
+}
+
 /// The number of connection kinds the status bar reports. Async because the real
 /// startup work of later phases will be; the bridge runs it on the tokio runtime.
 async fn catalog_kinds() -> usize {
@@ -187,6 +208,15 @@ pub fn finish_startup_blocking(ui: &AppWindow) {
 /// show it and does not start background work: [`run`] and the screenshot mode
 /// differ only in what they do next.
 pub fn start(args: &Args) -> Result<Started, Box<dyn std::error::Error>> {
+    start_with_vault(args, Box::new(secrets::Keyring))
+}
+
+/// [`start`] with the credential store chosen by the caller: the integration tests pass an
+/// in-memory one, because the real Keychain must not be touched from a test.
+pub fn start_with_vault(
+    args: &Args,
+    vault: Box<dyn secrets::Vault>,
+) -> Result<Started, Box<dyn std::error::Error>> {
     let ui = AppWindow::new()?;
     if let Some(dark) = args.dark {
         ui.global::<Theme>()
@@ -205,7 +235,7 @@ pub fn start(args: &Args) -> Result<Started, Box<dyn std::error::Error>> {
         }),
         tabs,
         ui: ui.as_weak(),
-        page: RefCell::new(Page::load(paths::config_dir(), Box::new(secrets::Keyring))),
+        page: RefCell::new(Page::load(paths::config_dir(), vault)),
         rows: Rc::new(VecModel::default()),
         dialog: RefCell::new(Dialog::None),
         nav_rows: Rc::new(VecModel::default()),
@@ -322,8 +352,18 @@ pub fn start(args: &Args) -> Result<Started, Box<dyn std::error::Error>> {
             }
         }
     });
-    ui.on_show_about(move || {
-        let _ = about.show();
+    ui.on_show_about({
+        let ui = ui.as_weak();
+        move || {
+            // The dialog is a window of its own with its own `Theme`: give it the main window's
+            // appearance each time (`--appearance`, or the Appearance setting), or it stays light.
+            if let Some(ui) = ui.upgrade() {
+                about
+                    .global::<Theme>()
+                    .set_appearance(ui.global::<Theme>().get_appearance());
+            }
+            let _ = about.show();
+        }
     });
 
     shell.render();
@@ -337,7 +377,9 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     // Before the first window: the handler hears about window activation (to ping the tabs) and
     // the Quit item is pointed at the window's own close, which asks about unsaved work.
     crate::session_ui::install_backend()?;
-    let Started { ui, shell } = start(args)?;
+    let started = start(args)?;
+    let ui = &started.ui;
+    let shell = &started.shell;
 
     // The round trip every later phase relies on: work on the tokio runtime, result
     // applied on the UI thread.
@@ -355,7 +397,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     slint::run_event_loop()?;
     // The window is gone, and with it any unsaved-work question: write what was open.
-    crate::session_ui::write(&shell);
+    started.write_session();
 
     if args.smoke {
         println!(

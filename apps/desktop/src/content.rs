@@ -573,6 +573,29 @@ fn spawn_close(conn: Arc<Connection>, slot: Slot) {
     });
 }
 
+/// The cursor slot of this tab's Content browse when it is showing `schema`.`name` (`None`
+/// when it is browsing something else, or nothing).
+pub(crate) fn slot_showing(
+    shell: &Rc<Shell>,
+    tab: TabId,
+    schema: &str,
+    name: &str,
+) -> Option<Slot> {
+    let tc = shell.content.get(tab)?;
+    let shows = tc.target().is_some_and(|(s, r)| s == schema && r == name);
+    shows.then(|| tc.slot.clone())
+}
+
+/// Closes the cursor in `slot`, waiting for any fetch that is mid-way. A schema change to the
+/// relation being browsed must not queue behind its read transaction (PostgreSQL: a cursor that
+/// is not at its end holds an ACCESS SHARE lock; DROP/ALTER wait for it forever).
+pub(crate) async fn release_cursor(conn: &Arc<Connection>, slot: &Slot) {
+    let _lane = conn.lane().await;
+    if let Some(mut old) = slot.lock().await.take() {
+        let _ = old.close().await;
+    }
+}
+
 /// Ends whatever is in flight and makes its answer stale.
 fn invalidate_inflight(tc: &TabContent) {
     let task = {
@@ -873,7 +896,16 @@ async fn fetch(conn: Arc<Connection>, slot: Slot, generation: Generation, number
     let fetched: DbResult<Option<RecordBatch>> = cursor.fetch().await;
     match fetched {
         Ok(Some(batch)) => Page::Batch(batch),
-        Ok(None) => Page::End,
+        Ok(None) => {
+            // Read to the end: nothing more will be asked of it, and a server-side cursor that
+            // stays open keeps its transaction (PostgreSQL: idle in transaction, holding an
+            // ACCESS SHARE lock on the table) — which makes a DROP or ALTER of this table from
+            // the navigator wait forever. Close it now, under the lane and the slot we hold.
+            if let Some(mut done) = guard.take() {
+                let _ = done.close().await;
+            }
+            Page::End
+        }
         Err(e) if e.is_cancelled() => Page::Cancelled,
         Err(e) => Page::Failed(e.to_string()),
     }
@@ -1123,6 +1155,23 @@ fn fetched(shell: &Rc<Shell>, tab: TabId, number: u64, page: Page) {
     push(shell);
     if failed {
         crate::health::statement_failed(shell, tab);
+    } else {
+        prefetch_after_page(shell, tab, &tc);
+    }
+}
+
+/// The grid asks for the next page only when its viewport or content height *changes*. A reload
+/// whose first page has the same height as the one it replaced (a re-sort of a table that
+/// fits the window) changes neither, so nothing would ever ask again and the status line would
+/// stay at "5+ rows". After each page, ask the same question with what the grid last reported.
+fn prefetch_after_page(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>) {
+    let Some(ui) = shell.ui.upgrade() else {
+        return;
+    };
+    let g = ui.global::<ContentState>();
+    let content = tc.model.rows() as f32 * crate::editing::ROW_HEIGHT;
+    if near_end(g.get_viewport_y(), g.get_visible_height(), content) {
+        request_fetch(shell, tab, tc);
     }
 }
 
