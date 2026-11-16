@@ -94,7 +94,7 @@ impl Default for Settings {
 }
 
 /// The panel's drag range, shared with the window so a stored width can never exceed it.
-pub const LIBRARY_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 260..=640;
+pub const LIBRARY_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 260..=420;
 
 const KNOWN: [&str; 14] = [
     "reopen_tabs",
@@ -256,7 +256,7 @@ mod tests {
         let map = serde_json::json!({"sql_library_width": 5000});
         let wide = Settings::from_map(map.as_object().unwrap().clone());
         assert_eq!(
-            wide.sql_library_width, 640,
+            wide.sql_library_width, 420,
             "a hand edit cannot push it off the window"
         );
     }

@@ -57,7 +57,7 @@ fn the_panel_keeps_its_width_and_open_state_across_a_restart() {
     assert!((width(ui) - 370.0).abs() <= 2.0, "{}", width(ui));
     // Past either end the width stops at the limits, which the window enforces by itself.
     drag_edge(ui, 50.0);
-    assert_eq!(width(ui), 640.0);
+    assert_eq!(width(ui), 420.0);
     drag_edge(ui, 1399.0);
     assert_eq!(width(ui), 260.0);
     drag_edge(ui, 1400.0 - 260.0 + 3.0 - 140.0);

@@ -2,7 +2,7 @@ import { LineEdit, ComboBox, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ContentState } from "content-state.slint";
 import { EditUi } from "editbar.slint";
-import { IconButton } from "iconbutton.slint";
+import { IconButton, ToolbarFit } from "iconbutton.slint";
 
 component Label {
     in property <string> text;
@@ -97,7 +97,65 @@ component FilterRow {
     }
 }
 
+// Refresh, Add Row, Save, Discard. Their own row so that the filter bar can move them under the fields.
+component FilterActions inherits HorizontalLayout {
+    in property <bool> compact;
+    spacing: Theme.space-xs;
+    alignment: end;
+
+    IconButton {
+        icon: @image-url("icons/refresh-cw.svg");
+        text: "Refresh";
+        compact: root.compact;
+        label: "Reload rows";
+        clicked => {
+            ContentState.filter-apply();
+        }
+    }
+
+    IconButton {
+        icon: @image-url("icons/plus.svg");
+        text: "Add Row";
+        compact: root.compact;
+        label: "Add a row";
+        enabled: EditUi.editable;
+        clicked => {
+            EditUi.add-row();
+        }
+    }
+
+    IconButton {
+        icon: @image-url("icons/check.svg");
+        text: "Save";
+        compact: root.compact;
+        label: "Save the changes";
+        enabled: EditUi.has-staged;
+        tint: EditUi.has-staged ? Theme.accent-execute : Theme.text-secondary;
+        clicked => {
+            EditUi.save();
+        }
+    }
+
+    IconButton {
+        icon: @image-url("icons/rotate-ccw.svg");
+        text: "Discard";
+        compact: root.compact;
+        label: "Discard the changes";
+        enabled: EditUi.has-staged;
+        clicked => {
+            EditUi.discard();
+        }
+    }
+}
+
 export component FilterBar {
+    // Content widths at which the buttons lose their captions (all four captioned need about 815 px
+    // with both fields at 160), then drop under the fields (fields plus four icons need about 620).
+    // The fields keep 160px each rather than shrink to a few characters, so a bar too narrow for
+    // both plus the icons wraps instead of clipping (tests/ui_toolbar_fit.rs).
+    private property <bool> compact: ToolbarFit.content-width < 840px;
+    private property <bool> wrap: ToolbarFit.content-width < 620px;
+
     VerticalLayout {
         padding: Theme.space-s;
         spacing: Theme.space-xs;
@@ -119,7 +177,7 @@ export component FilterBar {
 
             LineEdit {
                 horizontal-stretch: 3;
-                min-width: 120px;
+                min-width: 160px;
                 text: ContentState.custom;
                 enabled: !ContentState.custom-read-only;
                 read-only: ContentState.custom-read-only;
@@ -148,7 +206,7 @@ export component FilterBar {
 
             if !ContentState.custom-only: LineEdit {
                 horizontal-stretch: 2;
-                min-width: 100px;
+                min-width: 160px;
                 text: ContentState.order-by;
                 accessible-label: "ORDER BY";
                 placeholder-text: "e.g. name DESC, id";
@@ -160,45 +218,13 @@ export component FilterBar {
                 }
             }
 
-            IconButton {
-                icon: @image-url("icons/refresh-cw.svg");
-                text: "Refresh";
-                label: "Reload rows";
-                clicked => {
-                    ContentState.filter-apply();
-                }
+            if !root.wrap: FilterActions {
+                compact: root.compact;
             }
+        }
 
-            IconButton {
-                icon: @image-url("icons/plus.svg");
-                text: "Add Row";
-                label: "Add a row";
-                enabled: EditUi.editable;
-                clicked => {
-                    EditUi.add-row();
-                }
-            }
-
-            IconButton {
-                icon: @image-url("icons/check.svg");
-                text: "Save";
-                label: "Save the changes";
-                enabled: EditUi.has-staged;
-                tint: EditUi.has-staged ? Theme.accent-execute : Theme.text-secondary;
-                clicked => {
-                    EditUi.save();
-                }
-            }
-
-            IconButton {
-                icon: @image-url("icons/rotate-ccw.svg");
-                text: "Discard";
-                label: "Discard the changes";
-                enabled: EditUi.has-staged;
-                clicked => {
-                    EditUi.discard();
-                }
-            }
+        if root.wrap: FilterActions {
+            compact: true;
         }
     }
 }

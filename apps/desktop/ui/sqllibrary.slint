@@ -305,7 +305,7 @@ export component SqlLibrary inherits Rectangle {
         width: 6px;
         mouse-cursor: MouseCursor.col-resize;
         moved => {
-            QueryUi.library-width = Math.max(260px, Math.min(640px, QueryUi.library-width - (self.mouse-x - self.pressed-x)));
+            QueryUi.library-width = Math.max(260px, Math.min(420px, QueryUi.library-width - (self.mouse-x - self.pressed-x)));
         }
         pointer-event(e) => {
             if e.kind == PointerEventKind.up {

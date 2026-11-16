@@ -1,5 +1,12 @@
 import { Theme } from "theme.slint";
 
+// The width the content area gets (window minus sidebar and SQL Library), set by the window. The
+// toolbars choose captions or icons from it rather than from their own width: a row's width feeds
+// back through its children's preferred widths, and a caption that depends on it is a binding loop.
+export global ToolbarFit {
+    in-out property <length> content-width: 1000px;
+}
+
 // A Lucide icon (ui/icons/, tinted from `Theme`) with an optional caption, dbx's toolbar style.
 // A disabled one fades instead of vanishing so the toolbar does not jump around.
 export component IconButton {
@@ -12,10 +19,20 @@ export component IconButton {
     in property <bool> checkable: false;
     in property <bool> checked: false;
     in property <color> tint: Theme.text-secondary;
+    // The row is short of room: the caption goes, the icon stays, and the tooltip says what the
+    // caption was. One switch here instead of per-button width tests; the row sets it from its own
+    // width. The accessible label does not depend on it.
+    in property <bool> compact: false;
     callback clicked();
+
+    private property <string> tip: root.label != "" ? root.label : root.text;
+    private property <bool> captioned: root.text != "" && !root.compact;
 
     height: 28px;
     preferred-width: row.preferred-width;
+    // The icon-only size, whatever the caption: a minimum that followed `compact` would loop with
+    // the row's width, which is what sets `compact`.
+    min-width: 28px;
     horizontal-stretch: 0;
 
     Rectangle {
@@ -23,9 +40,13 @@ export component IconButton {
         background: !root.enabled ? transparent : (ta.pressed ? Theme.surface-overlay : (ta.has-hover || root.active ? Theme.surface-raised : transparent));
         opacity: root.enabled ? 1 : 0.4;
 
+        if root.compact && root.text != "": Tooltip {
+            text: @markdown("\{root.tip}");
+        }
+
         row := HorizontalLayout {
-            padding-left: root.text == "" ? 7px : 8px;
-            padding-right: root.text == "" ? 7px : 10px;
+            padding-left: root.captioned ? 8px : 7px;
+            padding-right: root.captioned ? 10px : 7px;
             spacing: 5px;
             alignment: center;
 
@@ -37,7 +58,7 @@ export component IconButton {
                 y: (parent.height - self.height) / 2;
             }
 
-            if root.text != "": Text {
+            if root.captioned: Text {
                 text: root.text;
                 color: Theme.text-primary;
                 font-size: 12px;

@@ -5,7 +5,7 @@ import { QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, Pla
 import { ColorDot } from "connections.slint";
 import { DriverBadge } from "badge.slint";
 import { SqlEditor } from "editor.slint";
-import { IconButton } from "iconbutton.slint";
+import { IconButton, ToolbarFit } from "iconbutton.slint";
 import { TransactionControl } from "transaction.slint";
 
 // One row of the Summary: # · status chip · statement (and the server's message when it failed)
@@ -341,10 +341,12 @@ component TargetButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> open;
     in property <string> label;
+    in property <length> min-text: 78px;
     callback clicked();
 
     height: 28px;
     preferred-width: row.preferred-width;
+    min-width: row.min-width;
     horizontal-stretch: 0;
     border-radius: 5px;
     border-width: 1px;
@@ -367,7 +369,10 @@ component TargetButton inherits Rectangle {
             y: (parent.height - self.height) / 2;
         }
 
+        // Never shrinks to a bare "…": about ten characters stay ("Shop (SQLi…"), or the whole text
+        // when it is shorter.
         Text {
+            min-width: min(root.min-text, self.preferred-width);
             text: root.text != "" ? root.text : root.placeholder;
             color: root.text != "" ? Theme.text-primary : Theme.text-tertiary;
             font-size: 12px;
@@ -464,6 +469,14 @@ component TargetItem inherits Rectangle {
 
 // A Query tab: toolbar, editor, outcome list, results.
 export component QueryPane inherits Rectangle {
+    // Content widths at which captions give way, from the row as laid out (tests/ui_toolbar_fit.rs
+    // prints each control's width). Everything captioned needs about 740 px beside the pickers'
+    // minimums (+130 for "transaction open", +90 for Show Plan), so History, Show Plan and the
+    // transaction controls go icon-only below 960; with those as icons Run, Run Script, Explain and
+    // Format still fit captioned down to about 610, so they go below 640.
+    private property <bool> compact-right: ToolbarFit.content-width < 960px;
+    private property <bool> compact-left: ToolbarFit.content-width < 640px;
+
     // Rust asks for a caret by bumping `QueryUi.select-serial`.
     private property <int> select-serial: QueryUi.select-serial;
     changed select-serial => {
@@ -475,6 +488,8 @@ export component QueryPane inherits Rectangle {
         // Toolbar, dbx order: the execution target, Run (Stop takes its slot while running), Run
         // Script, Explain, Format, then History at the right. Icons from ui/icons, labels stay the
         // accessible names.
+        // Labels go before icons do, the right side first (dbx compacts the same way): see
+        // `compact-right` and `compact-left` for the widths.
         bar := HorizontalLayout {
             padding: Theme.space-s;
             spacing: Theme.space-xs;
@@ -508,6 +523,7 @@ export component QueryPane inherits Rectangle {
                 icon: QueryUi.running ? @image-url("icons/square.svg") : @image-url("icons/play.svg");
                 tint: QueryUi.running ? Theme.semantic-danger : Theme.accent-execute;
                 text: QueryUi.running ? "Stop" : "Run";
+                compact: root.compact-left;
                 enabled: QueryUi.running || QueryUi.can-run;
                 clicked => {
                     if QueryUi.running {
@@ -521,6 +537,7 @@ export component QueryPane inherits Rectangle {
             IconButton {
                 icon: @image-url("icons/list-video.svg");
                 text: "Run Script";
+                compact: root.compact-left;
                 enabled: QueryUi.can-run;
                 clicked => {
                     QueryUi.run-script();
@@ -530,6 +547,7 @@ export component QueryPane inherits Rectangle {
             IconButton {
                 icon: @image-url("icons/git-branch.svg");
                 text: "Explain";
+                compact: root.compact-left;
                 enabled: QueryUi.can-run && QueryUi.can-explain && !QueryUi.running;
                 clicked => {
                     QueryUi.explain();
@@ -539,6 +557,7 @@ export component QueryPane inherits Rectangle {
             IconButton {
                 icon: @image-url("icons/text-align-start.svg");
                 text: "Format";
+                compact: root.compact-left;
                 enabled: QueryUi.can-run && QueryUi.can-format;
                 clicked => {
                     QueryUi.format();
@@ -552,6 +571,7 @@ export component QueryPane inherits Rectangle {
             IconButton {
                 icon: @image-url("icons/clock-fading.svg");
                 text: "History";
+                compact: root.compact-right;
                 label: "History and Favorites";
                 active: QueryUi.history-open;
                 clicked => {
@@ -563,12 +583,15 @@ export component QueryPane inherits Rectangle {
             if QueryUi.has-plan: IconButton {
                 icon: @image-url("icons/git-branch.svg");
                 text: QueryUi.showing-plan ? "Show Result" : "Show Plan";
+                compact: root.compact-right;
                 clicked => {
                     QueryUi.showing-plan = !QueryUi.showing-plan;
                 }
             }
 
-            TransactionControl { }
+            TransactionControl {
+                compact: root.compact-right;
+            }
         }
 
         if QueryUi.target-error != "": Rectangle {

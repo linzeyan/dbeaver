@@ -17,6 +17,9 @@ export global TxUi {
 // In a toolbar: the mode switch, Commit and Rollback, and a warning while work is pending. The
 // state is the session's, so every tab on the connection shows the same.
 export component TransactionControl inherits HorizontalLayout {
+    // The toolbar is short of room: icon-only buttons and a shorter warning.
+    in property <bool> compact: false;
+
     spacing: Theme.space-xs;
     alignment: end;
 
@@ -25,6 +28,7 @@ export component TransactionControl inherits HorizontalLayout {
     IconButton {
         icon: @image-url("icons/layers.svg");
         text: "Manual Commit";
+        compact: root.compact;
         enabled: TxUi.transactional;
         checkable: true;
         checked: TxUi.manual;
@@ -38,6 +42,7 @@ export component TransactionControl inherits HorizontalLayout {
     IconButton {
         icon: @image-url("icons/check.svg");
         text: "Commit";
+        compact: root.compact;
         enabled: TxUi.open;
         tint: Theme.accent-execute;
         clicked => {
@@ -48,6 +53,7 @@ export component TransactionControl inherits HorizontalLayout {
     IconButton {
         icon: @image-url("icons/rotate-ccw.svg");
         text: "Rollback";
+        compact: root.compact;
         enabled: TxUi.open;
         clicked => {
             TxUi.rollback();
@@ -56,12 +62,14 @@ export component TransactionControl inherits HorizontalLayout {
 
     if TxUi.open: Rectangle {
         height: 28px;
-        min-width: 130px;
+        min-width: 28px;
+        preferred-width: root.compact ? 28px : 130px;
         border-radius: 6px;
         background: Theme.semantic-warning.with-alpha(0.25);
 
         Text {
-            text: "⚠ transaction open";
+            text: root.compact ? "⚠" : "⚠ transaction open";
+            accessible-label: "⚠ transaction open";
             color: Theme.semantic-warning;
             font-size: 12px;
             font-weight: 600;

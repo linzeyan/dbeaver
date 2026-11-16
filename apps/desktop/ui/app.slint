@@ -20,6 +20,7 @@ import { LivePane, LiveUi } from "live.slint";
 import { EditUi, AskUi, ContentSel, PreviewDialog, NoticeStrip } from "editbar.slint";
 import { TxUi } from "transaction.slint";
 import { ObjectBar } from "objectbar.slint";
+import { ToolbarFit } from "iconbutton.slint";
 import { StructurePane, StructureState, SectionRow } from "structure.slint";
 import { QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
 import { ProcessesUi, ProcRow, ProcessesSheet } from "processes.slint";
@@ -33,6 +34,17 @@ import { EmptyState, EmptyUi, RecentRow } from "emptystate.slint";
 export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, KindInfo, ConnForm, EmptyUi, RecentRow }
 
 export component AppWindow inherits Window {
+    // The SQL Library's width: the stored one, kept within the window so that the content keeps
+    // 600px (the narrowest the Query toolbar and the filter bar fit in without clipping).
+    pure function library-px(window-width: length) -> length {
+        return Math.max(260px, Math.min(QueryUi.library-width, window-width - 260px - 600px));
+    }
+    // Handed to the toolbars through a global (see `ToolbarFit`); a global cannot bind to this.
+    private property <length> content-px: root.width - 260px - (QueryUi.history-open ? root.library-px(root.width) : 0px);
+    changed content-px => {
+        ToolbarFit.content-width = self.content-px;
+    }
+
     // Rust owns the truth; these are a projection of it.
     in property <[TabItem]> tabs;
     // The pane of the active tab: 0 Structure and 1 Content (an Object tab), 2 Query (a Query tab).
@@ -99,6 +111,7 @@ export component AppWindow inherits Window {
         // Appearance setting means this value.
         Theme.system-dark = Palette.color-scheme == ColorScheme.dark;
         self.sync-palette();
+        ToolbarFit.content-width = self.content-px;
     }
     changed dark => {
         self.sync-palette();
@@ -527,9 +540,13 @@ export component AppWindow inherits Window {
 
             // The content's own minimum width (a toolbar that cannot shrink) must not push the
             // library off the window, so the area is clipped to what the layout gives it.
+            //
+            // `preferred-width: 0` also keeps what the toolbars inside prefer from feeding back into
+            // this width: they pick captions by it (a binding loop otherwise).
             Rectangle {
                 horizontal-stretch: 1;
                 min-width: 0px;
+                preferred-width: 0px;
                 clip: true;
 
                 VerticalLayout {
@@ -594,7 +611,7 @@ export component AppWindow inherits Window {
             // Shared by every tab, so it sits beside the content area rather than inside a Query
             // tab. The window keeps at least 360px for the content: a stored width never crowds it out.
             if QueryUi.history-open: SqlLibrary {
-                width: Math.max(260px, Math.min(QueryUi.library-width, root.width - 260px - 360px));
+                width: root.library-px(root.width);
                 can-save: root.active-view == 2 && !root.show-empty && !root.show-form && !root.show-broker;
             }
         }

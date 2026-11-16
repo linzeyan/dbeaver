@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { IconButton } from "iconbutton.slint";
+import { IconButton, ToolbarFit } from "iconbutton.slint";
 import { ViewUi } from "inspector.slint";
 import { TransactionControl } from "transaction.slint";
 
@@ -7,9 +7,13 @@ import { TransactionControl } from "transaction.slint";
 component Chip {
     in property <string> text;
     in property <color> ink: Theme.text-primary;
+    // The least of the text that stays when the bar is short: the name (or "main @ Shop (SQ…")
+    // elides instead of being cut off by its neighbour.
+    in property <length> min-text: 80px;
 
     height: 26px;
     preferred-width: label.preferred-width + 20px;
+    min-width: min(root.min-text, label.preferred-width) + 20px;
     horizontal-stretch: 0;
 
     Rectangle {
@@ -18,8 +22,11 @@ component Chip {
         border-color: Theme.border-control;
 
         label := Text {
+            x: 10px;
+            width: parent.width - 20px;
             text: root.text;
             color: root.ink;
+            overflow: elide;
             font-size: 12px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -72,6 +79,9 @@ export component ObjectBar {
     in property <int> view;
     callback select-view(int);
 
+    // Below this width the transaction buttons lose their captions (measured: tests/ui_toolbar_fit.rs).
+    private property <bool> compact: ToolbarFit.content-width < 900px;
+
     height: 40px;
 
     HorizontalLayout {
@@ -87,6 +97,7 @@ export component ObjectBar {
         Chip {
             text: root.scope;
             ink: Theme.text-secondary;
+            min-text: 120px;
             y: (parent.height - self.height) / 2;
         }
 
@@ -147,6 +158,7 @@ export component ObjectBar {
         }
 
         TransactionControl {
+            compact: root.compact;
             y: (parent.height - self.height) / 2;
         }
     }

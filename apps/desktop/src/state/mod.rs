@@ -163,9 +163,24 @@ impl AppState {
         if t.kind != TabKind::Query || old == session {
             return;
         }
-        // The new session numbers its next Query tab after this one's name.
-        if let Some(s) = self.sessions.get_mut(session) {
-            s.saw_query_name(&name);
+        // An unbound tab was numbered by its own throwaway session, so its `Query 1` can already
+        // belong to a tab of the session it lands on. Take the next number of that session's one
+        // counter then, so a title is never shown twice; otherwise the new session just continues
+        // after the name the tab brought.
+        let taken = self
+            .tabs
+            .iter()
+            .any(|o| o.id != tab && o.session == session && o.query.active().name == name);
+        let renamed = if taken {
+            self.sessions.get_mut(session).map(Session::query_name)
+        } else {
+            if let Some(s) = self.sessions.get_mut(session) {
+                s.saw_query_name(&name);
+            }
+            None
+        };
+        if let (Some(new), Some(t)) = (renamed, self.tabs.get_mut(tab)) {
+            t.query.active_mut().name = new;
         }
         if let Some(t) = self.tabs.get_mut(tab) {
             t.session = session;
@@ -523,6 +538,30 @@ mod tests {
         state.tabs.activate(form);
         let q = state.new_query_tab_on_active();
         assert!(state.session_of(q).unwrap().title.is_empty());
+    }
+
+    /// L3b: an unbound tab brings a `Query 1` from its own throwaway session; bound to a session that
+    /// already shows a `Query 1`, it must not repeat that title.
+    #[test]
+    fn binding_an_unbound_tab_never_repeats_a_title_of_the_session() {
+        let mut state = AppState::new();
+        let shop = state.sessions.add();
+        state.sessions.get_mut(shop).unwrap().link = sessions::Link::Connected;
+        state.sessions.get_mut(shop).unwrap().title = "Shop".into();
+        let first = state.new_query_tab(shop);
+        let unbound = state.new_unbound_query_tab();
+        assert_eq!(
+            state.tabs.get(unbound).unwrap().query.active().name,
+            "Query 1"
+        );
+        state.rebind_query_tab(unbound, shop);
+        let titles: Vec<String> = [first, unbound]
+            .iter()
+            .map(|t| state.tab_label(state.tabs.get(*t).unwrap()).0)
+            .collect();
+        assert_eq!(titles, ["Query 1 · Shop", "Query 2 · Shop"]);
+        let next = state.new_query_tab(shop);
+        assert_eq!(state.tabs.get(next).unwrap().query.active().name, "Query 3");
     }
 
     #[test]
