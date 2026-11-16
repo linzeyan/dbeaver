@@ -891,6 +891,76 @@ async fn a_view_reports_its_body_and_a_table_reports_nothing() {
     );
 }
 
+fn labelled(fields: &[dbconn::InfoField], label: &str) -> Vec<String> {
+    fields
+        .iter()
+        .filter(|f| f.label == label)
+        .map(|f| f.value.clone())
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires a MySQL server"]
+async fn a_connection_says_who_it_is_and_what_it_was_granted() {
+    use dbconn::Driver;
+    let src = source().await;
+    let fields = Driver::login_info(&src).await.expect("login_info");
+
+    let connected = labelled(&fields, "Connected as");
+    assert_eq!(connected.len(), 1, "{fields:?}");
+    assert!(connected[0].starts_with("root@"), "{fields:?}");
+    assert_eq!(labelled(&fields, "Database"), ["bench"], "{fields:?}");
+    // Identity first: the sheet draws in the order the driver answers.
+    assert_eq!(fields[0].label, "Connected as");
+    // root can read mysql.user, so the plugin row is there.
+    assert_eq!(labelled(&fields, "Authentication").len(), 1, "{fields:?}");
+    let grants = labelled(&fields, "Grant");
+    assert!(
+        grants.iter().any(|g| g.starts_with("GRANT ")),
+        "root holds at least one grant; got {fields:?}"
+    );
+}
+
+/// The point of degrading: a login that cannot read `mysql.user` still gets its
+/// name and its own grants, and no row pretends the plugin is unknown-but-none.
+#[tokio::test]
+#[ignore = "requires a MySQL server"]
+async fn a_login_that_cannot_read_the_user_table_still_gets_its_grants() {
+    use dbconn::Driver;
+    // Created here and not in the shared fixture: the grants are the assertion.
+    let _turn = dbfixture::exclusive("mysql").await;
+    let opts = Opts::from_url(ROOT_URL).unwrap();
+    let mut root = driver_mysql::open_conn(&opts).await.expect("root");
+    for sql in [
+        "DROP USER IF EXISTS 'ob_low'@'%'",
+        "CREATE USER 'ob_low'@'%' IDENTIFIED BY 'low'",
+        "CREATE DATABASE IF NOT EXISTS bench",
+        "GRANT SELECT ON bench.* TO 'ob_low'@'%'",
+    ] {
+        root.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let low = MySqlSource::connect("mysql://ob_low:low@127.0.0.1:53306/bench")
+        .await
+        .expect("low login");
+    let fields = Driver::login_info(&low).await.expect("login_info");
+    let _ = root.query_drop("DROP USER IF EXISTS 'ob_low'@'%'").await;
+
+    assert_eq!(
+        labelled(&fields, "Connected as"),
+        ["ob_low@%"],
+        "{fields:?}"
+    );
+    assert!(labelled(&fields, "Authentication").is_empty(), "{fields:?}");
+    assert!(
+        labelled(&fields, "Grant")
+            .iter()
+            .any(|g| g.contains("GRANT SELECT ON `bench`.* TO `ob_low`@`%`")),
+        "{fields:?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires a MySQL server"]
 async fn an_index_says_what_the_planner_can_actually_use() {

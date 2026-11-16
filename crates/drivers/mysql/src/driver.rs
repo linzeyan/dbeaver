@@ -103,6 +103,10 @@ impl Driver for MySqlSource {
         Ok(MySqlSource::variables(self).await?)
     }
 
+    async fn login_info(&self) -> DbResult<Vec<InfoField>> {
+        Ok(MySqlSource::login_info(self).await?)
+    }
+
     async fn table_info(&self, schema: &str, relation: &str) -> DbResult<Vec<InfoField>> {
         Ok(MySqlSource::table_info(self, schema, relation).await?)
     }
