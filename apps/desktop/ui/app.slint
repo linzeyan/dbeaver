@@ -9,6 +9,7 @@ import { ContentState, GridColumn, GridRowData, FilterRowData } from "content-st
 import { ContentPane } from "contentpane.slint";
 import { ViewUi, RecordRow, FkItem, FkSub } from "inspector.slint";
 import { QueryPane } from "querypane.slint";
+import { SqlLibrary } from "sqllibrary.slint";
 import { BrokerPane, BrokerSidebar, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip } from "broker.slint";
 import { DdlUi, DdlColumn, DdlSheet } from "sheet.slint";
 import { TransferUi, ImportRow, TransferSheet, CreateTableSheet } from "transfer.slint";
@@ -473,7 +474,6 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "History and Favorites";
                 shortcut: @keys(Control + Shift + H);
-                enabled: root.active-view == 2;
                 activated => {
                     root.toggle-history();
                 }
@@ -525,8 +525,16 @@ export component AppWindow inherits Window {
                 width: 260px;
             }
 
-            VerticalLayout {
+            // The content's own minimum width (a toolbar that cannot shrink) must not push the
+            // library off the window, so the area is clipped to what the layout gives it.
+            Rectangle {
                 horizontal-stretch: 1;
+                min-width: 0px;
+                clip: true;
+
+                VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
 
                 if root.show-empty: EmptyState {
                     vertical-stretch: 1;
@@ -580,6 +588,14 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                }
+            }
+
+            // Shared by every tab, so it sits beside the content area rather than inside a Query
+            // tab. The window keeps at least 360px for the content: a stored width never crowds it out.
+            if QueryUi.history-open: SqlLibrary {
+                width: Math.max(260px, Math.min(QueryUi.library-width, root.width - 260px - 360px));
+                can-save: root.active-view == 2 && !root.show-empty && !root.show-form && !root.show-broker;
             }
         }
 

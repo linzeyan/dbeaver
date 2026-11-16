@@ -5,7 +5,6 @@ import { QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, Pla
 import { ColorDot } from "connections.slint";
 import { DriverBadge } from "badge.slint";
 import { SqlEditor } from "editor.slint";
-import { HistoryPanel } from "history-panel.slint";
 import { IconButton } from "iconbutton.slint";
 import { TransactionControl } from "transaction.slint";
 
@@ -634,10 +633,6 @@ export component QueryPane inherits Rectangle {
                 wrap: word-wrap;
                 accessible-role: text;
             }
-        }
-
-        if QueryUi.history-open: HistoryPanel {
-            height: 190px;
         }
 
         // The same `rows · ms · SQL` line as under the Content grid when a statement left rows;

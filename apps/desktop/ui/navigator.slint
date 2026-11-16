@@ -308,8 +308,10 @@ component Row {
 
 // The filter: the search icon sits inside the field (dbx), which the std LineEdit cannot do, so
 // this is a bordered box around a TextInput. It answers accessible set-value like the std field.
-component SearchField {
+export component SearchField {
     in-out property <string> text;
+    in property <string> placeholder: "Filter";
+    in property <string> label: "Filter objects";
     callback edited(string);
 
     height: 26px;
@@ -338,7 +340,7 @@ component SearchField {
 
                 if root.text == "": Text {
                     x: 0px;
-                    text: "Filter";
+                    text: root.placeholder;
                     color: Theme.text-tertiary;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -352,7 +354,7 @@ component SearchField {
                     color: Theme.text-primary;
                     single-line: true;
                     vertical-alignment: center;
-                    accessible-label: "Filter objects";
+                    accessible-label: root.label;
                     edited => {
                         root.edited(self.text);
                     }

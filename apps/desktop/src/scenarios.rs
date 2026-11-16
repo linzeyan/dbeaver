@@ -33,6 +33,7 @@ pub const NAMES: &[&str] = &[
     "structure",
     "value-pane",
     "history",
+    "history-object",
     "settings-general",
     "settings-connections",
     "settings-grid",
@@ -552,6 +553,19 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
             open_table(started, id, "customers", 2)?;
             fill_history(ui)?;
             ui.invoke_toggle_history();
+            let q = ui.global::<QueryUi>();
+            wait("the history entries", || {
+                q.get_history_open() && q.get_hist_rows().row_count() >= 3
+            })?;
+        }
+        // The library is shared by every tab: open here over an Object tab (Content of `orders`).
+        "history-object" => {
+            open_table(started, id, "customers", 2)?;
+            fill_history(ui)?;
+            ui.invoke_toggle_history();
+            let nav = ui.global::<NavState>();
+            nav.invoke_row_clicked(nav_row(ui, "orders").ok_or("no orders row")? as i32);
+            wait("the orders rows", || rows_loaded(ui, 60))?;
             let q = ui.global::<QueryUi>();
             wait("the history entries", || {
                 q.get_history_open() && q.get_hist_rows().row_count() >= 3

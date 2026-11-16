@@ -77,28 +77,52 @@ fn query_run_script_error_format_history() {
     pump_until("the history panel", || find(ui, "Filter history").is_some());
     let ls = labels(ui);
     // Newest first; the panel flattens each statement to one line. Every run is listed, with its
-    // outcome; the statement the script never reached is not.
-    let at = |needle: &str| {
-        ls.iter()
-            .position(|l| l == needle)
-            .unwrap_or_else(|| panic!("{needle:?} not in {ls:?}"))
+    // outcome; the statement the script never reached is not. The Query tab's footer quotes the
+    // last statement as plain text too, so a row is the control carrying the statement, and
+    // "above" is compared by where the rows are drawn, not by their order in the label list.
+    let row = |needle: &str| {
+        all(ui, needle)
+            .into_iter()
+            .find(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+            .unwrap_or_else(|| panic!("{needle:?} is not a row of the panel: {ls:?}"))
     };
-    let formatted_run = at("select name,qty from items where qty>3 order by id");
-    let failed_run = at("SELECT * FROM nope");
-    let first_run = at("SELECT name, qty FROM items WHERE qty > 3 ORDER BY id");
+    let formatted_run = row("select name,qty from items where qty>3 order by id");
+    let failed_run = row("SELECT * FROM nope");
+    let first_run = row("SELECT name, qty FROM items WHERE qty > 3 ORDER BY id");
+    let y = |e: &i_slint_backend_testing::ElementHandle| e.absolute_position().y;
     assert!(
-        formatted_run < failed_run && failed_run < first_run,
+        y(&formatted_run) < y(&failed_run) && y(&failed_run) < y(&first_run),
         "newest first: {ls:?}"
     );
-    assert!(
-        ls[formatted_run + 1].ends_with("2 rows"),
-        "{:?}",
-        ls[formatted_run + 1]
-    );
-    assert!(
-        ls[failed_run + 1].ends_with("no such table: nope"),
-        "{:?}",
-        ls[failed_run + 1]
-    );
+    // The line under a row says how it went: the text drawn inside the row's own box.
+    let meta = |r: &i_slint_backend_testing::ElementHandle| {
+        let (top, bottom) = (y(r), y(r) + r.size().height);
+        outcome_lines(ui)
+            .into_iter()
+            .find(|(_, t)| *t >= top && *t < bottom)
+            .map(|(label, _)| label)
+            .unwrap_or_else(|| panic!("no outcome line inside the row: {ls:?}"))
+    };
+    assert!(meta(&formatted_run).ends_with("2 rows"));
+    assert!(meta(&failed_run).ends_with("no such table: nope"));
     assert!(!ls.iter().any(|l| l == "SELECT 2"));
+}
+
+/// The panel's outcome lines (`just now · … · 2 rows`), with the y they are drawn at.
+fn outcome_lines(ui: &dbclient_desktop::app::AppWindow) -> Vec<(String, f32)> {
+    i_slint_backend_testing::ElementQuery::from_root(ui)
+        .match_descendants()
+        .match_predicate(|e| {
+            e.accessible_label()
+                .is_some_and(|l| l.starts_with("just now"))
+        })
+        .find_all()
+        .into_iter()
+        .map(|e| {
+            (
+                e.accessible_label().unwrap().to_string(),
+                e.absolute_position().y,
+            )
+        })
+        .collect()
 }

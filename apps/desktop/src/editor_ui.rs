@@ -18,6 +18,7 @@ use dbengine::Connection;
 use dbengine::ops::complete::{self, Kind};
 use dbsql::Span;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+use uuid::Uuid;
 
 use crate::app::{AppWindow, FavRow, HistRow, PlanRow, QueryUi, Shell, SuggestRow};
 use crate::connect_ui::with_shell;
@@ -26,7 +27,7 @@ use crate::editor::{EditorHandle, UiEditor};
 use crate::query::{Key, active};
 use crate::state::plan::PlanLine;
 use crate::state::query::{quote_statement, slice_chars, statement_to_run};
-use crate::state::{SessionId, TabId, ViewTab};
+use crate::state::{SessionId, TabId, TabKind, ViewTab};
 use crate::store::{favorites, history};
 
 /// How long typing must pause before the catalog is asked.
@@ -286,7 +287,7 @@ pub(crate) fn record(
     rows: Option<u64>,
     error: Option<String>,
 ) {
-    let (scheme, label) = {
+    let (scheme, label, connection) = {
         let state = shell.state.borrow();
         match state.session_of(tab) {
             Some(t) => (
@@ -295,6 +296,7 @@ pub(crate) fn record(
                     .map(|c| c.scheme().to_owned())
                     .unwrap_or_default(),
                 t.title.clone(),
+                t.saved.map(|id| id.to_string()),
             ),
             None => return,
         }
@@ -306,6 +308,7 @@ pub(crate) fn record(
         origin,
         scheme,
         connection_label: label,
+        connection,
         started_at: now.saturating_sub(ms / 1000),
         ms,
         rows,
@@ -350,6 +353,82 @@ pub(crate) fn insert_at_caret(shell: &Rc<Shell>, text: &str) {
     let ed = editor(shell);
     let caret = ed.caret();
     ed.replace((caret, caret), text);
+}
+
+/// Where a library entry's SQL goes when the tab in front is not a Query tab.
+enum Home {
+    /// The active tab's connection (a favorite has only a scheme to go by).
+    Active,
+    /// The connection a history entry ran on: a tab on it while it still exists, else a tab with
+    /// no connection (L2c), whose picker binds one.
+    Connection(Option<Uuid>),
+}
+
+/// The library is shared by every tab, so inserting cannot assume an editor is on screen: the
+/// active Query tab takes the SQL at its caret, any other tab gets a new Query tab holding it.
+fn insert_sql(shell: &Rc<Shell>, sql: &str, home: Home) {
+    let in_query = {
+        let state = shell.state.borrow();
+        !state.tabs.is_empty() && state.tabs.active().kind == TabKind::Query
+    };
+    if in_query {
+        insert_at_caret(shell, sql);
+        return;
+    }
+    // A connection that is already open takes the tab directly, so the tab is numbered as the
+    // connection's next one; one that is not goes through the picker's path below.
+    let open = match home {
+        Home::Connection(Some(id)) => {
+            let default = shell
+                .page
+                .borrow()
+                .saved_by_id(&id)
+                .map(|c| c.database.clone());
+            default.and_then(|db| shell.state.borrow().sessions.find_open(Some(id), &db))
+        }
+        _ => None,
+    };
+    let tab = {
+        let mut state = shell.state.borrow_mut();
+        let tab = match (&home, open) {
+            (_, Some(session)) => state.new_query_tab(session),
+            (Home::Active, None) => state.new_query_tab_on_active(),
+            (Home::Connection(_), None) => state.new_unbound_query_tab(),
+        };
+        if let Some(t) = state.tabs.get_mut(tab) {
+            t.query.active_mut().text = sql.to_owned();
+        }
+        tab
+    };
+    shell.render();
+    // Binding goes through the Query tab's own picker path, which connects (and asks for the
+    // password), so the SQL is already in the tab when that settles.
+    if let (Home::Connection(Some(id)), None) = (home, open)
+        && shell.page.borrow().saved_by_id(&id).is_some()
+    {
+        crate::query_target::choose(shell, tab, crate::query_target::Target::Connection(id));
+    }
+}
+
+/// Stores the panel's open state and width, which the window changes by itself (the toolbar
+/// button, the close icon, dragging the edge).
+fn persist_library(shell: &Rc<Shell>) {
+    let Some(ui) = shell.ui.upgrade() else { return };
+    let g = ui.global::<QueryUi>();
+    let (open, width) = (g.get_history_open(), g.get_library_width().round() as u32);
+    let mut settings = shell.settings.borrow_mut();
+    let width = width.clamp(
+        *crate::store::settings::LIBRARY_WIDTH_RANGE.start(),
+        *crate::store::settings::LIBRARY_WIDTH_RANGE.end(),
+    );
+    if settings.sql_library_open == open && settings.sql_library_width == width {
+        return;
+    }
+    settings.sql_library_open = open;
+    settings.sql_library_width = width;
+    if let Err(e) = crate::store::settings::save(&shell.config_dir, &settings) {
+        eprintln!("dbclient: could not save the settings: {e}");
+    }
 }
 
 // ---- projection -------------------------------------------------------------------------------
@@ -426,10 +505,16 @@ pub(crate) fn push(shell: &Rc<Shell>) {
     g.set_fav_scheme(scheme.as_str().into());
     {
         let f = shell.favorites.borrow();
+        let needle = needle.trim().to_lowercase();
         same(
             &ctl.fav_rows,
             f.for_scheme(&scheme)
                 .into_iter()
+                .filter(|f| {
+                    needle.is_empty()
+                        || f.name.to_lowercase().contains(&needle)
+                        || f.text.to_lowercase().contains(&needle)
+                })
                 .map(|f| FavRow {
                     id: f.id.as_str().into(),
                     name: f.name.as_str().into(),
@@ -455,6 +540,11 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     g.set_plan_rows(ModelRc::from(shell.editor.plan_rows.clone()));
     g.set_hist_rows(ModelRc::from(shell.editor.hist_rows.clone()));
     g.set_fav_rows(ModelRc::from(shell.editor.fav_rows.clone()));
+    {
+        let s = shell.settings.borrow();
+        g.set_history_open(s.sql_library_open);
+        g.set_library_width(s.sql_library_width as f32);
+    }
 
     g.on_indent({
         let shell = shell.clone();
@@ -534,13 +624,18 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
                 let g = ui.global::<QueryUi>();
                 g.set_history_open(!g.get_history_open());
             }
+            persist_library(&shell);
             push(&shell);
         }
     };
     ui.on_toggle_history(toggle);
+    // Opened, closed or resized by the panel itself.
     g.on_panel_toggled({
         let shell = shell.clone();
-        move || push(&shell)
+        move || {
+            persist_library(&shell);
+            push(&shell);
+        }
     });
     g.on_hist_filter_changed({
         let shell = shell.clone();
@@ -552,12 +647,15 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     g.on_hist_insert({
         let shell = shell.clone();
         move |index| {
-            let statement = usize::try_from(index)
+            let entry = usize::try_from(index)
                 .ok()
-                .and_then(|i| shell.history.borrow().entries().get(i).cloned())
-                .map(|e| e.statement);
-            if let Some(statement) = statement {
-                insert_at_caret(&shell, &statement);
+                .and_then(|i| shell.history.borrow().entries().get(i).cloned());
+            if let Some(e) = entry {
+                let id = e
+                    .connection
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                insert_sql(&shell, &e.statement, Home::Connection(id));
             }
         }
     });
@@ -572,7 +670,7 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
                 .find(|f| f.id == id.as_str())
                 .map(|f| f.text.clone());
             if let Some(text) = text {
-                insert_at_caret(&shell, &text);
+                insert_sql(&shell, &text, Home::Active);
             }
         }
     });

@@ -59,6 +59,10 @@ pub struct Settings {
     pub indent_with_spaces: bool,
     // Sidebar
     pub show_system_schemas: bool,
+    // SQL library panel (right edge)
+    pub sql_library_open: bool,
+    /// Logical pixels.
+    pub sql_library_width: u32,
     // MCP (read by Phase 19)
     pub mcp_enabled: bool,
     pub mcp_port: u16,
@@ -79,6 +83,8 @@ impl Default for Settings {
             tab_width: 4,
             indent_with_spaces: true,
             show_system_schemas: false,
+            sql_library_open: false,
+            sql_library_width: 320,
             mcp_enabled: false,
             mcp_port: 8765,
             mcp_row_cap: 1000,
@@ -87,7 +93,10 @@ impl Default for Settings {
     }
 }
 
-const KNOWN: [&str; 12] = [
+/// The panel's drag range, shared with the window so a stored width can never exceed it.
+pub const LIBRARY_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 260..=640;
+
+const KNOWN: [&str; 14] = [
     "reopen_tabs",
     "history_limit",
     "appearance",
@@ -97,6 +106,8 @@ const KNOWN: [&str; 12] = [
     "tab_width",
     "indent_with_spaces",
     "show_system_schemas",
+    "sql_library_open",
+    "sql_library_width",
     "mcp_enabled",
     "mcp_port",
     "mcp_row_cap",
@@ -132,6 +143,8 @@ impl Settings {
             tab_width: uint(&map, "tab_width", d.tab_width),
             indent_with_spaces: flag(&map, "indent_with_spaces", d.indent_with_spaces),
             show_system_schemas: flag(&map, "show_system_schemas", d.show_system_schemas),
+            sql_library_open: flag(&map, "sql_library_open", d.sql_library_open),
+            sql_library_width: uint(&map, "sql_library_width", d.sql_library_width),
             mcp_enabled: flag(&map, "mcp_enabled", d.mcp_enabled),
             mcp_port: uint(&map, "mcp_port", d.mcp_port),
             mcp_row_cap: uint(&map, "mcp_row_cap", d.mcp_row_cap),
@@ -156,6 +169,9 @@ impl Settings {
         if self.mcp_port == 0 {
             self.mcp_port = 8765;
         }
+        self.sql_library_width = self
+            .sql_library_width
+            .clamp(*LIBRARY_WIDTH_RANGE.start(), *LIBRARY_WIDTH_RANGE.end());
     }
 
     /// The object as it is written: the unknown keys first, then ours (ours win a clash).
@@ -173,6 +189,8 @@ impl Settings {
             "show_system_schemas".into(),
             self.show_system_schemas.into(),
         );
+        map.insert("sql_library_open".into(), self.sql_library_open.into());
+        map.insert("sql_library_width".into(), self.sql_library_width.into());
         map.insert("mcp_enabled".into(), self.mcp_enabled.into());
         map.insert("mcp_port".into(), self.mcp_port.into());
         map.insert("mcp_row_cap".into(), self.mcp_row_cap.into());
@@ -224,6 +242,23 @@ mod tests {
         assert!(!s.show_system_schemas);
         assert!(!s.mcp_enabled);
         assert_eq!((s.mcp_port, s.mcp_row_cap), (8765, 1000));
+    }
+
+    #[test]
+    fn the_library_panel_round_trips_and_its_width_stays_in_the_drag_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        assert!(!s.sql_library_open, "closed until somebody opens it");
+        s.sql_library_open = true;
+        s.sql_library_width = 410;
+        save(dir.path(), &s).unwrap();
+        assert_eq!(load(dir.path()), s);
+        let map = serde_json::json!({"sql_library_width": 5000});
+        let wide = Settings::from_map(map.as_object().unwrap().clone());
+        assert_eq!(
+            wide.sql_library_width, 640,
+            "a hand edit cannot push it off the window"
+        );
     }
 
     #[test]

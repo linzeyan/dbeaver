@@ -141,8 +141,10 @@ export global QueryUi {
     callback danger-confirm();
     callback danger-cancel();
 
-    // History and favorites (the bottom panel).
+    // History and favorites (the SQL library on the window's right edge).
     in-out property <bool> history-open;
+    // Dragging the panel's left edge sets this; Rust keeps it in settings.json.
+    in-out property <length> library-width: 320px;
     // 0 History, 1 Favorites.
     in-out property <int> panel-tab;
     in property <[HistRow]> hist-rows;

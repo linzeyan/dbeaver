@@ -1,0 +1,316 @@
+import { ListView, Button, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { QueryUi } from "query-state.slint";
+import { IconButton } from "iconbutton.slint";
+import { SearchField } from "navigator.slint";
+
+component SegmentTab {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    width: 66px;
+    Rectangle {
+        background: root.active ? Theme.surface-overlay : (area.has-hover ? Theme.surface-canvas : transparent);
+        border-radius: 4px;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        area := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            accessible-role: tab;
+            accessible-label: root.label;
+            accessible-checkable: true;
+            accessible-checked: root.active;
+            accessible-action-default => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// The SQL library (⇧⌘H): History and Favorites, on the window's right edge and shared by every
+// tab (D5). Its width is `QueryUi.library-width`; the window clamps it to what fits.
+export component SqlLibrary inherits Rectangle {
+    // Saving a favorite takes the statement from the editor, which only a Query tab has.
+    in property <bool> can-save;
+    background: Theme.surface-raised;
+    // Single click only marks a row; the double-click (or the default action) inserts.
+    private property <int> selected-hist: -1;
+    private property <string> selected-fav;
+
+    Rectangle {
+        x: 0px;
+        width: 1px;
+        background: Theme.border-hairline;
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 34px;
+            padding-left: Theme.space-m;
+            padding-right: Theme.space-xs;
+            spacing: Theme.space-s;
+
+            Text {
+                text: "SQL Library";
+                color: Theme.text-secondary;
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+                accessible-role: text;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            HorizontalLayout {
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 2px;
+
+                SegmentTab {
+                    label: "History";
+                    active: QueryUi.panel-tab == 0;
+                    clicked => {
+                        QueryUi.panel-tab = 0;
+                    }
+                }
+
+                SegmentTab {
+                    label: "Favorites";
+                    active: QueryUi.panel-tab == 1;
+                    clicked => {
+                        QueryUi.panel-tab = 1;
+                    }
+                }
+            }
+
+            IconButton {
+                icon: @image-url("icons/x.svg");
+                label: "Close SQL Library";
+                clicked => {
+                    QueryUi.history-open = false;
+                    QueryUi.panel-toggled();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            padding-bottom: Theme.space-s;
+
+            SearchField {
+                placeholder: QueryUi.panel-tab == 0 ? "Filter history" : "Filter favorites";
+                label: QueryUi.panel-tab == 0 ? "Filter history" : "Filter favorites";
+                edited(text) => {
+                    QueryUi.hist-filter-changed(text);
+                }
+            }
+        }
+
+        if QueryUi.panel-tab == 1: HorizontalLayout {
+            padding-left: Theme.space-m;
+            padding-right: Theme.space-s;
+            padding-bottom: Theme.space-s;
+            spacing: Theme.space-s;
+            height: 36px;
+
+            if QueryUi.fav-mode == 0: Text {
+                horizontal-stretch: 1;
+                text: "Saved for " + QueryUi.fav-scheme;
+                color: Theme.text-tertiary;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            if QueryUi.fav-mode == 0: Button {
+                text: "Save as Favorite…";
+                enabled: root.can-save;
+                clicked => {
+                    QueryUi.fav-begin-save();
+                }
+            }
+
+            if QueryUi.fav-mode != 0: LineEdit {
+                horizontal-stretch: 1;
+                font-size: 12px;
+                placeholder-text: "Name";
+                accessible-label: "Favorite name";
+                text: QueryUi.fav-default-name;
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted(text) => {
+                    if QueryUi.fav-commit(text) {
+                        QueryUi.fav-mode = 0;
+                    }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        QueryUi.fav-mode = 0;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+
+            if QueryUi.panel-tab == 0: ListView {
+                width: parent.width;
+                height: parent.height;
+                for row in QueryUi.hist-rows: Rectangle {
+                    height: 40px;
+                    background: root.selected-hist == row.index ? Theme.surface-overlay : (area.has-hover ? Theme.surface-canvas : transparent);
+                    area := TouchArea {
+                        clicked => {
+                            root.selected-hist = row.index;
+                        }
+                        double-clicked => {
+                            QueryUi.hist-insert(row.index);
+                        }
+                        accessible-role: button;
+                        accessible-label: row.text;
+                        accessible-action-default => {
+                            QueryUi.hist-insert(row.index);
+                        }
+                    }
+
+                    VerticalLayout {
+                        padding-left: Theme.space-m;
+                        padding-right: Theme.space-m;
+                        alignment: center;
+                        Text {
+                            text: row.text;
+                            color: row.failed ? Theme.semantic-danger-text : Theme.text-primary;
+                            font-size: 12px;
+                            font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: row.meta;
+                            color: row.failed ? Theme.semantic-danger-text : Theme.text-tertiary;
+                            font-size: 10px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            if QueryUi.panel-tab == 0 && QueryUi.hist-rows.length == 0: Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Nothing in the history matches.";
+                color: Theme.text-tertiary;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            if QueryUi.panel-tab == 1: ListView {
+                width: parent.width;
+                height: parent.height;
+                for fav in QueryUi.fav-rows: Rectangle {
+                    height: 40px;
+                    background: root.selected-fav == fav.id ? Theme.surface-overlay : (favarea.has-hover ? Theme.surface-canvas : transparent);
+                    favarea := TouchArea {
+                        clicked => {
+                            root.selected-fav = fav.id;
+                        }
+                        double-clicked => {
+                            QueryUi.fav-insert(fav.id);
+                        }
+                        accessible-role: button;
+                        accessible-label: fav.name;
+                        accessible-action-default => {
+                            QueryUi.fav-insert(fav.id);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-m;
+                        padding-right: Theme.space-xs;
+                        spacing: Theme.space-s;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text {
+                                text: fav.name;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: fav.text;
+                                color: Theme.text-tertiary;
+                                font-size: 10px;
+                                overflow: elide;
+                            }
+                        }
+
+                        Button {
+                            text: "Rename";
+                            clicked => {
+                                QueryUi.fav-begin-rename(fav.id);
+                            }
+                        }
+
+                        Button {
+                            text: "Delete";
+                            clicked => {
+                                QueryUi.fav-delete(fav.id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if QueryUi.panel-tab == 1 && QueryUi.fav-rows.length == 0: Text {
+                width: parent.width;
+                height: parent.height;
+                text: "No favorites for " + QueryUi.fav-scheme + ".";
+                color: Theme.text-tertiary;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Drag the left edge to resize. Each move re-derives the width from the pointer's offset since
+    // the press: the handle moves with the panel, so that offset shrinks back to zero after every
+    // step and the drag keeps following the pointer.
+    TouchArea {
+        x: 0px;
+        width: 6px;
+        mouse-cursor: MouseCursor.col-resize;
+        moved => {
+            QueryUi.library-width = Math.max(260px, Math.min(640px, QueryUi.library-width - (self.mouse-x - self.pressed-x)));
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.up {
+                QueryUi.panel-toggled();
+            }
+        }
+    }
+}

@@ -33,6 +33,10 @@ pub struct Entry {
     pub origin: Origin,
     pub scheme: String,
     pub connection_label: String,
+    /// The saved connection the statement ran on (its id), so that inserting it from the library
+    /// can open a tab on that connection while it still exists. `None` for an unsaved one.
+    #[serde(default)]
+    pub connection: Option<String>,
     /// Seconds since the Unix epoch.
     pub started_at: u64,
     pub ms: u64,
@@ -83,14 +87,18 @@ impl History {
         }
     }
 
-    /// Entries whose statement contains `needle`, ignoring case; all of them for a blank one.
-    /// Newest first. Each is paired with its index in [`History::entries`].
+    /// Entries whose statement or connection name contains `needle`, ignoring case; all of them for
+    /// a blank one. Newest first. Each is paired with its index in [`History::entries`].
     pub fn filter(&self, needle: &str) -> Vec<(usize, &Entry)> {
         let needle = needle.trim().to_lowercase();
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| needle.is_empty() || e.statement.to_lowercase().contains(&needle))
+            .filter(|(_, e)| {
+                needle.is_empty()
+                    || e.statement.to_lowercase().contains(&needle)
+                    || e.connection_label.to_lowercase().contains(&needle)
+            })
             .collect()
     }
 }
@@ -159,6 +167,7 @@ mod tests {
             origin: Origin::Typed,
             scheme: "sqlite".into(),
             connection_label: "local".into(),
+            connection: None,
             started_at: 1_000,
             ms: 3,
             rows: Some(1),
@@ -231,6 +240,21 @@ mod tests {
             .collect();
         assert_eq!(hits, [(0, "Select 2"), (2, "select 1")]);
         assert_eq!(h.filter("  ").len(), 3);
+    }
+
+    #[test]
+    fn the_filter_also_matches_the_connection_name() {
+        let mut h = History::new(10);
+        let mut other = entry("select 1");
+        other.connection_label = "Warehouse".into();
+        h.record(entry("select 2"));
+        h.record(other);
+        let hits: Vec<_> = h.filter("wareh").into_iter().map(|(i, _)| i).collect();
+        assert_eq!(
+            hits,
+            [0],
+            "the library's filter covers connection names too"
+        );
     }
 
     #[test]
