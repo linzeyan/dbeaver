@@ -11,8 +11,14 @@ fn quick_connect_then_open_a_table() {
     let ui = &started.ui;
     settle();
 
-    // The window opens on the Quick connect form: found by its labels, read through a property.
-    assert!(find(ui, "Quick connect").is_some());
+    // The window opens on the empty state (no tab, no form); New Connection opens the blank form,
+    // found by its labels, read through a property.
+    assert!(
+        find(ui, "Kind").is_none(),
+        "no form before one is asked for"
+    );
+    open_new_form(ui);
+    assert!(find(ui, "New connection").is_some());
     assert_eq!(
         value(ui, "Kind"),
         "PostgreSQL",

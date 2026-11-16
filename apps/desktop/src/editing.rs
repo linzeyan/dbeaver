@@ -31,7 +31,7 @@ use crate::content::{self, TabContent};
 use crate::state::edits::{RowKey, StagedChanges};
 use crate::state::navigator::SelectedObject;
 use crate::state::safety;
-use crate::state::{TabId, ViewTab};
+use crate::state::{SessionId, TabId, ViewTab};
 use crate::store::history::Origin;
 
 /// `GridMetrics.row-height` in grid.slint.
@@ -77,6 +77,9 @@ impl EditState {
 enum Then {
     /// Close this tab.
     CloseTab,
+    /// Disconnect this session, closing every tab on it: the staged edits of each tab are
+    /// asked about first, then the open transaction.
+    Disconnect(SessionId),
 }
 
 enum Ask {
@@ -88,8 +91,10 @@ enum Ask {
     },
     /// Closing with staged edits: Save / Discard / Cancel.
     Staged { tab: TabId, then: Then },
-    /// Closing with an open transaction: Commit / Rollback / Cancel.
-    Transaction { tab: TabId, then: Then },
+    /// Disconnecting a session with an open transaction: Commit / Rollback / Cancel. The
+    /// transaction is the session's, so closing a tab never asks it (the connection outlives its
+    /// tabs); only the end of the connection does.
+    Transaction { session: SessionId },
     /// Quitting (window close, File ▸ Quit) while tabs hold edits or transactions: one question
     /// naming every such tab. Discard All and Quit / Cancel.
     Quit { lines: Vec<String> },
@@ -920,7 +925,7 @@ async fn end_transaction(conn: Arc<Connection>, commit: bool) -> Result<(), Stri
     result.map_err(|e| e.to_string())
 }
 
-fn end_tx(shell: &Rc<Shell>, tab: TabId, commit: bool, then: Option<Then>) {
+fn end_tx(shell: &Rc<Shell>, tab: TabId, commit: bool) {
     let conn = {
         let state = shell.state.borrow();
         state.session_of(tab).and_then(|t| t.conn.clone())
@@ -937,10 +942,7 @@ fn end_tx(shell: &Rc<Shell>, tab: TabId, commit: bool, then: Option<Then>) {
                         if commit { "Committed" } else { "Rolled back" },
                         false,
                     );
-                    match then {
-                        Some(then) => continue_close(shell, tab, then),
-                        None => rebrowse_keeping_place(shell, tab),
-                    }
+                    rebrowse_keeping_place(shell, tab);
                 }
                 Err(message) => say(shell, message, true),
             })
@@ -973,21 +975,84 @@ pub(crate) fn request_close_tab(shell: &Rc<Shell>, tab: TabId) {
 /// Asks about the next thing `tab` would lose; closes (or moves on to the next tab) when it
 /// has nothing left.
 fn continue_close(shell: &Rc<Shell>, tab: TabId, then: Then) {
+    if let Then::Disconnect(session) = then {
+        continue_disconnect(shell, session);
+        return;
+    }
     if staged_in(shell, tab) > 0 {
         *shell.editing.ask.borrow_mut() = Some(Ask::Staged { tab, then });
         content::push(shell);
-    } else if shell.state.borrow().is_last_on_session(tab) && tx_open(shell, tab) {
-        // The transaction is the session's: closing one of several tabs on it loses nothing,
-        // closing the last one ends the connection.
-        *shell.editing.ask.borrow_mut() = Some(Ask::Transaction { tab, then });
-        content::push(shell);
     } else {
-        match then {
-            Then::CloseTab => shell.update(|s| {
-                s.close_tab(tab);
-            }),
-        }
+        shell.update(|s| {
+            s.close_tab(tab);
+        });
     }
+}
+
+/// The sidebar's Disconnect: asks about every tab's staged edits, then the open transaction, then
+/// closes the session and its tabs (no "disconnected tab" state: reopen from the tree).
+pub(crate) fn request_disconnect(shell: &Rc<Shell>, session: SessionId) {
+    continue_disconnect(shell, session);
+}
+
+fn continue_disconnect(shell: &Rc<Shell>, session: SessionId) {
+    let staged_tab = {
+        let state = shell.state.borrow();
+        state
+            .tabs
+            .iter()
+            .filter(|t| t.session == session)
+            .map(|t| t.id)
+            .find(|t| staged_in(shell, *t) > 0)
+    };
+    if let Some(tab) = staged_tab {
+        *shell.editing.ask.borrow_mut() = Some(Ask::Staged {
+            tab,
+            then: Then::Disconnect(session),
+        });
+        content::push(shell);
+        return;
+    }
+    let tx = shell
+        .state
+        .borrow()
+        .sessions
+        .get(session)
+        .is_some_and(|s| s.tx_open());
+    if tx {
+        *shell.editing.ask.borrow_mut() = Some(Ask::Transaction { session });
+        content::push(shell);
+        return;
+    }
+    crate::sidebar::disconnected(shell, session);
+    shell.update(|s| s.close_session(session));
+}
+
+fn end_session_tx(shell: &Rc<Shell>, session: SessionId, commit: bool) {
+    let conn = shell
+        .state
+        .borrow()
+        .sessions
+        .get(session)
+        .and_then(|s| s.conn.clone());
+    let Some(conn) = conn else { return };
+    bridge::spawn(
+        &shell.ui,
+        end_transaction(conn, commit),
+        move |_ui: AppWindow, result| {
+            with_shell(|shell| match result {
+                Ok(()) => {
+                    say(
+                        shell,
+                        if commit { "Committed" } else { "Rolled back" },
+                        false,
+                    );
+                    continue_disconnect(shell, session);
+                }
+                Err(message) => say(shell, message, true),
+            })
+        },
+    );
 }
 
 /// What the quit question says about each tab that would lose something: its name, then its
@@ -1025,9 +1090,18 @@ pub(crate) fn request_quit(shell: &Rc<Shell>) -> bool {
                 .map(|(t, s)| (t.id, s.title.clone(), seen.insert(s.id)))
                 .collect()
         };
-        ids.into_iter()
+        let mut lines: Vec<(String, usize, bool)> = ids
+            .into_iter()
             .map(|(id, title, first)| (title, staged_in(shell, id), first && tx_open(shell, id)))
-            .collect()
+            .collect();
+        // A connection that outlives its tabs may still hold a transaction.
+        let state = shell.state.borrow();
+        for s in state.sessions.iter() {
+            if s.tx_open() && !state.tabs.iter().any(|t| t.session == s.id) {
+                lines.push((s.title.clone(), 0, true));
+            }
+        }
+        lines
     };
     let lines = quit_lines(&tabs);
     if lines.is_empty() {
@@ -1081,7 +1155,7 @@ fn answer(shell: &Rc<Shell>, which: i32) {
                 continue_close(shell, tab, then);
             }
         }
-        Ask::Transaction { tab, then } => end_tx(shell, tab, which == 0, Some(then)),
+        Ask::Transaction { session } => end_session_tx(shell, session, which == 0),
         Ask::Quit { .. } => discard_everything_and_quit(shell),
         Ask::Deletions { tab, then, .. } => save_now(shell, tab, then),
     }
@@ -1223,8 +1297,17 @@ fn describe(shell: &Rc<Shell>, ask: &Ask) -> (String, String, String, Option<Str
             "Save".into(),
             None,
         ),
-        Ask::Transaction { tab, .. } => (
-            format!("Open transaction in {}", name_of(*tab)),
+        Ask::Transaction { session } => (
+            format!(
+                "Open transaction in {}",
+                shell
+                    .state
+                    .borrow()
+                    .sessions
+                    .get(*session)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_default()
+            ),
             "A transaction is open on this connection. Commit makes its changes permanent; Rollback throws them away."
                 .into(),
             "Commit".into(),
@@ -1331,14 +1414,14 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
         let shell = shell.clone();
         move || {
             let tab = active(&shell);
-            end_tx(&shell, tab, true, None)
+            end_tx(&shell, tab, true)
         }
     });
     t.on_rollback({
         let shell = shell.clone();
         move || {
             let tab = active(&shell);
-            end_tx(&shell, tab, false, None)
+            end_tx(&shell, tab, false)
         }
     });
 

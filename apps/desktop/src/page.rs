@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
-use dbengine::registry::CATALOG;
 use uuid::Uuid;
 
 use crate::store::connections::{self as store, ConnectionFile, SavedConnection};
@@ -25,14 +24,13 @@ pub enum Selection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Quick,
-    New,
     Saved(Uuid),
 }
 
 /// One line of the list, before it becomes a Slint row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowData {
-    /// 0 folder header, 1 quick connect, 2 connection.
+    /// 0 folder header, 2 connection.
     pub kind: i32,
     pub id: String,
     pub title: String,
@@ -40,7 +38,6 @@ pub struct RowData {
     pub color: i32,
     pub read_only: bool,
     pub production: bool,
-    pub selected: bool,
     pub expanded: bool,
     pub count: i32,
 }
@@ -178,18 +175,7 @@ impl Page {
     fn selection_of(target: Target) -> Selection {
         match target {
             Target::Quick => Selection::Quick,
-            Target::New => Selection::New,
             Target::Saved(id) => Selection::Saved(id),
-        }
-    }
-
-    /// Whether going to `target` would be a change of row at all. Clicking the row that is
-    /// already showing does nothing, and `+` always starts a fresh draft.
-    pub fn is_move(&self, target: Target) -> bool {
-        match target {
-            Target::Quick => self.selection != Selection::Quick,
-            Target::New => true,
-            Target::Saved(id) => self.selection != Selection::Saved(id),
         }
     }
 
@@ -197,7 +183,7 @@ impl Page {
     /// about unsaved changes ([`Page::dirty`]). A saved row that has vanished is ignored.
     pub fn go(&mut self, target: Target) {
         match target {
-            Target::Quick | Target::New => {
+            Target::Quick => {
                 self.selection = Self::selection_of(target);
                 self.open(SavedConnection::draft(), String::new(), String::new());
             }
@@ -269,12 +255,12 @@ impl Page {
         Ok(warning)
     }
 
-    /// Removes the selected saved connection and its secrets, then shows a blank quick
-    /// connect. `Err` when it is not a saved row or the file could not be written.
-    pub fn delete_selected(&mut self) -> Result<(), String> {
-        let Selection::Saved(id) = self.selection else {
+    /// Removes saved connection `id` and its secrets. When the form was showing it, the form
+    /// becomes a blank draft. `Err` when the file could not be written.
+    pub fn delete(&mut self, id: Uuid) -> Result<(), String> {
+        if self.saved_by_id(&id).is_none() {
             return Err("Only a saved connection can be deleted.".into());
-        };
+        }
         if let Some(banner) = self.banner() {
             return Err(banner);
         }
@@ -285,7 +271,9 @@ impl Page {
         self.file = file;
         self.vault.forget(&id);
         self.session.remove(&id);
-        self.go(Target::Quick);
+        if self.selection == Selection::Saved(id) {
+            self.go(Target::Quick);
+        }
         Ok(())
     }
 
@@ -295,43 +283,51 @@ impl Page {
     /// has none. Typed beats remembered; a connection that declined the Keychain is answered
     /// from this run's memory; otherwise the Keychain is read now, which is the moment a
     /// prompt is expected.
-    pub fn resolve_password(&self) -> Option<String> {
-        if self.draft.is_file() {
+    pub fn password_for(&self, conn: &SavedConnection, typed: &str) -> Option<String> {
+        if conn.is_file() {
             return Some(String::new());
         }
-        if !self.password.is_empty() {
-            return Some(self.password.clone());
+        if !typed.is_empty() {
+            return Some(typed.to_owned());
         }
-        if !self.draft.saves_password {
-            return self.session.get(&self.draft.id).map(|s| s.0.clone());
+        if !conn.saves_password {
+            return self.session.get(&conn.id).map(|s| s.0.clone());
         }
-        self.vault.password(&self.draft.id)
+        self.vault.password(&conn.id)
+    }
+
+    /// [`Page::password_for`] the form's connection and what is typed in it.
+    pub fn resolve_password(&self) -> Option<String> {
+        self.password_for(&self.draft, &self.password)
     }
 
     /// The bastion's secret. Empty is a real answer (the ssh-agent), so this never asks.
-    pub fn resolve_ssh_secret(&self) -> String {
-        if self.draft.ssh_host.trim().is_empty() {
+    pub fn ssh_secret_for(&self, conn: &SavedConnection, typed: &str) -> String {
+        if conn.ssh_host.trim().is_empty() {
             return String::new();
         }
-        if !self.ssh_secret.is_empty() {
-            return self.ssh_secret.clone();
+        if !typed.is_empty() {
+            return typed.to_owned();
         }
-        if !self.draft.saves_password {
+        if !conn.saves_password {
             return self
                 .session
-                .get(&self.draft.id)
+                .get(&conn.id)
                 .map(|s| s.1.clone())
                 .unwrap_or_default();
         }
-        self.vault.ssh_secret(&self.draft.id).unwrap_or_default()
+        self.vault.ssh_secret(&conn.id).unwrap_or_default()
+    }
+
+    pub fn resolve_ssh_secret(&self) -> String {
+        self.ssh_secret_for(&self.draft, &self.ssh_secret)
     }
 
     /// Holds what was typed for a connection that declined the Keychain.
-    pub fn remember_for_session(&mut self, password: &str) {
-        if !self.draft.saves_password {
-            let ssh = self.ssh_secret.clone();
+    pub fn remember(&mut self, conn: &SavedConnection, password: &str, ssh_secret: &str) {
+        if !conn.saves_password {
             self.session
-                .insert(self.draft.id, (password.to_owned(), ssh));
+                .insert(conn.id, (password.to_owned(), ssh_secret.to_owned()));
         }
     }
 
@@ -354,7 +350,38 @@ impl Page {
             .any(|field| field.to_lowercase().contains(&needle))
     }
 
-    fn row_of(&self, c: &SavedConnection, selected: bool) -> RowData {
+    /// Whether the connection's own text (name, address, folder, kind) matches the filter.
+    pub fn name_matches(&self, c: &SavedConnection) -> bool {
+        self.matches(c)
+    }
+
+    /// Every saved connection in the order the sidebar lists them (top level, then by folder).
+    pub fn in_tree_order(&self) -> Vec<&SavedConnection> {
+        let mut top = Vec::new();
+        let mut folders: BTreeMap<String, Vec<&SavedConnection>> = BTreeMap::new();
+        for c in &self.file.connections {
+            match c.folder_path() {
+                f if f.is_empty() => top.push(c),
+                f => folders.entry(f).or_default().push(c),
+            }
+        }
+        top.extend(folders.into_values().flatten());
+        top
+    }
+
+    /// Collapses every folder (the sidebar's Collapse All).
+    pub fn collapse_folders(&mut self) {
+        let all: Vec<String> = self
+            .file
+            .connections
+            .iter()
+            .map(SavedConnection::folder_path)
+            .filter(|f| !f.is_empty())
+            .collect();
+        self.collapsed.extend(all);
+    }
+
+    fn row_of(&self, c: &SavedConnection) -> RowData {
         RowData {
             kind: 2,
             id: c.id.to_string(),
@@ -363,57 +390,35 @@ impl Page {
             color: store::color_index(&c.color) as i32,
             read_only: c.read_only,
             production: c.production,
-            selected,
             expanded: false,
             count: 0,
         }
     }
 
-    pub fn rows(&self) -> Vec<RowData> {
+    /// The sidebar's saved connections, top level first, then each folder with its members.
+    /// With a filter, a connection stays when its own text matches or `keep` says something
+    /// inside it does (an object in its open tree); a folder with a survivor is opened, because a
+    /// hit inside a collapsed one would be a result nobody can see.
+    pub fn entries(&self, keep: &dyn Fn(&SavedConnection) -> bool) -> Vec<RowData> {
         let mut rows = Vec::new();
-        let quick_scheme = if self.selection == Selection::Quick {
-            self.draft.scheme.as_str()
-        } else {
-            CATALOG.first().map_or("", |d| d.scheme)
-        };
-        rows.push(RowData {
-            kind: 1,
-            id: String::new(),
-            title: "Quick connect".into(),
-            badge: badge(quick_scheme),
-            color: 0,
-            read_only: false,
-            production: false,
-            selected: self.selection == Selection::Quick,
-            expanded: false,
-            count: 0,
-        });
-        if self.selection == Selection::New {
-            let mut row = self.row_of(&self.draft, true);
-            row.title = if self.draft.title() == "Untitled" {
-                "New connection".into()
-            } else {
-                self.draft.title()
-            };
-            rows.push(row);
-        }
-
         let filtering = !self.filter.trim().is_empty();
         let mut top: Vec<&SavedConnection> = Vec::new();
         let mut folders: BTreeMap<String, Vec<&SavedConnection>> = BTreeMap::new();
-        for c in self.file.connections.iter().filter(|c| self.matches(c)) {
+        for c in self
+            .file
+            .connections
+            .iter()
+            .filter(|c| self.matches(c) || (filtering && keep(c)))
+        {
             match c.folder_path() {
                 f if f.is_empty() => top.push(c),
                 f => folders.entry(f).or_default().push(c),
             }
         }
-        let selected = |c: &SavedConnection| self.selection == Selection::Saved(c.id);
         for c in top {
-            rows.push(self.row_of(c, selected(c)));
+            rows.push(self.row_of(c));
         }
         for (folder, members) in folders {
-            // A search opens every folder that has a match: a hit inside a collapsed one
-            // would be a result nobody can see.
             let expanded = filtering || !self.collapsed.contains(&folder);
             rows.push(RowData {
                 kind: 0,
@@ -423,50 +428,24 @@ impl Page {
                 color: 0,
                 read_only: false,
                 production: false,
-                selected: false,
                 expanded,
                 count: members.len() as i32,
             });
             if expanded {
                 for c in members {
-                    rows.push(self.row_of(c, selected(c)));
+                    rows.push(self.row_of(c));
                 }
             }
         }
         rows
     }
 
-    pub fn count_text(&self) -> String {
-        let total = self.file.connections.len();
-        let shown = self
-            .file
-            .connections
-            .iter()
-            .filter(|c| self.matches(c))
-            .count();
-        let noun = if total == 1 {
-            "connection"
-        } else {
-            "connections"
-        };
-        if shown == total {
-            format!("{total} {noun}")
-        } else {
-            format!("{shown} of {total} {noun}")
-        }
-    }
-
     /// The form's heading.
     pub fn heading(&self) -> String {
         match self.selection {
-            Selection::Quick => "Quick connect".into(),
-            Selection::New => "New connection".into(),
+            Selection::Quick | Selection::New => "New connection".into(),
             Selection::Saved(_) => self.draft.title(),
         }
-    }
-
-    pub fn can_delete(&self) -> bool {
-        matches!(self.selection, Selection::Saved(_))
     }
 
     pub fn is_saved(&self) -> bool {
@@ -477,6 +456,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbengine::registry::CATALOG;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -539,14 +519,10 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_config_shows_only_quick_connect() {
+    fn an_empty_config_lists_no_connection() {
         let dir = tempfile::tempdir().unwrap();
         let (page, _) = page(dir.path());
-        let rows = page.rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].kind, rows[0].title.as_str()), (1, "Quick connect"));
-        assert!(rows[0].selected);
-        assert_eq!(page.count_text(), "0 connections");
+        assert!(page.entries(&|_| false).is_empty());
         assert!(page.banner().is_none());
         assert!(!page.dirty());
     }
@@ -565,40 +541,36 @@ mod tests {
         );
         let (mut page, _) = page(dir.path());
         let titles = |p: &Page| {
-            p.rows()
+            p.entries(&|_| false)
                 .iter()
                 .map(|r| format!("{}:{}", r.kind, r.title))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             titles(&page),
-            [
-                "1:Quick connect",
-                "2:loose",
-                "0:clients/acme",
-                "2:a",
-                "2:b",
-                "0:home",
-                "2:c"
-            ]
+            ["2:loose", "0:clients/acme", "2:a", "2:b", "0:home", "2:c"]
         );
-        assert_eq!(page.rows()[2].count, 2);
+        assert_eq!(page.entries(&|_| false)[1].count, 2);
 
         page.toggle_folder("clients/acme");
         assert_eq!(
             titles(&page),
-            [
-                "1:Quick connect",
-                "2:loose",
-                "0:clients/acme",
-                "0:home",
-                "2:c"
-            ]
+            ["2:loose", "0:clients/acme", "0:home", "2:c"]
         );
         // A filter opens a collapsed folder that has a match, and hides the rest.
         page.filter = "B".into();
-        assert_eq!(titles(&page), ["1:Quick connect", "0:clients/acme", "2:b"]);
-        assert_eq!(page.count_text(), "1 of 4 connections");
+        assert_eq!(titles(&page), ["0:clients/acme", "2:b"]);
+        // ...and keeps a connection whose own text does not match when something inside it does
+        // (an object in its open tree), which the sidebar tells it by.
+        let c = page.entries(&|_| false);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            page.entries(&|c| c.name == "c")
+                .iter()
+                .map(|r| r.title.clone())
+                .collect::<Vec<_>>(),
+            ["clients/acme", "b", "home", "c"]
+        );
     }
 
     #[test]
@@ -630,12 +602,8 @@ mod tests {
     fn saving_a_new_draft_adds_it_and_stores_its_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let (mut page, vault) = page(dir.path());
-        page.go(Target::New);
-        assert!(
-            page.rows()
-                .iter()
-                .any(|r| r.title == "New connection" && r.selected)
-        );
+        page.go(Target::Quick);
+        assert_eq!(page.heading(), "New connection");
 
         let mut conn = server("fresh", "");
         conn.id = page.draft.id;
@@ -734,17 +702,25 @@ mod tests {
         let (mut page, vault) = page(dir.path());
         vault.set_password(&id, "stored").unwrap();
         assert!(
-            page.delete_selected().is_err(),
-            "quick connect cannot be deleted"
+            page.delete(Uuid::new_v4()).is_err(),
+            "only a saved connection can be deleted"
         );
         page.go(Target::Saved(id));
-        assert!(page.can_delete());
-        page.delete_selected().unwrap();
-        assert_eq!(page.selection, Selection::Quick);
+        page.delete(id).unwrap();
+        assert_eq!(
+            page.selection,
+            Selection::Quick,
+            "the form that showed it goes blank"
+        );
         assert_eq!(vault.password(&id), None);
         let left = store::load(dir.path()).unwrap().connections;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].name, "two");
+        // Deleting a row the form is not showing leaves the form alone.
+        let two = left[0].id;
+        page.show_draft(server("draft", ""));
+        page.delete(two).unwrap();
+        assert_eq!(page.selection, Selection::New);
     }
 
     #[test]
@@ -756,7 +732,7 @@ mod tests {
         let (mut page, _) = page(dir.path());
         let banner = page.banner().expect("a banner");
         assert!(banner.contains("connections.json"), "{banner}");
-        page.go(Target::New);
+        page.go(Target::Quick);
         assert!(page.save().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ nope");
     }
@@ -772,20 +748,6 @@ mod tests {
         assert!(page.banner().unwrap().contains("version 3"));
         assert!(page.save().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-    }
-
-    #[test]
-    fn going_to_the_row_already_showing_is_not_a_move() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = server("one", "");
-        let id = conn.id;
-        seed(dir.path(), vec![conn]);
-        let (mut page, _) = page(dir.path());
-        assert!(!page.is_move(Target::Quick));
-        assert!(page.is_move(Target::New));
-        assert!(page.is_move(Target::Saved(id)));
-        page.go(Target::Saved(id));
-        assert!(!page.is_move(Target::Saved(id)));
     }
 
     #[test]

@@ -24,10 +24,7 @@ fn edit_add_delete_preview_save() {
     quick_connect_sqlite(ui, &db);
     open_content(ui, "items", "name row 1");
     wait_rows(ui, 5);
-    assert!(
-        find(ui, "Save the changes").is_none(),
-        "no edit bar before an edit"
-    );
+    assert!(!can_save_staged(ui), "no edit bar before an edit");
 
     // Inline edit: apple -> apricot.
     edit_cell(ui, 1, "name", "apricot");
@@ -73,17 +70,14 @@ fn edit_add_delete_preview_save() {
         labels(ui)
     );
     click(ui, "Cancel");
-    assert!(
-        find(ui, "Save the changes").is_some(),
-        "cancel keeps the edits staged"
-    );
+    assert!(can_save_staged(ui), "cancel keeps the edits staged");
     assert_eq!(rows_in_file(&db).len(), 5);
 
     // Save again and confirm.
     click(ui, "Save the changes");
     click(ui, "Save");
     pump_until("the edit bar to go away after the save", || {
-        find(ui, "Save the changes").is_none()
+        !can_save_staged(ui)
     });
     wait_rows(ui, 5);
 

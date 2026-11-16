@@ -16,7 +16,6 @@ use crate::editor_ui;
 use crate::navigator;
 use crate::page::Page;
 use crate::query;
-use crate::state::navigator::Node;
 use crate::state::{AppState, TabId, TabKind, ViewTab};
 use crate::store::{paths, secrets};
 use crate::structure;
@@ -79,13 +78,14 @@ pub(crate) struct Shell {
     pub(crate) state: RefCell<AppState>,
     pub(crate) tabs: Rc<VecModel<TabItem>>,
     pub(crate) ui: slint::Weak<AppWindow>,
-    /// The connection page's list and form, shared by every tab that has no connection.
+    /// The saved connections and the form, shared by every Form tab: the one in front is on it.
     pub(crate) page: RefCell<Page>,
-    pub(crate) rows: Rc<VecModel<ConnRow>>,
     pub(crate) dialog: RefCell<Dialog>,
-    /// The navigator's rows as drawn, so a click on row `i` finds the node it stands for.
+    /// The sidebar's rows as drawn, so a click on row `i` finds what it stands for.
     pub(crate) nav_rows: Rc<VecModel<NavRow>>,
-    pub(crate) nav_nodes: RefCell<Vec<Node>>,
+    pub(crate) nav_nodes: RefCell<Vec<crate::sidebar::SideNode>>,
+    /// Which connections the sidebar has open, which one is selected, and what it says under them.
+    pub(crate) side: crate::sidebar::Side,
     /// The Content tab's results, one per tab.
     pub(crate) content: content::Controller,
     /// The Structure tab's sections, one set per tab.
@@ -141,6 +141,10 @@ impl Shell {
     /// Pushes the state into the window. Called after every change.
     pub(crate) fn render(self: &Rc<Self>) {
         let Some(ui) = self.ui.upgrade() else { return };
+        // Before the strip is drawn: a Form tab's title is its form's name, and the sidebar
+        // reveals the connection of the tab that has just come to the front.
+        crate::session_ui::sync_form(self);
+        crate::sidebar::follow_active_tab(self);
         let state = self.state.borrow();
         let active = state.tabs.active().id;
         sync_tabs(
@@ -187,12 +191,12 @@ impl Shell {
         ui.set_can_new_query(session.conn.is_some());
         ui.set_status_left(SharedString::from(session.title.as_str()));
         ui.set_can_close_tab(state.can_close_tab());
-        ui.set_show_connections(session.conn.is_none() && session.broker.is_none());
+        ui.set_show_empty(state.tabs.is_empty());
+        ui.set_show_form(!state.tabs.is_empty() && tab.kind == TabKind::Form);
         drop(state);
-        crate::session_ui::show_restored_form(self);
         crate::health::sync(self);
         connect_ui::render_page(self, &ui);
-        navigator::render(self, &ui);
+        crate::sidebar::render(self, &ui);
         // After the navigator: it is what `selected` and `conn` have just settled. `sync`
         // may start a load; `push` then says what the Content tab holds.
         content::sync(self);
@@ -294,10 +298,10 @@ pub fn start_with_vault(
         tabs,
         ui: ui.as_weak(),
         page: RefCell::new(Page::load(paths::config_dir(), vault)),
-        rows: Rc::new(VecModel::default()),
         dialog: RefCell::new(Dialog::None),
         nav_rows: Rc::new(VecModel::default()),
         nav_nodes: RefCell::new(Vec::new()),
+        side: crate::sidebar::Side::default(),
         content: content::Controller::default(),
         structure: structure::Controller::default(),
         query: query::Controller::default(),
@@ -331,6 +335,7 @@ pub fn start_with_vault(
     crate::settings_ui::apply(&shell, &ui, args.dark.is_none());
     connect_ui::wire(&ui, &shell);
     navigator::wire(&ui, &shell);
+    crate::sidebar::wire(&ui, &shell);
     content::wire(&ui, &shell);
     structure::wire(&ui, &shell);
     query::wire(&ui, &shell);
@@ -396,7 +401,9 @@ pub fn start_with_vault(
         let shell = shell.clone();
         move |index| match view_from_index(index) {
             Some(ViewTab::Query) => shell.update(|s| {
-                s.show_query();
+                if s.active_session().conn.is_some() && !s.tabs.is_empty() {
+                    s.show_query();
+                }
             }),
             Some(view) => shell.update(|s| {
                 if s.tabs.active().kind == TabKind::Object {
@@ -410,7 +417,9 @@ pub fn start_with_vault(
         let shell = shell.clone();
         move || {
             shell.update(|s| {
-                s.new_query_tab_on_active();
+                if s.active_session().conn.is_some() && !s.tabs.is_empty() {
+                    s.new_query_tab_on_active();
+                }
             })
         }
     });

@@ -162,6 +162,12 @@ impl Session {
         self.dial.as_ref().map(|d| d.settings.database.as_str())
     }
 
+    /// Whether this session holds a connection (to a database or a broker). `link` is set in
+    /// the same step that stores the connection, so it can be read where the connection cannot.
+    pub fn is_open(&self) -> bool {
+        self.link == Link::Connected
+    }
+
     /// Whether a transaction is open on the connection.
     pub fn tx_open(&self) -> bool {
         self.conn

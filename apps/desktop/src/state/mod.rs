@@ -37,7 +37,7 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// One tab on one fresh session.
+    /// No tab open (the empty state); the one session is the idle stand-in's.
     pub fn new() -> Self {
         let mut sessions = Sessions::default();
         let first = sessions.add();
@@ -48,9 +48,9 @@ impl AppState {
         }
     }
 
-    /// Whether "Close Tab" can do anything: the last tab is never closed.
+    /// Whether "Close Tab" can do anything: there is a tab to close.
     pub fn can_close_tab(&self) -> bool {
-        self.tabs.len() > 1
+        !self.tabs.is_empty()
     }
 
     /// File ▸ New Connection Tab: a Form tab on a session of its own, active.
@@ -59,8 +59,9 @@ impl AppState {
         self.tabs.add(session, TabKind::Form)
     }
 
-    /// Closes `id`. Same refusals as [`Tabs::close`]. The session goes with its last tab, and
-    /// never before: closing one of several tabs on a connection leaves the connection open.
+    /// Closes `id`. Same refusals as [`Tabs::close`]. An open connection outlives its tabs (D7):
+    /// it is a row of the sidebar, closed by Disconnect. A session that never connected (a Form
+    /// tab's own) goes with its last tab.
     pub fn close_tab(&mut self, id: TabId) -> bool {
         let Some(session) = self.tabs.get(id).map(|t| t.session) else {
             return false;
@@ -68,27 +69,39 @@ impl AppState {
         if !self.tabs.close(id) {
             return false;
         }
-        if !self.tabs.iter().any(|t| t.session == session) {
-            self.sessions.remove(session);
-        }
+        self.drop_session_if_unused(session);
         true
     }
 
-    /// Whether `tab` is the only one left on its session: closing it closes the connection.
-    pub fn is_last_on_session(&self, tab: TabId) -> bool {
-        let Some(t) = self.tabs.get(tab) else {
-            return false;
-        };
-        self.tabs
-            .iter()
-            .filter(|o| o.session == t.session)
-            .all(|o| o.id == tab)
+    pub(crate) fn drop_session_if_unused(&mut self, session: SessionId) {
+        if self.tabs.iter().any(|t| t.session == session) {
+            return;
+        }
+        if self.sessions.get(session).is_some_and(Session::is_open) {
+            return;
+        }
+        self.sessions.remove(session);
     }
 
-    /// The Object tab of `object` on the active tab's session: focused if open, else opened
-    /// (Content for a relation, Structure for a routine or a sequence, spec §3).
-    pub fn open_object(&mut self, object: SelectedObject) -> TabId {
-        let session = self.tabs.active().session;
+    /// Disconnect: closes every tab on `session` and the session itself. The caller has already
+    /// asked about staged edits and the open transaction.
+    pub fn close_session(&mut self, session: SessionId) {
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.session == session)
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.tabs.close(id);
+        }
+        self.sessions.remove(session);
+    }
+
+    /// The Object tab of `object` on `session`: focused if open, else opened (Content for a
+    /// relation, Structure for a routine or a sequence, spec §3). The session is the one whose
+    /// tree the click was in, not the active tab's.
+    pub fn open_object(&mut self, session: SessionId, object: SelectedObject) -> TabId {
         if let Some(id) = self.tabs.find_object(session, &object) {
             self.tabs.activate(id);
             return id;
@@ -167,9 +180,7 @@ impl AppState {
         if let Some(t) = self.tabs.get_mut(tab) {
             t.session = session;
         }
-        if !self.tabs.iter().any(|t| t.session == old) {
-            self.sessions.remove(old);
-        }
+        self.drop_session_if_unused(old);
         self.connected_tab(tab);
     }
 
@@ -230,21 +241,18 @@ impl AppState {
         Some((t, s))
     }
 
-    /// Whether `tab` may drop its session for a new one on another database.
+    /// Whether the connection may be dropped for a new one on another database.
     ///
     /// Refuses while the session has an open transaction or any tab on it has unsaved edits,
     /// because swapping the connection would lose both.
-    pub fn can_redial(&self, tab: TabId) -> Result<(), String> {
-        let Some(t) = self.tabs.get(tab) else {
-            return Ok(());
-        };
+    pub fn can_redial_session(&self, session: SessionId) -> Result<(), String> {
         let staged: usize = self
             .tabs
             .iter()
-            .filter(|o| o.session == t.session)
+            .filter(|o| o.session == session)
             .map(|o| o.staged_edits)
             .sum();
-        let tx_open = self.sessions.get(t.session).is_some_and(Session::tx_open);
+        let tx_open = self.sessions.get(session).is_some_and(Session::tx_open);
         sessions::redial_refusal(staged, tx_open)
     }
 }
@@ -253,17 +261,29 @@ impl AppState {
 mod tests {
     use super::*;
 
-    #[test]
-    fn close_tab_is_unavailable_on_the_last_tab_only() {
+    /// A state with one Form tab, the shape most tests below start from.
+    fn with_form() -> AppState {
         let mut state = AppState::new();
-        assert!(!state.can_close_tab());
         state.add_tab();
+        state
+    }
+
+    #[test]
+    fn close_tab_is_available_while_a_tab_is_open() {
+        let mut state = AppState::new();
+        assert!(
+            !state.can_close_tab(),
+            "the empty state has nothing to close"
+        );
+        let tab = state.add_tab();
         assert!(state.can_close_tab());
+        assert!(state.close_tab(tab));
+        assert!(!state.can_close_tab());
     }
 
     #[test]
     fn a_new_tab_has_its_own_unconnected_session_and_closing_drops_it() {
-        let mut state = AppState::new();
+        let mut state = with_form();
         let first = state.tabs.active().id;
         let second = state.add_tab();
         assert_ne!(
@@ -288,53 +308,73 @@ mod tests {
 
     #[test]
     fn an_object_opens_once_per_session_and_is_then_focused() {
-        let mut state = AppState::new();
-        let a = state.open_object(table("customers"));
-        let b = state.open_object(table("orders"));
+        let mut state = with_form();
+        let s1 = state.tabs.active().session;
+        let a = state.open_object(s1, table("customers"));
+        let b = state.open_object(s1, table("orders"));
         assert_ne!(a, b);
-        assert_eq!(state.open_object(table("customers")), a);
+        assert_eq!(state.open_object(s1, table("customers")), a);
         assert_eq!(state.tabs.active().id, a, "reopening focuses the open tab");
         assert_eq!(state.tabs.len(), 3, "the Form tab and two Object tabs");
-        // The same name on another session is another object.
+        // The same name on another session is another object, whichever tab is in front.
         let other = state.add_tab();
-        let c = state.open_object(table("customers"));
+        let s2 = state.tabs.get(other).unwrap().session;
+        let c = state.open_object(s2, table("customers"));
         assert_ne!(c, a);
         assert_ne!(c, other);
+        state.tabs.activate(a);
+        assert_eq!(
+            state.open_object(s2, table("customers")),
+            c,
+            "a click in B's tree opens on B's session while A's tab is in front"
+        );
+        assert_eq!(state.tabs.get(c).unwrap().session, s2);
     }
 
     #[test]
     fn relations_open_on_content_and_routines_on_structure() {
-        let mut state = AppState::new();
-        let t = state.open_object(table("t"));
+        let mut state = with_form();
+        let s = state.tabs.active().session;
+        let t = state.open_object(s, table("t"));
         assert_eq!(state.tabs.get(t).unwrap().view, ViewTab::Content);
-        let r = state.open_object(SelectedObject::Routine {
-            schema: "main".into(),
-            id: "f(int)".into(),
-        });
+        let r = state.open_object(
+            s,
+            SelectedObject::Routine {
+                schema: "main".into(),
+                id: "f(int)".into(),
+            },
+        );
         assert_eq!(state.tabs.get(r).unwrap().view, ViewTab::Structure);
     }
 
+    /// D7: only Disconnect closes a connection. Closing its tabs, even the last, leaves the
+    /// session (and with it the tree and an open transaction) where the sidebar shows it.
     #[test]
-    fn closing_one_of_two_tabs_keeps_the_session_and_the_last_drops_it() {
-        let mut state = AppState::new();
-        let first = state.tabs.active().id;
+    fn an_open_session_outlives_its_tabs_and_disconnect_takes_them_all() {
+        let mut state = with_form();
+        let form = state.tabs.active().id;
         let session = state.tabs.active().session;
-        let object = state.open_object(table("t"));
+        // Stand in for a connection: `is_open` reads the link.
+        state.sessions.get_mut(session).unwrap().link = sessions::Link::Connected;
+        let object = state.open_object(session, table("t"));
         let query = state.new_query_tab(session);
-        assert!(!state.is_last_on_session(object));
         assert!(state.close_tab(object));
-        assert!(state.sessions.get(session).is_some());
         assert!(state.close_tab(query));
+        assert!(state.close_tab(form));
+        assert!(state.tabs.is_empty());
         assert!(
             state.sessions.get(session).is_some(),
-            "the Form tab remains"
+            "the last tab closing does not disconnect"
         );
-        assert!(state.is_last_on_session(first));
+        let q = state.new_query_tab(session);
+        state.close_session(session);
+        assert!(state.tabs.get(q).is_none(), "Disconnect closes its tabs");
+        assert!(state.sessions.get(session).is_none());
     }
 
     #[test]
     fn query_tabs_are_numbered_per_session_and_title_says_which_connection() {
-        let mut state = AppState::new();
+        let mut state = with_form();
         state.active_session_mut().title = "Shop".into();
         let session = state.tabs.active().session;
         let a = state.new_query_tab(session);
@@ -342,7 +382,7 @@ mod tests {
         let label = |state: &AppState, id| state.tab_label(state.tabs.get(id).unwrap());
         assert_eq!(label(&state, a).0, "Query 1 · Shop");
         assert_eq!(label(&state, b).0, "Query 2 · Shop");
-        let o = state.open_object(table("customers"));
+        let o = state.open_object(session, table("customers"));
         assert_eq!(
             label(&state, o),
             ("customers".to_owned(), "main @ Shop".to_owned())
@@ -351,8 +391,9 @@ mod tests {
 
     #[test]
     fn query_shortcut_opens_a_tab_unless_one_is_already_in_front() {
-        let mut state = AppState::new();
-        let o = state.open_object(table("t"));
+        let mut state = with_form();
+        let s = state.tabs.active().session;
+        let o = state.open_object(s, table("t"));
         let q = state.show_query();
         assert_ne!(q, o);
         assert_eq!(state.tabs.get(q).unwrap().kind, TabKind::Query);
@@ -363,19 +404,20 @@ mod tests {
 
     #[test]
     fn a_form_tab_becomes_a_query_tab_on_connect_and_others_stay() {
-        let mut state = AppState::new();
+        let mut state = with_form();
         let form = state.tabs.active().id;
+        let s = state.tabs.active().session;
         state.connected_tab(form);
         let t = state.tabs.get(form).unwrap();
         assert_eq!((t.kind, t.view), (TabKind::Query, ViewTab::Query));
-        let o = state.open_object(table("t"));
+        let o = state.open_object(s, table("t"));
         state.connected_tab(o);
         assert_eq!(state.tabs.get(o).unwrap().kind, TabKind::Object);
     }
 
     #[test]
     fn joining_a_session_drops_the_forms_own_empty_one() {
-        let mut state = AppState::new();
+        let mut state = with_form();
         let open = state.tabs.active().session;
         let form = state.add_tab();
         let own = state.tabs.get(form).unwrap().session;
@@ -387,10 +429,11 @@ mod tests {
 
     #[test]
     fn redial_is_refused_for_staged_edits_on_any_tab_of_the_session() {
-        let mut state = AppState::new();
+        let mut state = with_form();
         let tab = state.tabs.active().id;
-        assert!(state.can_redial(tab).is_ok());
+        let session = state.tabs.get(tab).unwrap().session;
+        assert!(state.can_redial_session(session).is_ok());
         state.tabs.active_mut().staged_edits = 1;
-        assert!(state.can_redial(tab).is_err());
+        assert!(state.can_redial_session(session).is_err());
     }
 }

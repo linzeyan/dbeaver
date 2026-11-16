@@ -309,15 +309,108 @@ pub fn right_click(ui: &AppWindow, e: &ElementHandle) {
 
 // ---- the main flows' shared steps ---------------------------------------------------------------
 
-/// Quick connect to a SQLite file: Kind, Path, Connect. Waits for the navigator to show the file's
-/// schema (`main`).
+/// How many controls (rows, buttons; not plain captions) carry `label`.
+pub fn count(ui: &AppWindow, label: &str) -> usize {
+    all(ui, label)
+        .iter()
+        .filter(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+        .count()
+}
+
+/// Opens a blank connection form unless one is showing (L2b-2: the window starts on the empty
+/// state, and a connect turns the form's tab into a Query tab, so a form is always one click away
+/// and never already there on a second connection).
+pub fn open_new_form(ui: &AppWindow) {
+    if find(ui, "Kind").is_none() {
+        click(ui, "New Connection");
+    }
+    pump_until("the connection form", || find(ui, "Kind").is_some());
+}
+
+/// How many connection rows of the sidebar have a session open, and how many tree rows
+/// (databases, schemas, objects) are listed under them.
+pub fn sidebar_counts(ui: &AppWindow) -> (usize, usize) {
+    use slint::Model;
+    let rows = ui.global::<dbclient_desktop::app::NavState>().get_rows();
+    let connected = rows.iter().filter(|r| r.kind == 21 && r.connected).count();
+    let tree = rows.iter().filter(|r| r.kind < 20).count();
+    (connected, tree)
+}
+
+/// Quick connect to a SQLite file: a blank form, Kind, Path, Connect. Waits for the sidebar to
+/// list the new connection's schema (`main`) — one more than before, for a second connection.
 pub fn quick_connect_sqlite(ui: &AppWindow, path: &Path) {
+    open_new_form(ui);
+    let before = count(ui, "main");
     choose(ui, "Kind", "SQLite");
     type_into(ui, "Path", path.to_str().unwrap());
     click(ui, "Connect");
-    pump_until("the navigator to list the schema `main`", || {
-        find(ui, "main").is_some()
-    });
+    pump_until(
+        "the sidebar to list the schema `main` of the new connection",
+        || count(ui, "main") > before,
+    );
+}
+
+/// Clicks the last control labelled `label`: with two connections open, the sidebar lists a
+/// `main` per connection, and the one just connected is the newest (listed after the older).
+pub fn click_last(ui: &AppWindow, label: &str) {
+    let e = all(ui, label)
+        .into_iter()
+        .rfind(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+        .unwrap_or_else(|| panic!("no control labelled {label:?}; {:?}", labels(ui)));
+    e.invoke_accessible_default_action();
+    settle();
+}
+
+/// The index of the sidebar row (connection, folder or tree row) labelled `label`.
+pub fn side_row(ui: &AppWindow, label: &str) -> i32 {
+    use slint::Model;
+    let rows = ui.global::<dbclient_desktop::app::NavState>().get_rows();
+    rows.iter()
+        .position(|r| r.label == label && r.kind < 22)
+        .unwrap_or_else(|| panic!("no sidebar row {label:?}; labels {:?}", labels(ui))) as i32
+}
+
+/// A connection row's context-menu item ("connect", "disconnect", "edit", "new-query", "delete"):
+/// the native menu is out of reach, so this invokes what its items call.
+pub fn conn_action(ui: &AppWindow, connection: &str, action: &str) {
+    ui.global::<dbclient_desktop::app::NavState>()
+        .invoke_conn_action(side_row(ui, connection), action.into());
+    settle();
+}
+
+/// Whether a connection row labelled `label` is in the sidebar (the strip's tab of the same name
+/// does not count, unlike `listed`).
+pub fn in_sidebar(ui: &AppWindow, label: &str) -> bool {
+    use slint::Model;
+    ui.global::<dbclient_desktop::app::NavState>()
+        .get_rows()
+        .iter()
+        .any(|r| r.label == label && r.kind == 21)
+}
+
+/// The sidebar's Drop for the selected object (the header has no button for it; the row's own
+/// context menu is out of reach, so this invokes what both call).
+pub fn drop_selected(ui: &AppWindow) {
+    ui.global::<dbclient_desktop::app::NavState>()
+        .invoke_drop_selected();
+    settle();
+}
+
+/// Clicks the strip's tab titled `title` (a connection's row may carry the same words).
+pub fn click_tab(ui: &AppWindow, title: &str) {
+    let tab = all(ui, title)
+        .into_iter()
+        .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Tab))
+        .unwrap_or_else(|| panic!("no tab {title:?}; tabs {:?}", tab_titles(ui)));
+    tab.invoke_accessible_default_action();
+    settle();
+}
+
+/// Whether the toolbar's Save control exists and can be pressed: there are staged changes. (The
+/// Content toolbar's pair is always there, so "none staged" is "disabled", not "absent".)
+pub fn can_save_staged(ui: &AppWindow) -> bool {
+    find(ui, "Save the changes").is_some_and(|e| e.accessible_enabled() == Some(true))
 }
 
 /// The title of the Query tab a connect leaves behind: `Query 1 · <connection>` (L2b: connecting a
@@ -537,6 +630,8 @@ pub fn quick_connect_server(
     password: &str,
     expect: &str,
 ) {
+    open_new_form(ui);
+    let before = count(ui, expect);
     choose(ui, "Kind", kind);
     type_into(ui, "Host", "127.0.0.1");
     type_into(ui, "Port", &port.to_string());
@@ -547,8 +642,8 @@ pub fn quick_connect_server(
     type_into(ui, "Password", password);
     click(ui, "Connect");
     pump_until_with(
-        &|| format!("the navigator to list {expect:?}; labels {:?}", labels(ui)),
-        || find(ui, expect).is_some(),
+        &|| format!("the sidebar to list {expect:?}; labels {:?}", labels(ui)),
+        || count(ui, expect) > before,
     );
 }
 
@@ -621,6 +716,7 @@ pub fn check_processes_mark(ui: &AppWindow, own_id_sql: &str) {
 /// Connects the quick-connect form to a message broker (`host` is the Host field, or Kafka's
 /// "Bootstrap servers") and waits for the broker pane (its Subscribe button).
 pub fn connect_broker(ui: &AppWindow, kind: &str, host: &str, port: Option<u16>) {
+    open_new_form(ui);
     choose(ui, "Kind", kind);
     match port {
         Some(p) => {
@@ -743,6 +839,7 @@ impl SqlServer<'_> {
 
     /// Quick connect with the given safety flags, then walk the navigator to the fixture table.
     pub fn connect(&self, ui: &AppWindow, read_only: bool, production: bool) {
+        open_new_form(ui);
         if read_only || production {
             tall_window(ui);
             choose(ui, "Kind", self.kind);
@@ -859,7 +956,7 @@ pub fn sql_server_flow(ui: &AppWindow, srv: &SqlServer) {
     click(ui, "Save");
     pump_until_with(
         &|| format!("the edit bar to go away; labels {:?}", labels(ui)),
-        || find(ui, "Save the changes").is_none(),
+        || !can_save_staged(ui),
     );
     wait_rows(ui, 5);
     assert_eq!(
@@ -1048,6 +1145,8 @@ pub fn mssql_fixture() -> SqlServer<'static> {
 /// auth): fills Host and Port, presses Connect, and answers the "Enter the password" prompt the
 /// app puts up for a connection with none saved by pressing the prompt's own Connect.
 pub fn connect_open_server(ui: &AppWindow, kind: &str, port: u16) {
+    open_new_form(ui);
+    let (connected, tree) = sidebar_counts(ui);
     choose(ui, "Kind", kind);
     type_into(ui, "Host", "127.0.0.1");
     type_into(ui, "Port", &port.to_string());
@@ -1063,15 +1162,13 @@ pub fn connect_open_server(ui: &AppWindow, kind: &str, port: u16) {
             .invoke_accessible_default_action();
         settle();
     }
-    // The Form tab is a Query tab now; the connection's tree is what says it is open.
+    // The Form tab is a Query tab now; the connection's row being open, with its tree listed
+    // under it, is what says it is connected.
     pump_until_with(
-        &|| format!("the navigator; labels {:?}", labels(ui)),
+        &|| format!("the sidebar tree; labels {:?}", labels(ui)),
         || {
-            use slint::Model;
-            ui.global::<dbclient_desktop::app::NavState>()
-                .get_rows()
-                .row_count()
-                > 0
+            let (c, t) = sidebar_counts(ui);
+            c > connected && t > tree
         },
     );
     settle();
@@ -1121,6 +1218,7 @@ pub fn pick_kind(ui: &AppWindow, e: &ElementHandle, want: &str) {
 /// [`connect_open_server`] with the Read-only safety box ticked.
 pub fn connect_open_server_read_only(ui: &AppWindow, kind: &str, port: u16) {
     tall_window(ui);
+    open_new_form(ui);
     choose(ui, "Kind", kind);
     click(ui, "Read-only");
     connect_open_server(ui, kind, port);

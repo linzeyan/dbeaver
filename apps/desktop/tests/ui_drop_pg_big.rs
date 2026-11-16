@@ -41,7 +41,7 @@ fn drop_a_table_with_a_partly_read_cursor() {
         )
     );
 
-    click(ui, "Drop selected");
+    drop_selected(ui);
     pump_until_with(
         &|| format!("the drop sheet; labels {:?}", labels(ui)),
         || find(ui, "SQL that will run").is_some(),

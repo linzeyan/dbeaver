@@ -1,8 +1,8 @@
-//! The sidebar tree of the active tab: loads through the bridge and pushes rows to Slint.
+//! The loads behind each session's sidebar tree: through the bridge, applied on the UI thread.
 //!
 //! The rules (what is visible, how the filter narrows, what a stale result is) live in
-//! `state::navigator` and are unit tested there. This file only starts the loads, applies
-//! their answers on the UI thread, and projects the result into `NavState`.
+//! `state::navigator` and are unit tested there; `sidebar` projects the trees into `NavState`.
+//! This file only starts the loads and applies their answers.
 //!
 //! The tree belongs to the connection, so loads are keyed by `SessionId`. A result is applied
 //! only if its ticket is still the latest for what it loads, and only if its session still exists: a newer expand, a Refresh, a database switch or a closed tab each
@@ -14,13 +14,13 @@ use std::time::Duration;
 
 use dbconn::{Capabilities, DatabaseInfo, RelationInfo, RoutineInfo, SchemaInfo, SequenceInfo};
 use dbengine::{ConnectRequest, Connection};
-use slint::{ComponentHandle, SharedString};
+use slint::ComponentHandle;
 
-use crate::app::{AppWindow, NavRow, NavState, Shell};
+use crate::app::{AppWindow, Shell};
 use crate::bridge;
 use crate::connect_ui::with_shell;
 use crate::state::SessionId;
-use crate::state::navigator::{Loaded, Node, NodeKind, Ticket, container_noun, load_failed};
+use crate::state::navigator::{Loaded, Node, NodeKind, Ticket, load_failed};
 use crate::state::sessions::Dial;
 use crate::store::connections as store;
 use crate::store::paths;
@@ -29,7 +29,7 @@ use dbconn::RelationKind;
 type Roots = (Option<Vec<DatabaseInfo>>, Vec<SchemaInfo>);
 
 /// What a row looks like to the `.slint` side. Kept in step with `icon()` there.
-fn kind_code(kind: &NodeKind) -> i32 {
+pub(crate) fn kind_code(kind: &NodeKind) -> i32 {
     match kind {
         NodeKind::Database { current: true } => 0,
         NodeKind::Database { current: false } => 1,
@@ -44,99 +44,6 @@ fn kind_code(kind: &NodeKind) -> i32 {
         NodeKind::TableGroup => 10,
         NodeKind::ViewGroup => 11,
     }
-}
-
-fn capitalised(word: &str) -> String {
-    let mut chars = word.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
-        .unwrap_or_default()
-}
-
-fn count_text(count: usize) -> String {
-    if count == 1 {
-        "1 object".into()
-    } else {
-        format!("{count} objects")
-    }
-}
-
-/// Projects the active tab's tree into the window.
-pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
-    let state = shell.state.borrow();
-    let tab = state.tabs.active();
-    let session = state.active_session();
-    let g = ui.global::<NavState>();
-    // The menu item names the level this connection calls it.
-    let noun = session
-        .conn
-        .as_ref()
-        .map(|c| container_noun(&c.driver().capabilities(), true))
-        .unwrap_or("schemas");
-    ui.set_system_label(format!("Show System {}", capitalised(noun)).into());
-    ui.set_show_system(state.show_system);
-    let Some(conn) = &session.conn else {
-        shell.nav_nodes.borrow_mut().clear();
-        shell.nav_rows.set_vec(Vec::<NavRow>::new());
-        g.set_message(SharedString::new());
-        g.set_error(SharedString::new());
-        g.set_count_text(SharedString::new());
-        g.set_busy(false);
-        g.set_can_write(false);
-        g.set_can_change_relations(false);
-        g.set_can_change_databases(false);
-        g.set_schema_is_database(false);
-        g.set_can_drop_selected(false);
-        return;
-    };
-    let caps = conn.driver().capabilities();
-    let surface = conn.surface();
-    g.set_can_write(surface.writes_statements);
-    g.set_can_change_relations(surface.writes_statements && surface.changes_relations);
-    g.set_can_change_databases(surface.writes_statements && surface.changes_databases);
-    g.set_schema_is_database(caps.schema_is_the_database);
-    g.set_can_drop_selected(
-        surface.changes_relations
-            && matches!(
-                tab.selected,
-                Some(crate::state::navigator::SelectedObject::Relation { .. })
-            ),
-    );
-    let show = state.show_system;
-    let nodes = session.nav.rows(
-        &session.nav.filter,
-        show,
-        &caps,
-        session.conn.as_ref().is_some_and(|c| c.dialect().is_some()),
-    );
-    let rows: Vec<NavRow> = nodes
-        .iter()
-        .map(|n| NavRow {
-            label: n.label.as_str().into(),
-            depth: n.depth as i32,
-            kind: kind_code(&n.kind),
-            count: n.count as i32,
-            expanded: n.expanded,
-            expandable: n.expandable(),
-            selected: n.object().is_some() && n.object() == tab.selected,
-        })
-        .collect();
-    g.set_message(
-        session
-            .nav
-            .empty_message(&session.nav.filter, show, &caps, nodes.len())
-            .unwrap_or_default()
-            .into(),
-    );
-    g.set_error(session.nav.error.clone().unwrap_or_default().into());
-    g.set_count_text(count_text(session.nav.object_count(show)).into());
-    g.set_busy(session.nav.busy());
-    if g.get_filter().as_str() != session.nav.filter {
-        g.set_filter(session.nav.filter.as_str().into());
-    }
-    *shell.nav_nodes.borrow_mut() = nodes;
-    shell.nav_rows.set_vec(rows);
 }
 
 // ---- loading --------------------------------------------------------------------------------
@@ -328,26 +235,34 @@ pub(crate) fn connected(shell: &Rc<Shell>, session: SessionId) {
         // The completion cache starts out hiding system schemas; this tab's is told otherwise.
         dbengine::runtime().spawn(async move { conn.names().set_include_system(true).await });
     }
+    crate::sidebar::expand_session(shell, session);
     load_roots(shell, session, false);
 }
 
 // ---- events ---------------------------------------------------------------------------------
 
+/// The tree node a sidebar row stands for, if it is one (a connection or folder row is not).
 pub(crate) fn node_at(shell: &Shell, index: i32) -> Option<Node> {
-    shell
+    match shell
         .nav_nodes
         .borrow()
         .get(usize::try_from(index).ok()?)
-        .cloned()
+        .cloned()?
+    {
+        crate::sidebar::SideNode::Nav { node, .. } => Some(node),
+        _ => None,
+    }
 }
 
-fn toggle_node(shell: &Rc<Shell>, node: &Node) {
-    let (session, load) = {
+/// Opens or closes `node` of `session`'s tree, loading a schema the first time it opens.
+pub(crate) fn toggled(shell: &Rc<Shell>, session: SessionId, node: &Node) {
+    let load = {
         let mut state = shell.state.borrow_mut();
-        let t = state.active_session_mut();
+        let Some(t) = state.sessions.get_mut(session) else {
+            return;
+        };
         let opened = t.nav.toggle(&node.path);
-        let load = opened && node.kind == NodeKind::Schema && !t.nav.is_loaded(&node.name);
-        (t.id, load)
+        opened && node.kind == NodeKind::Schema && !t.nav.is_loaded(&node.name)
     };
     if load {
         load_schema(shell, session, &node.name);
@@ -356,26 +271,10 @@ fn toggle_node(shell: &Rc<Shell>, node: &Node) {
     }
 }
 
-fn select(shell: &Rc<Shell>, index: i32) {
-    let Some(node) = node_at(shell, index) else {
-        return;
-    };
-    // Databases, schemas and groups are not objects: clicking one opens nothing. An object has a
-    // tab of its own, so nothing staged in the tab in front is at risk.
-    if let Some(object) = node.object() {
-        shell.update(|s| {
-            s.open_object(object);
-        });
-    }
-}
-
-fn double_click(shell: &Rc<Shell>, index: i32) {
-    let Some(node) = node_at(shell, index) else {
-        return;
-    };
+pub(crate) fn double_clicked(shell: &Rc<Shell>, session: SessionId, node: &Node) {
     match node.kind {
-        NodeKind::Database { current: false } => switch_to(shell, &node),
-        _ if node.expandable() => toggle_node(shell, &node),
+        NodeKind::Database { current: false } => switch_to(shell, session, node),
+        _ if node.expandable() => toggled(shell, session, node),
         _ => {}
     }
 }
@@ -412,18 +311,19 @@ pub(crate) fn say(shell: &Rc<Shell>, session: SessionId, message: String) {
 }
 
 /// "Switch to X": moves the session where the driver can, and otherwise opens the same saved
-/// settings on the other database and swaps the tab's connection.
-fn switch_to(shell: &Rc<Shell>, node: &Node) {
+/// settings on the other database and swaps the session's connection.
+pub(crate) fn switch_to(shell: &Rc<Shell>, session: SessionId, node: &Node) {
     let NodeKind::Database { current: false } = node.kind else {
         return;
     };
     let database = node.name.clone();
     let prepared = {
         let state = shell.state.borrow();
-        let t = state.active_session();
-        t.conn.clone().zip(t.dial.clone()).map(|(c, d)| {
-            let caps = c.driver().capabilities();
-            (t.id, c, d, caps, state.can_redial(state.tabs.active().id))
+        state.sessions.get(session).and_then(|t| {
+            t.conn.clone().zip(t.dial.clone()).map(|(c, d)| {
+                let caps = c.driver().capabilities();
+                (t.id, c, d, caps, state.can_redial_session(t.id))
+            })
         })
     };
     let Some((session, conn, dial, caps, can_redial)) = prepared else {
@@ -573,43 +473,6 @@ pub(crate) fn toggle_show_system(shell: &Rc<Shell>) {
 }
 
 pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
-    let g = ui.global::<NavState>();
-    g.set_rows(slint::ModelRc::from(shell.nav_rows.clone()));
-    g.on_row_clicked({
-        let shell = shell.clone();
-        move |index| select(&shell, index)
-    });
-    g.on_row_toggled({
-        let shell = shell.clone();
-        move |index| {
-            if let Some(node) = node_at(&shell, index) {
-                toggle_node(&shell, &node);
-            }
-        }
-    });
-    g.on_row_double_clicked({
-        let shell = shell.clone();
-        move |index| double_click(&shell, index)
-    });
-    g.on_switch_to({
-        let shell = shell.clone();
-        move |index| {
-            if let Some(node) = node_at(&shell, index) {
-                switch_to(&shell, &node);
-            }
-        }
-    });
-    g.on_filter_edited({
-        let shell = shell.clone();
-        move |text| shell.update(|s| s.active_session_mut().nav.filter = text.to_string())
-    });
-    g.on_refresh({
-        let shell = shell.clone();
-        move || {
-            let session = shell.state.borrow().active_session().id;
-            load_roots(&shell, session, true);
-        }
-    });
     ui.on_toggle_show_system({
         let shell = shell.clone();
         move || toggle_show_system(&shell)

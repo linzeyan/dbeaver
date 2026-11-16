@@ -100,23 +100,6 @@ export component EditBar inherits Rectangle {
                 EditUi.preview();
             }
         }
-
-        Button {
-            text: "Save";
-            primary: true;
-            accessible-label: "Save the changes";
-            clicked => {
-                EditUi.save();
-            }
-        }
-
-        Button {
-            text: "Discard";
-            accessible-label: "Discard the changes";
-            clicked => {
-                EditUi.discard();
-            }
-        }
     }
 }
 

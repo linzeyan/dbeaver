@@ -1,7 +1,8 @@
 //! V3 item 10: session restore and the window-close guard end to end with PostgreSQL (V2 did SQLite).
 //! First run: save the connection (password into the in-memory vault), connect, stage an edit,
 //! close the window (the question, Cancel, then Discard All and Quit), write the session.
-//! Second run: the tab comes back not connected; Connect uses the saved password (no prompt).
+//! Second run: the tabs come back; the shown one connects with the saved password (no prompt) and its
+//! connection is open and expanded in the sidebar.
 mod ui_common;
 use slint::ComponentHandle;
 use slint::platform::WindowEvent;
@@ -19,6 +20,7 @@ fn postgres_session_restore_and_close_guard() {
     let started = h.build();
     let ui = &started.ui;
     settle();
+    open_new_form(ui);
     type_into(ui, "Name", "PgBench");
     choose(ui, "Kind", "PostgreSQL");
     type_into(ui, "Host", "127.0.0.1");
@@ -32,9 +34,7 @@ fn postgres_session_restore_and_close_guard() {
     }
     assert_eq!(get(ui, "Save password").accessible_checked(), Some(true));
     click(ui, "Save");
-    pump_until("the saved connection", || {
-        labels(ui).iter().any(|l| l == "1 connection")
-    });
+    pump_until("the saved connection", || in_sidebar(ui, "PgBench"));
     let saved =
         std::fs::read_to_string(h.config_dir().join("dbclient").join("connections.json")).unwrap();
     assert!(
@@ -68,7 +68,7 @@ fn postgres_session_restore_and_close_guard() {
     pump_until("the grid", || find(ui, "label row 1").is_some());
     wait_rows(ui, 2);
     edit_cell(ui, 1, "label", "uno");
-    assert!(find(ui, "Save the changes").is_some());
+    assert!(can_save_staged(ui));
 
     // The close guard.
     ui.window().dispatch_event(WindowEvent::CloseRequested);
@@ -107,25 +107,15 @@ fn postgres_session_restore_and_close_guard() {
     let started = h.build();
     let ui = &started.ui;
     settle();
-    pump_until("the restored tab", || find(ui, "Close PgBench").is_some());
-    assert!(find(ui, "public").is_none(), "no navigator before Connect");
-    assert!(
-        labels(ui)
-            .iter()
-            .any(|l| l.starts_with("Restored from your last session")),
-        "{:?}",
-        labels(ui)
-    );
-    assert_eq!(value(ui, "Name"), "PgBench");
-    assert_eq!(value(ui, "Kind"), "PostgreSQL");
-    assert_eq!(value(ui, "Host"), "127.0.0.1");
-    assert_eq!(value(ui, "Port"), pg_port().to_string());
-    assert_eq!(value(ui, "Database"), "bench");
-    assert_eq!(value(ui, "User"), "bench");
-    click(ui, "Connect");
+    // D6: nothing connected at launch; the restored Object tab connects when it is shown, with the
+    // saved password (no prompt), and its connection then shows as open and expanded in the tree.
     pump_until_with(
-        &|| format!("navigator after restore; labels {:?}", labels(ui)),
-        || find(ui, "public").is_some(),
+        &|| format!("the restored tab; labels {:?}", labels(ui)),
+        || find(ui, "Close v3_session").is_some(),
+    );
+    pump_until_with(
+        &|| format!("the grid after restore; labels {:?}", labels(ui)),
+        || find(ui, "label row 1").is_some(),
     );
     assert!(
         !labels(ui)
@@ -133,13 +123,11 @@ fn postgres_session_restore_and_close_guard() {
             .any(|l| l.starts_with("Enter the password")),
         "the saved password should have been used, not asked for"
     );
-    click(ui, "public");
-    pump_until("the table", || find(ui, "v3_session").is_some());
-    click(ui, "v3_session");
-    click(ui, "Content");
-    pump_until("the grid", || find(ui, "label row 1").is_some());
     wait_rows(ui, 2);
     assert_eq!(cell(ui, 1, "label").as_deref(), Some("one"));
+    assert!(in_sidebar(ui, "PgBench"));
+    assert_eq!(sidebar_counts(ui).0, 1, "the restored connection is open");
+    assert!(find(ui, "public").is_some(), "...and expanded");
     drop(started);
     let _ = std::process::Command::new("docker")
         .args([

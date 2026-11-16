@@ -183,6 +183,9 @@ pub fn rebuild(
 ) {
     state.sessions.clear();
     state.tabs.clear();
+    // The empty state's stand-in lost its session with the others.
+    let idle = state.sessions.add();
+    state.tabs.set_idle_session(idle);
     // One session per saved connection for the tabs that work on it; a Form tab, and a tab
     // whose connection is not saved (or no longer is), keeps one of its own.
     let mut shared: HashMap<Uuid, super::SessionId> = HashMap::new();
@@ -251,9 +254,6 @@ pub fn rebuild(
             saved: plan.saved,
             draft: plan.draft,
         });
-    }
-    if state.tabs.len() == 0 {
-        state.add_tab();
     }
     state.tabs.set_active_index(session.active);
 }
@@ -423,6 +423,21 @@ mod tests {
         );
     }
 
+    /// An empty strip is a state of its own now (the empty state): a session with no tab comes back
+    /// as none, with the stand-in on a session that survived the rebuild.
+    #[test]
+    fn a_session_with_no_tab_restores_to_the_empty_state() {
+        let mut state = AppState::new();
+        state.add_tab();
+        rebuild(&mut state, &Session::new(0, Vec::new()), titled(&[]));
+        assert!(state.tabs.is_empty());
+        assert!(
+            state.sessions.get(state.tabs.active().session).is_some(),
+            "the stand-in's session is not dropped with the others"
+        );
+        assert_eq!(snapshot(&state, None).tabs.len(), 0);
+    }
+
     #[test]
     fn an_object_tab_without_its_object_comes_back_as_a_form() {
         let session = Session::new(
@@ -446,6 +461,7 @@ mod tests {
     fn the_active_unconnected_form_tab_records_the_connection_page() {
         let id = Uuid::new_v4();
         let mut state = AppState::new();
+        state.add_tab();
         let s = snapshot(
             &state,
             Some(ActiveForm {

@@ -40,7 +40,7 @@ fn drop_a_table_whose_content_tab_is_open() {
         )
     );
 
-    click(ui, "Drop selected");
+    drop_selected(ui);
     pump_until_with(
         &|| format!("the drop sheet; labels {:?}", labels(ui)),
         || find(ui, "SQL that will run").is_some(),

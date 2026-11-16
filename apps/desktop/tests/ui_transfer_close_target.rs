@@ -47,10 +47,14 @@ fn closing_the_target_tab_stops_the_transfer() {
     click(ui, "Transfer");
     pump_until("rows arriving in the target", || target_rows(&right) > 0);
 
-    // The target connection's only tab: closing it closes the connection the rows were going to.
-    let target_tab = format!("Close {}", query_tab(&right.display().to_string()));
-    click(ui, &target_tab);
-    assert!(find(ui, &target_tab).is_none());
+    // Closing a tab no longer closes its connection (D7); Disconnect on the target's row closes the
+    // connection the rows were going to, and its tabs with it.
+    let target = right.display().to_string();
+    let target_tab = format!("Close {}", query_tab(&target));
+    conn_action(ui, &target, "disconnect");
+    pump_until("the target's tab to close", || {
+        find(ui, &target_tab).is_none()
+    });
     // Let any in-flight batch land, then the count must stay put.
     let until = Instant::now() + Duration::from_millis(1500);
     pump_until("a moment to pass", || Instant::now() > until);
@@ -61,6 +65,6 @@ fn closing_the_target_tab_stops_the_transfer() {
     assert!(first < ROWS, "the transfer finished before the tab closed");
     assert_eq!(
         first, second,
-        "the transfer kept running after its tab closed"
+        "the transfer kept running after its connection closed"
     );
 }

@@ -1,11 +1,14 @@
 import { LineEdit, ListView, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { DdlUi } from "sheet.slint";
 import { IconButton } from "iconbutton.slint";
+import { DriverBadge } from "badge.slint";
+import { LockGlyph, WarnGlyph } from "glyphs.slint";
+import { ColorDot, ConnectionsState } from "connections.slint";
 
-// One line of the tree. `kind`: 0 current database, 1 other database, 2 schema, 3 table
+// One line of the sidebar. `kind`: 0 current database, 1 other database, 2 schema, 3 table
 // (and other relations), 4 view, 5 materialized view, 6 routines group, 7 routine,
-// 8 sequences group, 9 sequence, 10 tables group, 11 views group.
+// 8 sequences group, 9 sequence, 10 tables group, 11 views group; and above the tree
+// 20 folder, 21 saved or ad-hoc connection, 22 an error sentence, 23 a plain sentence.
 export struct NavRow {
     label: string,
     depth: int,
@@ -13,21 +16,24 @@ export struct NavRow {
     expanded: bool,
     expandable: bool,
     selected: bool,
-    // How many objects a kind group holds; 0 on every other row.
+    // How many objects a kind group holds (or connections a folder); 0 on every other row.
     count: int,
+    // Connection rows: the kind badge, colour index, safety flags and whether a session is open.
+    badge: string,
+    color: int,
+    read-only: bool,
+    production: bool,
+    connected: bool,
+    // Tree rows: the row belongs to the active tab's session, so the schema menus (which act on
+    // that session) apply.
+    ops: bool,
 }
 
 // What the sidebar shows and does. Rust owns the tree; these are a projection of it.
 export global NavState {
     in property <[NavRow]> rows;
-    // "No matches" / "No schemas" and the like, shown in place of an empty tree.
-    in property <string> message;
-    // The last failure, above the tree.
-    in property <string> error;
-    in property <string> count-text;
-    in property <bool> busy;
     in-out property <string> filter;
-    // What the connection can change (its surface), and what the selection allows.
+    // What the active connection can change (its surface), and what the selection allows.
     in property <bool> can-write;
     in property <bool> can-change-relations;
     in property <bool> can-change-databases;
@@ -40,7 +46,12 @@ export global NavState {
     callback row-double-clicked(int);
     callback switch-to(int);
     callback filter-edited(string);
+    // Refresh the selected connection's tree.
     callback refresh();
+    callback new-connection();
+    callback collapse-all();
+    // A connection row's menu: "connect", "disconnect", "edit", "new-query", "delete".
+    callback conn-action(int, string);
     callback drop-relation(int);
     callback empty-relation(int);
     callback rename-relation(int);
@@ -104,7 +115,7 @@ component Row {
                 }
             }
 
-            Rectangle {
+            if root.entry.kind < 20: Rectangle {
                 width: 14px;
                 Image {
                     source: NavState.icon(root.entry.kind);
@@ -115,14 +126,35 @@ component Row {
                 }
             }
 
+            if root.entry.kind == 20: Rectangle {
+                width: 14px;
+                Image {
+                    source: @image-url("icons/folder.svg");
+                    colorize: Theme.text-secondary;
+                    width: 14px;
+                    height: 14px;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            if root.entry.kind == 21: ColorDot {
+                index: root.entry.color;
+                y: (parent.height - self.height) / 2;
+            }
+
+            if root.entry.kind == 21: DriverBadge {
+                text: root.entry.badge;
+                y: (parent.height - self.height) / 2;
+            }
+
             Text {
                 horizontal-stretch: 1;
                 text: root.entry.label;
                 // Already middle-truncated by Rust where it matters; `elide` is the safety net.
                 overflow: elide;
-                color: root.entry.kind == 1 ? Theme.text-secondary : Theme.text-primary;
-                font-size: 12px;
-                font-weight: (root.entry.kind == 0 || root.entry.kind == 6 || root.entry.kind == 8 || root.entry.kind == 10 || root.entry.kind == 11) ? 600 : 400;
+                color: root.entry.kind == 22 ? Theme.semantic-danger-text : (root.entry.kind == 1 || root.entry.kind == 20 || root.entry.kind == 23 ? Theme.text-secondary : Theme.text-primary);
+                font-size: root.entry.kind == 22 || root.entry.kind == 23 ? 11px : 12px;
+                font-weight: (root.entry.kind == 0 || root.entry.kind == 6 || root.entry.kind == 8 || root.entry.kind == 10 || root.entry.kind == 11 || root.entry.kind == 20 || root.entry.kind == 21) ? 600 : 400;
                 vertical-alignment: center;
             }
 
@@ -132,12 +164,33 @@ component Row {
                 font-size: 11px;
                 vertical-alignment: center;
             }
+
+            if root.entry.kind == 21 && root.entry.read-only: LockGlyph {
+                y: (parent.height - self.height) / 2;
+            }
+
+            if root.entry.kind == 21 && root.entry.production: WarnGlyph {
+                y: (parent.height - self.height) / 2;
+            }
+
+            // A session is open: the same green the Run button uses.
+            if root.entry.kind == 21 && root.entry.connected: Rectangle {
+                width: 8px;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 3px;
+                    background: Theme.accent-execute;
+                }
+            }
         }
 
         area := TouchArea {
             // Behind the disclosure's own area: a click on the triangle toggles, anywhere
-            // else on the row selects.
+            // else on the row selects. A sentence (kind 22, 23) is not a row to act on.
             z: -1;
+            enabled: root.entry.kind < 22;
             clicked => {
                 NavState.row-clicked(root.index);
             }
@@ -145,7 +198,7 @@ component Row {
                 NavState.row-double-clicked(root.index);
             }
             accessible-role: list-item;
-            accessible-label: root.entry.label;
+            accessible-label: root.entry.kind < 22 ? root.entry.label : "";
             accessible-item-selectable: true;
             accessible-item-selected: root.entry.selected;
             // "Activate" is what a double-click does (select, then open the table / expand the folder).
@@ -157,7 +210,7 @@ component Row {
             accessible-expanded: root.entry.expanded;
         }
 
-        if (root.entry.kind == 3 || root.entry.kind == 4 || root.entry.kind == 5) && NavState.can-change-relations: ContextMenuArea {
+        if (root.entry.kind == 3 || root.entry.kind == 4 || root.entry.kind == 5) && root.entry.ops && NavState.can-change-relations: ContextMenuArea {
             Menu {
                 MenuItem {
                     title: "Rename…";
@@ -181,7 +234,7 @@ component Row {
             }
         }
 
-        if root.entry.kind == 2 && NavState.schema-is-database && NavState.can-change-databases: ContextMenuArea {
+        if root.entry.kind == 2 && root.entry.ops && NavState.schema-is-database && NavState.can-change-databases: ContextMenuArea {
             Menu {
                 MenuItem {
                     title: "Drop Database…";
@@ -202,10 +255,103 @@ component Row {
                         NavState.switch-to(root.index);
                     }
                 }
-                if NavState.can-change-databases && root.entry.kind == 1: MenuItem {
+                if NavState.can-change-databases && root.entry.kind == 1 && root.entry.ops: MenuItem {
                     title: "Drop Database…";
                     activated => {
                         NavState.drop-database(root.index);
+                    }
+                }
+            }
+        }
+
+        // A connection: what can be done with it, enabled by whether a session is open.
+        if root.entry.kind == 21: ContextMenuArea {
+            Menu {
+                MenuItem {
+                    title: "Connect";
+                    enabled: !root.entry.connected;
+                    activated => {
+                        NavState.conn-action(root.index, "connect");
+                    }
+                }
+                MenuItem {
+                    title: "Disconnect";
+                    enabled: root.entry.connected;
+                    activated => {
+                        NavState.conn-action(root.index, "disconnect");
+                    }
+                }
+                MenuSeparator { }
+                MenuItem {
+                    title: "Edit";
+                    activated => {
+                        NavState.conn-action(root.index, "edit");
+                    }
+                }
+                MenuItem {
+                    title: "New Query";
+                    activated => {
+                        NavState.conn-action(root.index, "new-query");
+                    }
+                }
+                MenuSeparator { }
+                MenuItem {
+                    title: "Delete";
+                    activated => {
+                        NavState.conn-action(root.index, "delete");
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The filter: the search icon sits inside the field (dbx), which the std LineEdit cannot do, so
+// this is a bordered box around a TextInput. It answers accessible set-value like the std field.
+component SearchField {
+    in-out property <string> text;
+    callback edited(string);
+
+    height: 26px;
+
+    Rectangle {
+        background: Theme.surface-canvas;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.accent-selection : Theme.border-control;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 6px;
+
+            Image {
+                source: @image-url("icons/search.svg");
+                colorize: Theme.text-tertiary;
+                width: 14px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+
+                if root.text == "": Text {
+                    text: "Filter";
+                    color: Theme.text-tertiary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                input := TextInput {
+                    text <=> root.text;
+                    font-size: 12px;
+                    color: Theme.text-primary;
+                    single-line: true;
+                    vertical-alignment: center;
+                    accessible-label: "Filter objects";
+                    edited => {
+                        root.edited(self.text);
                     }
                 }
             }
@@ -232,7 +378,7 @@ export component Navigator inherits Rectangle {
 
             Text {
                 horizontal-stretch: 1;
-                text: NavState.busy ? "Loading…" : NavState.count-text;
+                text: "Connections";
                 color: Theme.text-secondary;
                 font-size: 11px;
                 font-weight: 600;
@@ -240,20 +386,11 @@ export component Navigator inherits Rectangle {
                 accessible-role: text;
             }
 
-            if NavState.can-write: IconButton {
+            IconButton {
                 icon: @image-url("icons/plus.svg");
-                label: "New Table";
+                label: "New Connection";
                 clicked => {
-                    DdlUi.new-table();
-                }
-            }
-
-            if NavState.can-write: IconButton {
-                icon: @image-url("icons/minus.svg");
-                label: "Drop selected";
-                enabled: NavState.can-drop-selected;
-                clicked => {
-                    NavState.drop-selected();
+                    NavState.new-connection();
                 }
             }
 
@@ -264,55 +401,41 @@ export component Navigator inherits Rectangle {
                     NavState.refresh();
                 }
             }
+
+            IconButton {
+                icon: @image-url("icons/chevrons-down-up.svg");
+                label: "Collapse All";
+                clicked => {
+                    NavState.collapse-all();
+                }
+            }
         }
 
         HorizontalLayout {
             padding-left: Theme.space-s;
             padding-right: Theme.space-s;
             padding-bottom: Theme.space-s;
-            spacing: Theme.space-xs;
 
-            Image {
-                source: @image-url("icons/search.svg");
-                colorize: Theme.text-tertiary;
-                width: 14px;
-                height: 14px;
-                y: (parent.height - self.height) / 2 - 2px;
-            }
-
-            LineEdit {
-                placeholder-text: "Filter";
+            SearchField {
                 text <=> NavState.filter;
-                accessible-label: "Filter objects";
                 edited(text) => {
                     NavState.filter-edited(text);
                 }
             }
         }
 
-        if NavState.error != "": Rectangle {
+        if ConnectionsState.banner != "": Rectangle {
             background: Theme.semantic-danger.with-alpha(0.12);
-            height: error-text.preferred-height + 2 * Theme.space-s;
+            height: banner-text.preferred-height + 2 * Theme.space-s;
 
-            error-text := Text {
+            banner-text := Text {
                 x: Theme.space-s;
                 y: Theme.space-s;
                 width: parent.width - 2 * Theme.space-s;
-                text: NavState.error;
+                text: ConnectionsState.banner;
                 color: Theme.semantic-danger-text;
                 font-size: 11px;
                 wrap: word-wrap;
-                accessible-role: text;
-            }
-        }
-
-        if NavState.message != "": HorizontalLayout {
-            padding-top: Theme.space-l;
-            Text {
-                text: NavState.message;
-                color: Theme.text-tertiary;
-                font-size: 12px;
-                horizontal-alignment: center;
                 accessible-role: text;
             }
         }

@@ -199,8 +199,6 @@ struct Children {
 
 #[derive(Debug, Default)]
 pub struct NavigatorState {
-    /// The filter box's text for this tab.
-    pub filter: String,
     /// The last failure, shown above the tree until the next load starts.
     pub error: Option<String>,
     databases: Option<Vec<DatabaseInfo>>,
@@ -476,6 +474,7 @@ impl NavigatorState {
     }
 
     /// Relations, routines and sequences that are loaded in a visible schema.
+    #[cfg(test)]
     pub fn object_count(&self, show_system: bool) -> usize {
         self.visible_schemas(show_system)
             .filter_map(|s| self.children.get(&s.name))

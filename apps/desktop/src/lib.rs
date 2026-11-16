@@ -31,6 +31,7 @@ mod scenarios;
 mod screenshot;
 mod session_ui;
 mod settings_ui;
+mod sidebar;
 mod state;
 pub mod store;
 mod structure;

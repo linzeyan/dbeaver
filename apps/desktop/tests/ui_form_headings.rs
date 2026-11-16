@@ -9,6 +9,7 @@ fn section_headings_are_left_aligned_with_the_labels() {
     let started = h.build();
     let ui = &started.ui;
     tall_window(ui);
+    open_new_form(ui);
     choose(ui, "Kind", "SQLite");
     let label = texts(ui, "Timeout (seconds)");
     let heading = texts(ui, "Safety");

@@ -182,7 +182,7 @@ export component FilterBar {
             IconButton {
                 icon: @image-url("icons/check.svg");
                 text: "Save";
-                label: "Commit edits";
+                label: "Save the changes";
                 enabled: EditUi.has-staged;
                 tint: EditUi.has-staged ? Theme.accent-execute : Theme.text-secondary;
                 clicked => {
@@ -193,7 +193,7 @@ export component FilterBar {
             IconButton {
                 icon: @image-url("icons/rotate-ccw.svg");
                 text: "Discard";
-                label: "Roll back edits";
+                label: "Discard the changes";
                 enabled: EditUi.has-staged;
                 clicked => {
                     EditUi.discard();

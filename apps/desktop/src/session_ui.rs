@@ -37,25 +37,69 @@ pub(crate) fn restore(shell: &Rc<Shell>) -> usize {
     last.tabs.len()
 }
 
-/// When the active tab is a restored one that has not connected, puts its connection (the saved
-/// row, or the draft without a password) on the connection page. Once per activation. An Object,
-/// Query or Broker tab then dials it too, asking for the password the way Connect does: its
-/// content cannot be shown otherwise.
-pub(crate) fn show_restored_form(shell: &Rc<Shell>) {
-    let (id, plan, dial) = {
+/// Keeps the connection form in step with the tab in front. Called first on every render.
+///
+/// The form's fields live in the one shared page, so a Form tab that is not in front keeps what
+/// it was showing in its own `restore` (saved id and draft, never a password), and the one that
+/// comes to the front puts its back. A restored Object, Query or Broker tab that has not connected
+/// also puts its connection on the page, because Connect reads it there; it then dials, asking for
+/// the password the way Connect does: its content cannot be shown otherwise.
+pub(crate) fn sync_form(shell: &Rc<Shell>) {
+    use crate::state::TabKind;
+    use crate::state::tabs::Restore;
+
+    let (id, is_form, plan, dial) = {
         let state = shell.state.borrow();
+        if state.tabs.is_empty() {
+            // The empty state shows no form; the page keeps what the last Form tab left on it.
+            let id = state.tabs.active().id;
+            drop(state);
+            if let Some(prev) = shell.session.shown.replace(Some(id))
+                && prev != id
+            {
+                stash(shell, prev);
+            }
+            return;
+        }
         let t = state.tabs.active();
         let s = state.active_session();
-        let plan = match (&t.restore, s.conn.is_some() || s.broker.is_some()) {
+        let plan = match (&t.restore, s.is_open()) {
             (Some(r), false) => Some((r.saved, r.draft.clone())),
             _ => None,
         };
-        let dial = t.kind != crate::state::TabKind::Form
-            && !s.busy
-            && t.restore.as_ref().is_some_and(|r| r.dialable());
-        (t.id, plan, dial)
+        let dial =
+            t.kind != TabKind::Form && !s.busy && t.restore.as_ref().is_some_and(|r| r.dialable());
+        (t.id, t.kind == TabKind::Form, plan, dial)
     };
-    if shell.session.shown.replace(Some(id)) == Some(id) {
+    let prev = shell.session.shown.replace(Some(id));
+    if prev == Some(id) {
+        if is_form {
+            follow_page(shell, id);
+        }
+        return;
+    }
+    if let Some(prev) = prev {
+        stash(shell, prev);
+    }
+    if is_form {
+        {
+            let mut page = shell.page.borrow_mut();
+            let (saved, draft) = plan.unwrap_or((None, None));
+            match (saved.filter(|id| page.saved_by_id(id).is_some()), draft) {
+                (Some(id), draft) => {
+                    page.go(crate::page::Target::Saved(id));
+                    if let Some(d) = draft.filter(|d| *d != page.draft) {
+                        page.edit(d, String::new(), String::new());
+                    }
+                }
+                (None, Some(draft)) => page.show_draft(draft),
+                (None, None) => page.go(crate::page::Target::Quick),
+            }
+        }
+        if let Some(ui) = shell.ui.upgrade() {
+            crate::connect_ui::push_form(&ui, &shell.page.borrow());
+        }
+        follow_page(shell, id);
         return;
     }
     let Some((saved, draft)) = plan else { return };
@@ -76,6 +120,58 @@ pub(crate) fn show_restored_form(shell: &Rc<Shell>) {
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             crate::connect_ui::begin(&shell, crate::connect_ui::Action::Connect)
         });
+    }
+
+    /// What a Form tab keeps while it is behind another tab.
+    fn stash(shell: &Rc<Shell>, tab: TabId) {
+        let record = {
+            let page = shell.page.borrow();
+            Restore {
+                saved: match page.selection {
+                    Selection::Saved(id) => Some(id),
+                    _ => None,
+                },
+                draft: Some(page.draft.clone()),
+            }
+        };
+        let mut state = shell.state.borrow_mut();
+        if let Some(t) = state.tabs.get_mut(tab)
+            && t.kind == TabKind::Form
+        {
+            t.restore = Some(record);
+        }
+    }
+}
+
+/// The Form tab in front takes its identity from the page: which saved connection it edits (so
+/// Edit finds it) and its title, which is the connection's name once it has one.
+fn follow_page(shell: &Rc<Shell>, tab: TabId) {
+    let (saved, title) = {
+        let page = shell.page.borrow();
+        let saved = match page.selection {
+            Selection::Saved(id) => Some(id),
+            _ => None,
+        };
+        let name = page.draft.name.trim();
+        let title = if !name.is_empty() {
+            name.to_owned()
+        } else if saved.is_some() {
+            page.draft.title()
+        } else {
+            "New Connection".to_owned()
+        };
+        (saved, title)
+    };
+    let mut state = shell.state.borrow_mut();
+    let Some((t, s)) = state.tab_and_session_mut(tab) else {
+        return;
+    };
+    if s.title != title {
+        s.title = title;
+    }
+    let restore = t.restore.get_or_insert_with(Default::default);
+    if restore.saved != saved {
+        restore.saved = saved;
     }
 }
 

@@ -18,6 +18,7 @@ fn flushdb_on_production_asks_first() {
     let ui = &started.ui;
     settle();
     tall_window(ui);
+    open_new_form(ui);
     choose(ui, "Kind", "Redis");
     click(ui, "Production");
     connect_open_server(ui, "Redis", 56379);

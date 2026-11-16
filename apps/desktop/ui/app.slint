@@ -26,9 +26,10 @@ import { VariablesUi, VarRow, VariablesSheet } from "variables.slint";
 import { PrivilegesUi, InfoRow, PrivilegesSheet } from "privileges.slint";
 import { DiffUi, DiffRow, DiffSheet } from "diff.slint";
 import { QuickOpenUi, QoRow, QuickOpen } from "quickopen.slint";
-import { ConnectionsPage, ConnectionDialog, ConnectionsState, ConnRow, KindInfo, ConnForm } from "connections.slint";
+import { ConnectionForm, ConnectionDialog, ConnectionsState, KindInfo, ConnForm } from "connections.slint";
+import { EmptyState, EmptyUi, RecentRow } from "emptystate.slint";
 
-export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, ConnRow, KindInfo, ConnForm }
+export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, KindInfo, ConnForm, EmptyUi, RecentRow }
 
 export component AppWindow inherits Window {
     // Rust owns the truth; these are a projection of it.
@@ -46,9 +47,10 @@ export component AppWindow inherits Window {
     in property <bool> status-busy;
     callback stop-task();
     in property <bool> can-close-tab;
-    // True while the active tab has no connection: the connection page is shown
-    // instead of the three-pane layout.
-    in property <bool> show-connections;
+    // No tab is open: the content area shows the empty state.
+    in property <bool> show-empty;
+    // The active tab is a Form tab: the connection form is shown instead of the panes.
+    in property <bool> show-form;
     // The active tab is a message broker: its pane replaces the three view tabs and the tree.
     in property <bool> show-broker;
 
@@ -223,7 +225,7 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Structure";
                 shortcut: @keys(Control + "1");
-                enabled: root.active-view != 2 && !root.show-connections;
+                enabled: root.active-view != 2 && !root.show-form && !root.show-empty;
                 activated => {
                     root.select-view(0);
                 }
@@ -231,7 +233,7 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Content";
                 shortcut: @keys(Control + "2");
-                enabled: root.active-view != 2 && !root.show-connections;
+                enabled: root.active-view != 2 && !root.show-form && !root.show-empty;
                 activated => {
                     root.select-view(1);
                 }
@@ -516,54 +518,67 @@ export component AppWindow inherits Window {
             }
         }
 
-        if root.show-connections: ConnectionsPage {
+        HorizontalLayout {
             vertical-stretch: 1;
-        }
 
-        if !root.show-connections: HorizontalLayout {
-            vertical-stretch: 1;
-            if !root.show-broker: Navigator {
-                width: 240px;
+            // Every saved connection and the trees of the open ones, whatever the tab in front is.
+            Navigator {
+                width: 260px;
             }
 
-            if root.show-broker: BrokerSidebar {
-                width: 240px;
-            }
-
-            if root.show-broker: BrokerPane {
-                horizontal-stretch: 1;
-            }
-
-            if !root.show-broker: VerticalLayout {
+            VerticalLayout {
                 horizontal-stretch: 1;
 
-                if root.active-view != 2: ObjectBar {
-                    name: root.object-name;
-                    scope: root.object-scope;
-                    view: root.active-view;
-                    select-view(index) => {
-                        root.select-view(index);
+                if root.show-empty: EmptyState {
+                    vertical-stretch: 1;
+                }
+
+                if root.show-form: ConnectionForm {
+                    vertical-stretch: 1;
+                }
+
+                if !root.show-empty && !root.show-form && root.show-broker: HorizontalLayout {
+                    vertical-stretch: 1;
+                    BrokerSidebar {
+                        width: 240px;
+                    }
+
+                    BrokerPane {
+                        horizontal-stretch: 1;
                     }
                 }
 
-                // Structure is the sections; Content is the grid; a Query tab is the editor.
-                Rectangle {
+                if !root.show-empty && !root.show-form && !root.show-broker: VerticalLayout {
                     vertical-stretch: 1;
 
-                    if root.active-view == 1: ContentPane {
-                        width: parent.width;
-                        height: parent.height;
+                    if root.active-view != 2: ObjectBar {
+                        name: root.object-name;
+                        scope: root.object-scope;
+                        view: root.active-view;
+                        select-view(index) => {
+                            root.select-view(index);
+                        }
                     }
 
-                    if root.active-view == 0: StructurePane {
-                        width: parent.width;
-                        height: parent.height;
-                    }
+                    // Structure is the sections; Content is the grid; a Query tab is the editor.
+                    Rectangle {
+                        vertical-stretch: 1;
 
-                    // Built only while showing: its grid and the Content grid both read `ContentState`.
-                    if root.active-view == 2: QueryPane {
-                        width: parent.width;
-                        height: parent.height;
+                        if root.active-view == 1: ContentPane {
+                            width: parent.width;
+                            height: parent.height;
+                        }
+
+                        if root.active-view == 0: StructurePane {
+                            width: parent.width;
+                            height: parent.height;
+                        }
+
+                        // Built only while showing: its grid and the Content grid both read `ContentState`.
+                        if root.active-view == 2: QueryPane {
+                            width: parent.width;
+                            height: parent.height;
+                        }
                     }
                 }
             }
@@ -756,7 +771,7 @@ export component AppWindow inherits Window {
         height: root.height;
     }
 
-    // Delete / unsaved-edits / password questions of the connection page. Declared last,
+    // Delete and password questions of a connection. Declared last,
     // so it is drawn over everything; invisible (and inert) while no question is open.
     ConnectionDialog {
         x: 0px;

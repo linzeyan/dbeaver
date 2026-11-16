@@ -17,7 +17,7 @@ fn close_with_staged_edit_asks() {
     open_content(ui, "items", "name row 1");
     wait_rows(ui, 5);
     edit_cell(ui, 1, "name", "apricot");
-    assert!(find(ui, "Save the changes").is_some());
+    assert!(can_save_staged(ui));
 
     // The window manager asks to close.
     ui.window().dispatch_event(WindowEvent::CloseRequested);
@@ -46,10 +46,7 @@ fn close_with_staged_edit_asks() {
     );
     assert!(ui.window().is_visible());
     assert_eq!(cell(ui, 1, "name").as_deref(), Some("apricot"));
-    assert!(
-        find(ui, "Save the changes").is_some(),
-        "the edit is still staged"
-    );
+    assert!(can_save_staged(ui), "the edit is still staged");
 
     // Ask again and agree: the window closes, nothing is written.
     ui.window().dispatch_event(WindowEvent::CloseRequested);

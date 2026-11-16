@@ -23,6 +23,7 @@ fn etcd_put_get_watch() {
     let started = h.build();
     let ui = &started.ui;
     settle();
+    open_new_form(ui);
     choose(ui, "Kind", "etcd");
     type_into(ui, "Host", "127.0.0.1");
     type_into(ui, "Port", "52379");
@@ -39,7 +40,8 @@ fn etcd_put_get_watch() {
         settle();
     }
     pump_until_with(&|| format!("navigator; labels {:?}", labels(ui)), || {
-        find(ui, "Structure").is_some()
+        // The connection is open when its tree (the "keys" node) is in the sidebar.
+        find(ui, "keys").is_some()
     });
     eprintln!("{:?}", labels(ui));
 
@@ -93,7 +95,7 @@ fn etcd_put_get_watch() {
     // ... and one from the app's own put (Query tab), seen when we come back to the Content tab.
     run_statement(ui, "put /v3test/c from-the-app");
     pump_until("the put to finish", || find(ui, "Run").is_some());
-    click(ui, "Content");
+    click_tab(ui, "/v3test/");
     pump_until_with(
         &|| format!("the app's own event; labels {:?}", labels(ui)),
         || {

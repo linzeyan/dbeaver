@@ -79,41 +79,59 @@ pub struct TabState {
 #[derive(Debug)]
 pub struct Tabs {
     tabs: Vec<TabState>,
-    /// Always a valid index: there is never zero tabs.
+    /// An index into `tabs` while any is open; meaningless while none is.
     active: usize,
     next_id: u64,
+    /// What `active()` answers while no tab is open (the empty state). The controllers all key on
+    /// "the active tab" and its session; a stand-in on an unconnected session of its own lets
+    /// them see "nothing connected" as they always have, instead of each learning about `None`.
+    /// It is never listed, never saved and never closed.
+    idle: TabState,
+}
+
+fn blank(id: TabId, session: SessionId, kind: TabKind) -> TabState {
+    TabState {
+        id,
+        kind,
+        session,
+        view: match kind {
+            TabKind::Query => ViewTab::Query,
+            TabKind::Object => ViewTab::Content,
+            _ => ViewTab::Structure,
+        },
+        selected: None,
+        query: QueryState::new(),
+        staged_edits: 0,
+        restore: None,
+    }
 }
 
 impl Tabs {
-    /// One Form tab on `session`, active.
-    pub fn new(session: SessionId) -> Self {
-        let mut tabs = Tabs {
+    /// No tab open; `idle_session` is the unconnected session the stand-in sits on.
+    pub fn new(idle_session: SessionId) -> Self {
+        Tabs {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
-        };
-        tabs.add(session, TabKind::Form);
-        tabs
+            idle: blank(TabId(0), idle_session, TabKind::Form),
+        }
+    }
+
+    /// Whether no tab is open (the content area shows the empty state).
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// Points the stand-in at a new session (session restore drops every session).
+    pub fn set_idle_session(&mut self, session: SessionId) {
+        self.idle.session = session;
     }
 
     /// Appends a tab of `kind` on `session` and activates it.
     pub fn add(&mut self, session: SessionId, kind: TabKind) -> TabId {
         let id = TabId(self.next_id);
         self.next_id += 1;
-        self.tabs.push(TabState {
-            id,
-            kind,
-            session,
-            view: match kind {
-                TabKind::Query => ViewTab::Query,
-                TabKind::Object => ViewTab::Content,
-                _ => ViewTab::Structure,
-            },
-            selected: None,
-            query: QueryState::new(),
-            staged_edits: 0,
-            restore: None,
-        });
+        self.tabs.push(blank(id, session, kind));
         self.active = self.tabs.len() - 1;
         id
     }
@@ -128,14 +146,10 @@ impl Tabs {
         self.active = index.min(self.tabs.len().saturating_sub(1));
     }
 
-    /// Closes `id`. Refuses (returns `false`) when it is the last tab, and when
-    /// no such tab exists. Closing the active tab activates its right neighbour,
-    /// or the left one when it was the last in the strip; closing any other tab
-    /// leaves the same tab active.
+    /// Closes `id`. Refuses (returns `false`) when no such tab exists. Closing the active tab
+    /// activates its right neighbour, or the left one when it was the last in the strip; closing
+    /// any other tab leaves the same tab active. Closing the last tab leaves the empty state.
     pub fn close(&mut self, id: TabId) -> bool {
-        if self.tabs.len() <= 1 {
-            return false;
-        }
         let Some(index) = self.index_of(id) else {
             return false;
         };
@@ -144,7 +158,7 @@ impl Tabs {
             self.active -= 1;
         } else if self.active >= self.tabs.len() {
             // The active tab was the rightmost and has gone: fall back to its left.
-            self.active = self.tabs.len() - 1;
+            self.active = self.tabs.len().saturating_sub(1);
         }
         // index == active and not rightmost: the right neighbour slid into `index`.
         true
@@ -158,31 +172,42 @@ impl Tabs {
     }
 
     pub fn next(&mut self) {
-        self.active = (self.active + 1) % self.tabs.len();
+        if !self.tabs.is_empty() {
+            self.active = (self.active + 1) % self.tabs.len();
+        }
     }
 
     pub fn previous(&mut self) {
-        self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        if !self.tabs.is_empty() {
+            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        }
     }
 
+    /// The tab in front; the idle stand-in while none is open.
     pub fn active(&self) -> &TabState {
-        &self.tabs[self.active]
+        self.tabs.get(self.active).unwrap_or(&self.idle)
     }
 
     pub fn active_mut(&mut self) -> &mut TabState {
-        &mut self.tabs[self.active]
+        match self.tabs.get_mut(self.active) {
+            Some(t) => t,
+            None => &mut self.idle,
+        }
     }
 
     /// The tab `id` names, or `None` if it has been closed since (a result that arrives
     /// for a closed tab finds nothing).
     pub fn get_mut(&mut self, id: TabId) -> Option<&mut TabState> {
+        if id == self.idle.id {
+            return Some(&mut self.idle);
+        }
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
     /// Points the active Object tab at `object` (a foreign-key jump moves it in place). A routine
     /// or a sequence has no rows, so choosing one while on Content moves to Structure.
     pub fn select(&mut self, object: SelectedObject) {
-        let tab = &mut self.tabs[self.active];
+        let tab = self.active_mut();
         if tab.view == ViewTab::Content && !matches!(object, SelectedObject::Relation { .. }) {
             tab.view = ViewTab::Structure;
         }
@@ -191,7 +216,7 @@ impl Tabs {
 
     /// Sets which pane the active tab shows.
     pub fn set_view(&mut self, view: ViewTab) {
-        self.tabs[self.active].view = view;
+        self.active_mut().view = view;
     }
 
     /// The Object tab of `session` showing `object`, if one is open.
@@ -219,7 +244,29 @@ impl Tabs {
     }
 
     pub fn get(&self, id: TabId) -> Option<&TabState> {
+        if id == self.idle.id {
+            return Some(&self.idle);
+        }
         self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// The Form tab that edits saved connection `saved`, if one is open.
+    pub fn find_form(&self, saved: uuid::Uuid) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| {
+                t.kind == TabKind::Form
+                    && t.restore.as_ref().is_some_and(|r| r.saved == Some(saved))
+            })
+            .map(|t| t.id)
+    }
+
+    /// The Broker tab of `session`, if one is open.
+    pub fn find_broker(&self, session: SessionId) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| t.kind == TabKind::Broker && t.session == session)
+            .map(|t| t.id)
     }
 
     fn index_of(&self, id: TabId) -> Option<usize> {
@@ -231,8 +278,11 @@ impl Tabs {
 mod tests {
     use super::*;
 
+    /// One Form tab on session 1, the way the tests below want a strip to start from.
     fn new_tabs() -> Tabs {
-        Tabs::new(SessionId(1))
+        let mut tabs = Tabs::new(SessionId(1000));
+        tabs.add(SessionId(1), TabKind::Form);
+        tabs
     }
 
     fn add(tabs: &mut Tabs) -> TabId {
@@ -294,19 +344,27 @@ mod tests {
     }
 
     #[test]
-    fn starts_with_one_new_connection_tab() {
-        let tabs = new_tabs();
-        assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs.active().view, ViewTab::Structure);
+    fn starts_with_no_tab_and_a_stand_in_for_the_active_one() {
+        let tabs = Tabs::new(SessionId(5));
+        assert!(tabs.is_empty());
+        assert_eq!(tabs.len(), 0, "the stand-in is never listed");
+        assert_eq!(tabs.active().session, SessionId(5));
+        assert!(tabs.iter().next().is_none());
     }
 
+    /// The empty state is reachable by closing everything (dbx), so the last tab must close, and
+    /// the controllers that ask for "the active tab" keep getting an answer.
     #[test]
-    fn last_tab_refuses_to_close() {
+    fn closing_the_last_tab_leaves_the_empty_state() {
         let mut tabs = new_tabs();
         let only = tabs.active().id;
-        assert!(!tabs.close(only));
-        assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs.active().id, only);
+        assert!(tabs.close(only));
+        assert!(tabs.is_empty());
+        assert_eq!(tabs.active().session, SessionId(1000));
+        tabs.next();
+        tabs.previous();
+        tabs.set_view(ViewTab::Query);
+        assert!(tabs.is_empty(), "navigation on nothing changes nothing");
     }
 
     #[test]

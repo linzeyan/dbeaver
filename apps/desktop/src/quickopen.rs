@@ -204,7 +204,8 @@ fn accept(shell: &Rc<Shell>, index: i32) {
                 kind,
             };
             shell.update(|s| {
-                s.open_object(object);
+                let session = s.tabs.active().session;
+                s.open_object(session, object);
             });
         }
         ItemKind::Favorite => {

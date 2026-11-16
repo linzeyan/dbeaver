@@ -19,13 +19,18 @@ fn nats_pane_subscribe_publish_and_close() {
     let row = subscribe_publish_see(ui, "v3.nats.>", "v3.nats.a", &payload);
     eprintln!("row: {row}");
 
-    click(ui, "New connection tab");
+    // Closing the tab leaves the connection (and its socket) open; Disconnect on its row closes it.
     let close = labels(ui)
         .into_iter()
         .find(|l| l.starts_with("Close ") && l.contains("127.0.0.1"))
         .expect("the broker tab's close button");
     click(ui, &close);
     assert!(find(ui, &close).is_none(), "the broker tab should be gone");
+    assert!(
+        connections_to(54222) >= 1,
+        "closing a tab must not close the connection"
+    );
+    conn_action(ui, "127.0.0.1", "disconnect");
     pump_until_with(
         &|| {
             format!(

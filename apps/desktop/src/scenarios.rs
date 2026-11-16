@@ -13,16 +13,16 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model};
 use uuid::Uuid;
 
-use crate::app::{
-    AppWindow, ConnectionsState, ContentState, EditUi, NavState, QueryUi, Started, ViewUi,
-};
+use crate::app::{AppWindow, ContentState, EditUi, NavState, QueryUi, Started, ViewUi};
 use crate::store::connections::{self, SavedConnection};
 use crate::store::secrets::Vault;
 
 /// Every scenario, in the order `make desktop-shots` renders them.
 pub const NAMES: &[&str] = &[
+    "empty-state",
     "connections",
     "navigator-grid",
+    "two-connections",
     "filter",
     "edits",
     "save-preview",
@@ -91,6 +91,9 @@ pub fn prepare() -> Result<Prepared, Box<dyn std::error::Error>> {
     make_fixture(&db)?;
     let main = sqlite_conn("Shop (SQLite)", "demo", &db.to_string_lossy());
     let id = main.id;
+    let archive_db = dir.join("archive.db");
+    make_archive(&archive_db)?;
+    let archive = sqlite_conn("Archive (SQLite)", "demo", &archive_db.to_string_lossy());
     let file = connections::ConnectionFile {
         connections: vec![
             server_conn(
@@ -103,6 +106,7 @@ pub fn prepare() -> Result<Prepared, Box<dyn std::error::Error>> {
             ),
             server_conn("Staging", "work", "mysql", "3306", "staging", "app"),
             main,
+            archive,
         ],
         ..Default::default()
     };
@@ -113,6 +117,10 @@ pub fn prepare() -> Result<Prepared, Box<dyn std::error::Error>> {
 pub fn cleanup(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The saved SQLite connection the data scenarios open.
+const SHOP: &str = "Shop (SQLite)";
+const ARCHIVE: &str = "Archive (SQLite)";
 
 const CITIES: [&str; 8] = [
     "Berlin", "Lisbon", "Osaka", "Toronto", "Nairobi", "Oslo", "Lima", "Hanoi",
@@ -203,6 +211,15 @@ fn make_fixture(path: &Path) -> Result<(), rusqlite::Error> {
     tx.commit()
 }
 
+/// A second, small database, so the sidebar can show two connections open at once.
+fn make_archive(path: &Path) -> Result<(), rusqlite::Error> {
+    rusqlite::Connection::open(path)?.execute_batch(
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, customer TEXT, total REAL);
+         INSERT INTO invoices VALUES (1, 'Ada Alder', 120.5), (2, 'Brook Bishop', 80);
+         CREATE TABLE audit_log(id INTEGER PRIMARY KEY, at TEXT, what TEXT);",
+    )
+}
+
 /// Waits (draining the headless queue) until `cond` holds, or fails after 30 s.
 fn wait(what: &str, mut cond: impl FnMut() -> bool) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -262,6 +279,12 @@ fn nav_row(ui: &AppWindow, label: &str) -> Option<usize> {
     (0..rows.row_count()).find(|&i| rows.row_data(i).is_some_and(|r| r.label == label))
 }
 
+/// Like `nav_row`, but only below row `after`.
+fn nav_row_after(ui: &AppWindow, after: usize, label: &str) -> Option<usize> {
+    let rows = ui.global::<NavState>().get_rows();
+    (after + 1..rows.row_count()).find(|&i| rows.row_data(i).is_some_and(|r| r.label == label))
+}
+
 fn rows_loaded(ui: &AppWindow, n: usize) -> bool {
     let c = ui.global::<ContentState>();
     !c.get_busy() && !c.get_veil() && c.get_rows().row_count() == n
@@ -275,16 +298,29 @@ fn column_index(ui: &AppWindow, name: &str) -> Result<i32, String> {
         .ok_or_else(|| format!("no column {name}"))
 }
 
+/// The index of the connection row titled `title`.
+fn conn_row(ui: &AppWindow, title: &str) -> Option<usize> {
+    let rows = ui.global::<NavState>().get_rows();
+    (0..rows.row_count()).find(|&i| {
+        rows.row_data(i)
+            .is_some_and(|r| r.kind == 21 && r.label == title)
+    })
+}
+
+/// Expands the saved connection `title` (which connects it) and waits for its tree.
+fn open_connection(ui: &AppWindow, title: &str, expect: &str) -> Result<(), String> {
+    let row = conn_row(ui, title).ok_or_else(|| format!("no connection row {title:?}"))?;
+    ui.global::<NavState>()
+        .invoke_row_double_clicked(row as i32);
+    wait(&format!("{title}'s tree to list {expect}"), || {
+        nav_row(ui, expect).is_some()
+    })
+}
+
 /// Connects the saved SQLite connection and opens `table` in `view` (0 Structure, 1 Content, 2 Query).
-fn open_table(started: &Started, id: Uuid, table: &str, view: i32) -> Result<(), String> {
+fn open_table(started: &Started, _id: Uuid, table: &str, view: i32) -> Result<(), String> {
     let ui = &started.ui;
-    let g = ui.global::<ConnectionsState>();
-    g.invoke_row_clicked(id.to_string().into(), 2);
-    settle();
-    g.invoke_connect();
-    wait("the navigator to list the schema main", || {
-        nav_row(ui, "main").is_some()
-    })?;
+    open_connection(ui, SHOP, "main")?;
     let nav = ui.global::<NavState>();
     if nav_row(ui, table).is_none() {
         nav.invoke_row_toggled(nav_row(ui, "main").unwrap() as i32);
@@ -366,10 +402,33 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
     let ui = &started.ui;
     let id = prep.id;
     match name {
+        // Nothing open: the empty state, with the saved connections listed.
+        "empty-state" => settle(),
+        // A saved connection's form beside the sidebar's folders.
         "connections" => {
-            ui.global::<ConnectionsState>()
-                .invoke_row_clicked(id.to_string().into(), 2);
+            let row = conn_row(ui, SHOP).ok_or("no Shop row")?;
+            ui.global::<NavState>()
+                .invoke_conn_action(row as i32, "edit".into());
             settle();
+        }
+        // Two connections open at once, each with its own tree, and a table of the second one.
+        "two-connections" => {
+            open_table(started, id, "customers", 1)?;
+            wait("200 rows", || rows_loaded(ui, 200))?;
+            // Both trees hold a `main`; the archive's is the one below its own connection row.
+            let row = conn_row(ui, ARCHIVE).ok_or("no Archive row")?;
+            let nav = ui.global::<NavState>();
+            nav.invoke_row_double_clicked(row as i32);
+            wait("the archive's main", || {
+                nav_row_after(ui, row, "main").is_some()
+            })?;
+            nav.invoke_row_toggled(nav_row_after(ui, row, "main").unwrap() as i32);
+            wait("the archive's tables", || {
+                nav_row_after(ui, row, "invoices").is_some()
+            })?;
+            nav.invoke_row_clicked(nav_row_after(ui, row, "invoices").unwrap() as i32);
+            settle();
+            wait("the archive's rows", || rows_loaded(ui, 2))?;
         }
         "navigator-grid" => {
             open_table(started, id, "customers", 1)?;
@@ -517,8 +576,9 @@ pub fn describe(ui: &AppWindow) -> String {
     let v = ui.global::<ViewUi>();
     let cols: Vec<String> = c.get_columns().iter().map(|x| x.name.to_string()).collect();
     format!(
-        "connections-page={} nav-rows={} grid-rows={} grid-cols={:?} sel=({},{}) filter-rows={} edits={:?} preview={} query-rows-footer={:?} outcomes={} plan-rows={} history-rows={} pane={}/{} status={:?}",
-        ui.get_show_connections(),
+        "empty={} form={} nav-rows={} grid-rows={} grid-cols={:?} sel=({},{}) filter-rows={} edits={:?} preview={} query-rows-footer={:?} outcomes={} plan-rows={} history-rows={} pane={}/{} status={:?}",
+        ui.get_show_empty(),
+        ui.get_show_form(),
         ui.global::<NavState>().get_rows().row_count(),
         c.get_rows().row_count(),
         cols,

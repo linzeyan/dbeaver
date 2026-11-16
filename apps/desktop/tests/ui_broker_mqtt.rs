@@ -1,5 +1,7 @@
-//! V3 item 8 (MQTT): subscribe in the pane, publish from the pane, the message appears; closing the
-//! tab closes the socket — and says goodbye (a DISCONNECT) so the broker does not log a lost client.
+//! V3 item 8 (MQTT): subscribe in the pane, publish from the pane, the message appears. L2b-2: a
+//! broker's row in the sidebar opens (or focuses) its Broker tab instead of expanding; closing the
+//! tab leaves the connection (D7); Disconnect closes the socket — and says goodbye (a DISCONNECT)
+//! so the broker does not log a lost client.
 mod ui_common;
 use ui_common::*;
 
@@ -19,14 +21,27 @@ fn mqtt_pane_subscribe_publish_and_close() {
     let row = subscribe_publish_see(ui, "v3/mqtt/#", "v3/mqtt/a", &payload);
     eprintln!("row: {row}");
 
-    // The last tab cannot be closed: open another, then close the broker's.
-    click(ui, "New connection tab");
+    // Closing the broker's tab leaves the connection open: the socket is still there.
     let close = labels(ui)
         .into_iter()
         .find(|l| l.starts_with("Close ") && l.contains("127.0.0.1"))
         .expect("the broker tab's close button");
     click(ui, &close);
     assert!(find(ui, &close).is_none(), "the broker tab should be gone");
+    assert!(
+        connections_to(51883) >= 1,
+        "closing a tab must not close the connection"
+    );
+    // Its row in the sidebar opens the Broker tab again (a broker has no tree to expand), and a
+    // second click focuses that tab instead of opening another.
+    assert!(find(ui, "Subscribe").is_none());
+    click(ui, "127.0.0.1");
+    pump_until("the Broker tab", || find(ui, "Subscribe").is_some());
+    click(ui, "127.0.0.1");
+    assert_eq!(tab_titles(ui), ["127.0.0.1"], "one Broker tab, focused");
+    // Disconnect closes the session, its tab and the socket.
+    conn_action(ui, "127.0.0.1", "disconnect");
+    assert!(tab_titles(ui).is_empty());
     pump_until("the socket to the broker to close", || {
         connections_to(51883) == 0
     });

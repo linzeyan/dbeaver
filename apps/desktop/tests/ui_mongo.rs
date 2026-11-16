@@ -103,7 +103,7 @@ fn mongo_ui_flows() {
     settle();
     pump_until_with(
         &|| format!("the edit bar to go away; labels {:?}", labels(ui)),
-        || find(ui, "Save the changes").is_none(),
+        || !can_save_staged(ui),
     );
     assert_eq!(
         names(),

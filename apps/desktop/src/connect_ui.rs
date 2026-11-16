@@ -1,5 +1,6 @@
-//! The connection page's behaviour: form <-> saved connection, the list, Save / Revert /
-//! Delete, the three questions it asks, and Test / Connect on the tokio runtime.
+//! The connection form's behaviour: form <-> saved connection, Save / Revert, the questions it
+//! asks (Delete, the password), and Test / Connect on the tokio runtime, for a Form tab and for a
+//! connection opened from the sidebar.
 //!
 //! Everything here runs on the UI thread except the connect futures, which come back through
 //! `bridge::spawn`. The rules that do not need a window live in `page.rs` and are unit tested.
@@ -14,11 +15,11 @@ use dbengine::{BrokerConnection, ConnectRequest, Connection, Kind, kind_of, regi
 use slint::{ComponentHandle, SharedString};
 use uuid::Uuid;
 
-use crate::app::{AppWindow, ConnForm, ConnRow, ConnectionsState, KindInfo, Shell};
+use crate::app::{AppWindow, ConnForm, ConnectionsState, KindInfo, Shell};
 use crate::bridge;
-use crate::page::{Page, RowData, Selection, Target};
+use crate::page::{Page, Selection};
 use crate::state::sessions::{Dial, Link, Notice, Safety};
-use crate::state::{SessionId, TabId};
+use crate::state::{SessionId, TabId, TabKind};
 use crate::store::connections::{self as store, COLORS, SSL_MODES, SavedConnection};
 use crate::store::paths;
 
@@ -28,16 +29,35 @@ pub enum Action {
     Connect,
 }
 
-/// The question the page is asking, if any.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// What a Test or Connect needs to run, held while the password question is open.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub session: SessionId,
+    pub action: Action,
+    pub conn: SavedConnection,
+    pub ssh_secret: String,
+    pub saved: Option<Uuid>,
+    pub after: After,
+}
+
+/// What a connect leaves behind besides the open session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    /// New Query on a connection that was not open: its first Query tab.
+    NewQuery,
+    /// A broker clicked in the tree: its Broker tab (a Form tab becomes one by itself).
+    Broker,
+}
+
+/// The question being asked, if any.
+#[derive(Clone, Debug, Default)]
 pub enum Dialog {
     #[default]
     None,
-    Delete,
-    /// Leaving a form with unsaved edits for this row.
-    Unsaved(Target),
+    Delete(Uuid),
     /// A password nothing could supply, before this connection's Test or Connect.
-    Password(SessionId, Action),
+    Password(Box<Pending>),
 }
 
 thread_local! {
@@ -126,21 +146,6 @@ pub fn from_form(f: &ConnForm, base: &SavedConnection) -> SavedConnection {
     c
 }
 
-fn to_row(r: RowData) -> ConnRow {
-    ConnRow {
-        kind: r.kind,
-        id: r.id.into(),
-        title: r.title.into(),
-        badge: r.badge.into(),
-        color: r.color,
-        read_only: r.read_only,
-        production: r.production,
-        selected: r.selected,
-        expanded: r.expanded,
-        count: r.count,
-    }
-}
-
 pub fn kinds() -> (Vec<SharedString>, Vec<KindInfo>) {
     let labels = CATALOG.iter().map(|d| d.label.into()).collect();
     let info = CATALOG
@@ -179,9 +184,6 @@ pub fn render_page(shell: &Shell, ui: &AppWindow) {
     let page = shell.page.borrow();
     let state = shell.state.borrow();
     let tab = state.active_session();
-    shell
-        .rows
-        .set_vec(page.rows().into_iter().map(to_row).collect::<Vec<_>>());
 
     let (status_kind, status_text) = match &tab.notice {
         Notice::None => (0, String::new()),
@@ -190,9 +192,7 @@ pub fn render_page(shell: &Shell, ui: &AppWindow) {
         Notice::Error(t) => (3, t.clone()),
     };
     let g = ui.global::<ConnectionsState>();
-    g.set_count_text(page.count_text().into());
     g.set_banner(page.banner().unwrap_or_default().into());
-    g.set_can_delete(page.can_delete());
     g.set_dirty(page.dirty());
     g.set_busy(tab.busy);
     g.set_status_kind(status_kind);
@@ -212,26 +212,21 @@ fn show_dialog(shell: &Shell, dialog: Dialog) {
     let page = shell.page.borrow();
     let (kind, title, message) = match &dialog {
         Dialog::None => (0, String::new(), String::new()),
-        Dialog::Delete => (
+        Dialog::Delete(id) => (
             1,
             "Delete connection".to_owned(),
             format!(
                 "Delete “{}”? Its saved password is removed too. This cannot be undone.",
-                page.draft.title()
+                page.saved_by_id(id).map_or_else(String::new, |c| c.title())
             ),
         ),
-        Dialog::Unsaved(_) => (
-            2,
-            "Unsaved changes".to_owned(),
-            format!("“{}” has changes that are not saved.", page.draft.title()),
-        ),
-        Dialog::Password(..) => (
+        Dialog::Password(p) => (
             3,
             "Password".to_owned(),
             format!(
                 "Enter the password for {}. It is used for this attempt only; to keep it, \
                  type it in the form and Save.",
-                page.draft.address()
+                p.conn.address()
             ),
         ),
     };
@@ -243,36 +238,12 @@ fn show_dialog(shell: &Shell, dialog: Dialog) {
     *shell.dialog.borrow_mut() = dialog;
 }
 
-// ---- moving between rows -----------------------------------------------------------------
-
-fn go(shell: &Rc<Shell>, target: Target) {
-    shell.page.borrow_mut().go(target);
-    shell.update(|s| {
-        let tab = s.active_session_mut();
-        if !tab.busy {
-            tab.notice = Notice::None;
-        }
-    });
-    if let Some(ui) = shell.ui.upgrade() {
-        push_form(&ui, &shell.page.borrow());
-    }
+/// The sidebar's Delete: asks first.
+pub(crate) fn ask_delete(shell: &Rc<Shell>, id: Uuid) {
+    show_dialog(shell, Dialog::Delete(id));
 }
 
-/// Goes to `target`, first asking what to do with unsaved edits.
-fn request_move(shell: &Rc<Shell>, target: Target) {
-    let (is_move, dirty) = {
-        let page = shell.page.borrow();
-        (page.is_move(target), page.dirty())
-    };
-    if !is_move {
-        return;
-    }
-    if dirty {
-        show_dialog(shell, Dialog::Unsaved(target));
-    } else {
-        go(shell, target);
-    }
-}
+// ---- the form ------------------------------------------------------------------------------
 
 fn save(shell: &Rc<Shell>) -> bool {
     let result = shell.page.borrow_mut().save();
@@ -324,25 +295,101 @@ fn join_open(shell: &Rc<Shell>) -> bool {
 
 /// Test or Connect for the active tab: asks for a password first when nothing has one.
 pub(crate) fn begin(shell: &Rc<Shell>, action: Action) {
-    let tab = shell.state.borrow().active_session().id;
+    let session = shell.state.borrow().active_session().id;
     if shell.state.borrow().active_session().busy {
         return;
     }
     if action == Action::Connect && join_open(shell) {
         return;
     }
-    let password = shell.page.borrow().resolve_password();
+    let (pending, password) = {
+        let page = shell.page.borrow();
+        let saved = match page.selection {
+            Selection::Saved(id) => Some(id),
+            _ => None,
+        };
+        (
+            Pending {
+                session,
+                action,
+                conn: page.draft.clone(),
+                ssh_secret: page.resolve_ssh_secret(),
+                saved,
+                after: After::Nothing,
+            },
+            page.resolve_password(),
+        )
+    };
+    start(shell, pending, password);
+}
+
+fn start(shell: &Rc<Shell>, pending: Pending, password: Option<String>) {
     match password {
-        Some(password) => run(shell, tab, action, password),
-        None => show_dialog(shell, Dialog::Password(tab, action)),
+        Some(password) => run(shell, pending, password),
+        None => show_dialog(shell, Dialog::Password(Box::new(pending))),
     }
 }
 
-fn run(shell: &Rc<Shell>, tab: SessionId, action: Action, password: String) {
-    let (conn, ssh_secret) = {
+/// Connects saved connection `id` from the sidebar, with no form involved: the stored password
+/// (or the question for it), and a session of its own unless a restored tab's unconnected one
+/// is waiting for exactly this.
+pub(crate) fn connect_saved(shell: &Rc<Shell>, id: Uuid, after: After) {
+    let prepared = {
         let page = shell.page.borrow();
-        (page.draft.clone(), page.resolve_ssh_secret())
+        page.saved_by_id(&id).cloned().map(|conn| {
+            let password = page.password_for(&conn, "");
+            let ssh_secret = page.ssh_secret_for(&conn, "");
+            (conn, password, ssh_secret)
+        })
     };
+    let Some((conn, password, ssh_secret)) = prepared else {
+        return;
+    };
+    let session = {
+        let mut state = shell.state.borrow_mut();
+        // A connect for this connection is already on its way.
+        if state.sessions.iter().any(|s| s.saved == Some(id) && s.busy) {
+            return;
+        }
+        // Restored Object / Query tabs share one unconnected session; connecting it connects them.
+        let waiting = state
+            .sessions
+            .iter()
+            .filter(|s| s.saved == Some(id) && !s.is_open())
+            .map(|s| s.id)
+            .find(|sid| {
+                let mut tabs = state.tabs.iter().filter(|t| t.session == *sid).peekable();
+                tabs.peek().is_some() && tabs.all(|t| t.kind != TabKind::Form)
+            });
+        let session = waiting.unwrap_or_else(|| state.sessions.add());
+        if let Some(s) = state.sessions.get_mut(session) {
+            s.saved = Some(id);
+            s.title = conn.title();
+            s.color = store::color_index(&conn.color);
+        }
+        session
+    };
+    shell.side.clear_error(Some(id));
+    let pending = Pending {
+        session,
+        action: Action::Connect,
+        conn,
+        ssh_secret,
+        saved: Some(id),
+        after,
+    };
+    start(shell, pending, password);
+}
+
+fn run(shell: &Rc<Shell>, pending: Pending, password: String) {
+    let Pending {
+        session: tab,
+        action,
+        conn,
+        ssh_secret,
+        saved,
+        after,
+    } = pending;
     // A tunnel forwards to a server; the SSH section is not shown for a file, so whatever
     // is left in those fields must not turn a file open into a refused tunnel.
     let known_hosts = paths::known_hosts();
@@ -381,7 +428,10 @@ fn run(shell: &Rc<Shell>, tab: SessionId, action: Action, password: String) {
         }
     });
     if action == Action::Connect {
-        shell.page.borrow_mut().remember_for_session(&password);
+        shell
+            .page
+            .borrow_mut()
+            .remember(&conn, &password, &ssh_secret);
     }
 
     let Some(ui) = shell.ui.upgrade() else { return };
@@ -391,12 +441,8 @@ fn run(shell: &Rc<Shell>, tab: SessionId, action: Action, password: String) {
         read_only: conn.read_only,
         production: conn.production,
     };
-    let saved = match shell.page.borrow().selection {
-        Selection::Saved(id) => Some(id),
-        _ => None,
-    };
 
-    // Kept on the tab so the navigator can open this connection again on another database.
+    // Kept on the session so the navigator can open this connection again on another database.
     let dial = Dial {
         settings: conn.clone(),
         password: password.clone(),
@@ -416,7 +462,7 @@ fn run(shell: &Rc<Shell>, tab: SessionId, action: Action, password: String) {
         move |_ui, result: Result<Outcome, String>| {
             with_shell(|shell| {
                 finish(
-                    shell, tab, action, result, title, color, safety, saved, dial,
+                    shell, tab, action, result, title, color, safety, saved, dial, after,
                 )
             });
         },
@@ -475,14 +521,29 @@ async fn open_and_probe(request: ConnectRequest, action: Action) -> Result<Outco
 }
 
 pub(crate) fn fail(shell: &Rc<Shell>, tab: SessionId, action: Action, message: String) {
+    let text = match action {
+        Action::Test => format!("Test failed: {message}"),
+        Action::Connect => message,
+    };
+    // A connect from the tree has no tab to show the error in: it goes on the row, and the
+    // session made for it goes away (the row stays collapsed).
+    let (orphan, saved) = {
+        let state = shell.state.borrow();
+        (
+            !state.tabs.iter().any(|t| t.session == tab),
+            state.sessions.get(tab).and_then(|s| s.saved),
+        )
+    };
+    if orphan {
+        shell.side.set_error(saved, text);
+        shell.update(|s| s.drop_session_if_unused(tab));
+        return;
+    }
     shell.update(|s| {
         if let Some(t) = s.sessions.get_mut(tab) {
             t.busy = false;
             t.link = Link::Failed;
-            t.notice = Notice::Error(match action {
-                Action::Test => format!("Test failed: {message}"),
-                Action::Connect => message,
-            });
+            t.notice = Notice::Error(text);
         }
     });
 }
@@ -511,6 +572,7 @@ fn finish(
     safety: Safety,
     saved: Option<Uuid>,
     dial: Dial,
+    after: After,
 ) {
     match result {
         Err(message) => fail(shell, tab, action, message),
@@ -539,6 +601,9 @@ fn finish(
                     t.notice = Notice::None;
                 }
                 become_query_tabs(s, tab);
+                if after == After::NewQuery && s.sessions.get(tab).is_some() {
+                    s.new_query_tab(tab);
+                }
             });
             crate::navigator::connected(shell, tab);
         }
@@ -560,6 +625,12 @@ fn finish(
                     t.restore = None;
                 }
                 become_query_tabs(s, tab);
+                if after == After::Broker
+                    && s.sessions.get(tab).is_some()
+                    && s.tabs.find_broker(tab).is_none()
+                {
+                    s.tabs.add(tab, TabKind::Broker);
+                }
             });
             // The broker pane is the tab's: each tab on the session gets its own state.
             let tabs: Vec<TabId> = shell
@@ -586,51 +657,8 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     let (labels, info) = kinds();
     g.set_kind_labels(slint::ModelRc::new(slint::VecModel::from(labels)));
     g.set_kinds(slint::ModelRc::new(slint::VecModel::from(info)));
-    g.set_rows(slint::ModelRc::from(shell.rows.clone()));
     push_form(ui, &shell.page.borrow());
 
-    g.on_row_clicked({
-        let shell = shell.clone();
-        move |id, kind| match kind {
-            0 => {
-                shell.page.borrow_mut().toggle_folder(id.as_str());
-                shell.render();
-            }
-            1 => request_move(&shell, Target::Quick),
-            _ => {
-                let Ok(id) = Uuid::parse_str(id.as_str()) else {
-                    return;
-                };
-                // The unsaved draft's own row: it is already showing.
-                let drafting = {
-                    let page = shell.page.borrow();
-                    page.selection == Selection::New && page.draft.id == id
-                };
-                if !drafting {
-                    request_move(&shell, Target::Saved(id));
-                }
-            }
-        }
-    });
-    g.on_add({
-        let shell = shell.clone();
-        move || request_move(&shell, Target::New)
-    });
-    g.on_remove({
-        let shell = shell.clone();
-        move || {
-            if shell.page.borrow().can_delete() {
-                show_dialog(&shell, Dialog::Delete);
-            }
-        }
-    });
-    g.on_filter_edited({
-        let shell = shell.clone();
-        move |text| {
-            shell.page.borrow_mut().filter = text.to_string();
-            shell.render();
-        }
-    });
     g.on_form_edited({
         let shell = shell.clone();
         move || {
@@ -678,15 +706,12 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     });
     g.on_dialog_cancel({
         let shell = shell.clone();
-        move || show_dialog(&shell, Dialog::None)
-    });
-    g.on_dialog_discard({
-        let shell = shell.clone();
         move || {
             let dialog = shell.dialog.replace(Dialog::None);
             show_dialog(&shell, Dialog::None);
-            if let Dialog::Unsaved(target) = dialog {
-                go(&shell, target);
+            // A connect from the tree that was never answered leaves no session behind.
+            if let Dialog::Password(p) = dialog {
+                shell.update(|s| s.drop_session_if_unused(p.session));
             }
         }
     });
@@ -697,27 +722,38 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
             show_dialog(&shell, Dialog::None);
             match dialog {
                 Dialog::None => {}
-                Dialog::Delete => {
-                    let result = shell.page.borrow_mut().delete_selected();
-                    match result {
-                        Ok(()) => {
-                            if let Some(ui) = shell.ui.upgrade() {
-                                push_form(&ui, &shell.page.borrow());
-                            }
-                            set_notice(&shell, Notice::None);
-                        }
-                        Err(error) => set_notice(&shell, Notice::Error(error)),
-                    }
-                }
-                Dialog::Unsaved(target) => {
-                    if save(&shell) {
-                        go(&shell, target);
-                    }
-                }
-                Dialog::Password(tab, action) => run(&shell, tab, action, secret.to_string()),
+                Dialog::Delete(id) => delete(&shell, id),
+                Dialog::Password(p) => run(&shell, *p, secret.to_string()),
             }
         }
     });
+}
+
+/// Delete answered: a connection that is open is refused (its tabs and transaction would go with
+/// it), on its row; otherwise it is removed.
+fn delete(shell: &Rc<Shell>, id: Uuid) {
+    let open = crate::sidebar::open_session(&shell.state.borrow(), id).is_some();
+    let title = shell
+        .page
+        .borrow()
+        .saved_by_id(&id)
+        .map_or_else(String::new, |c| c.title());
+    if open {
+        shell.side.set_error(
+            Some(id),
+            format!("Disconnect “{title}” before deleting it."),
+        );
+    } else {
+        let result = shell.page.borrow_mut().delete(id);
+        match result {
+            Ok(()) => shell.side.clear_error(Some(id)),
+            Err(error) => shell.side.set_error(Some(id), error),
+        }
+        if let Some(ui) = shell.ui.upgrade() {
+            push_form(&ui, &shell.page.borrow());
+        }
+    }
+    shell.render();
 }
 
 /// Native file picker on the UI thread (the platform requires it there).

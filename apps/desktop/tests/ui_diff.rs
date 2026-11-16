@@ -28,7 +28,7 @@ fn schema_diff_names_the_differences() {
     pump_until("left tables", || find(ui, "only_left").is_some());
     click(ui, "New connection tab");
     quick_connect_sqlite(ui, &right);
-    click(ui, "main");
+    click_last(ui, "main");
     pump_until("right tables", || find(ui, "only_right").is_some());
     // Database > Compare Schemas… calls this. The front tab (right.db) is the left side and the
     // sheet picks the other tab for the right.

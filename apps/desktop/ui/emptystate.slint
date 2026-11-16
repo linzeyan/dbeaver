@@ -1,0 +1,111 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DriverBadge } from "badge.slint";
+import { ColorDot } from "connections.slint";
+
+export struct RecentRow {
+    id: string,
+    title: string,
+    badge: string,
+    color: int,
+}
+
+// What the content area shows with no tab open (D4).
+export global EmptyUi {
+    // Up to five saved connections. The store has no last-used time (the file is shared with the
+    // Swift app), so these are the first five in the sidebar's order, and the caption says so.
+    in property <[RecentRow]> recent;
+    // A database connection is selected in the sidebar.
+    in property <bool> can-new-query;
+
+    callback new-connection();
+    callback new-query();
+    callback open-recent(string);
+}
+
+export component EmptyState inherits Rectangle {
+    background: Theme.surface-canvas;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: Theme.space-l;
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: Theme.space-m;
+
+            Button {
+                text: "New Connection";
+                primary: true;
+                clicked => {
+                    EmptyUi.new-connection();
+                }
+            }
+
+            Button {
+                text: "New Query";
+                enabled: EmptyUi.can-new-query;
+                clicked => {
+                    EmptyUi.new-query();
+                }
+            }
+        }
+
+        if EmptyUi.recent.length > 0: HorizontalLayout {
+            alignment: center;
+
+            VerticalLayout {
+                width: 320px;
+                spacing: 2px;
+
+                Text {
+                    text: "Saved connections";
+                    color: Theme.text-tertiary;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+
+                for r in EmptyUi.recent: Rectangle {
+                    height: 28px;
+                    background: area.has-hover ? Theme.surface-overlay : transparent;
+                    border-radius: 4px;
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-s;
+                        padding-right: Theme.space-s;
+                        spacing: Theme.space-s;
+
+                        ColorDot {
+                            index: r.color;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        DriverBadge {
+                            text: r.badge;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: r.title;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    area := TouchArea {
+                        clicked => {
+                            EmptyUi.open-recent(r.id);
+                        }
+                        accessible-role: button;
+                        accessible-label: "Open " + r.title;
+                        accessible-action-default => {
+                            EmptyUi.open-recent(r.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -23,10 +23,7 @@ fn read_only_connection_refuses_edits() {
         "no inline editor on a read-only connection"
     );
     assert!(labels(ui).contains(&refusal.to_owned()), "{:?}", labels(ui));
-    assert!(
-        find(ui, "Save the changes").is_none(),
-        "nothing staged, so no edit bar"
-    );
+    assert!(!can_save_staged(ui), "nothing staged, so no edit bar");
     assert_eq!(mark(ui, 1, "name"), "");
 
     // The same for a row added or deleted from the cell menu.
@@ -34,7 +31,7 @@ fn read_only_connection_refuses_edits() {
     context_item(ui, 3, "name", "Delete Row");
     assert!(labels(ui).contains(&refusal.to_owned()), "{:?}", labels(ui));
     assert_eq!(mark(ui, 3, "name"), "");
-    assert!(find(ui, "Save the changes").is_none());
+    assert!(!can_save_staged(ui));
     assert_eq!(row_count(ui), 5);
 
     // The server's own view: untouched.

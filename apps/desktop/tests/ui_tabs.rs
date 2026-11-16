@@ -1,6 +1,7 @@
-//! L2b-1: tabs are work surfaces on a shared connection. Opening an object twice focuses its tab;
-//! two Object tabs on one connection see one transaction; closing one of a connection's tabs asks
-//! nothing, closing its last one asks about the open transaction.
+//! L2b-1/2: tabs are work surfaces on a shared connection. Opening an object twice focuses its tab;
+//! two Object tabs on one connection see one transaction; closing tabs asks nothing and never
+//! closes the connection (D7), Disconnect in the sidebar asks about the open transaction and then
+//! closes the session and its tabs.
 mod ui_common;
 use dbclient_desktop::app::{AskUi, TxUi};
 use slint::ComponentHandle;
@@ -62,16 +63,24 @@ fn object_tabs_share_one_session_and_its_transaction() {
     click(ui, "items");
     assert!(tx.get_open());
 
-    // Closing a tab of the connection never closes the connection, nor asks.
+    // Closing a tab of the connection never closes the connection, nor asks, not even the last.
     click(ui, "Close notes");
     click(ui, "Close items");
     assert_eq!(tab_titles(ui), std::slice::from_ref(&query));
     assert!(!ui.global::<AskUi>().get_open());
-
-    // Its last tab does, so the transaction is asked about (another tab must remain: the last
-    // tab of the window is never closed).
-    click(ui, "New connection tab");
     click(ui, &format!("Close {query}"));
+    assert!(tab_titles(ui).is_empty());
+    assert!(
+        !ui.global::<AskUi>().get_open(),
+        "the transaction is the connection's, and the connection stays"
+    );
+    assert!(find(ui, "New Query").is_some(), "the empty state is up");
+    assert_eq!(sidebar_counts(ui).0, 1, "the connection is still open");
+
+    // Disconnect asks about the open transaction, then closes the session and its tabs.
+    conn_action(ui, &conn, "new-query");
+    assert_eq!(tab_titles(ui).len(), 1, "New Query on an open connection");
+    conn_action(ui, &conn, "disconnect");
     let ask = ui.global::<AskUi>();
     assert!(ask.get_open(), "the open transaction must be asked about");
     assert!(
@@ -81,10 +90,19 @@ fn object_tabs_share_one_session_and_its_transaction() {
     );
     ask.invoke_answer(2);
     settle();
-    assert!(tab_titles(ui).contains(&query), "Cancel keeps the tab");
-    click(ui, &format!("Close {query}"));
+    assert_eq!(
+        tab_titles(ui).len(),
+        1,
+        "Cancel keeps the tab and the connection"
+    );
+    assert_eq!(sidebar_counts(ui).0, 1);
+    conn_action(ui, &conn, "disconnect");
     ask.invoke_answer(1);
-    pump_until("the tab to close after Rollback", || {
-        !tab_titles(ui).contains(&query)
+    pump_until("the session and its tabs to close after Rollback", || {
+        tab_titles(ui).is_empty() && sidebar_counts(ui).0 == 0
     });
+    assert!(
+        find(ui, "main").is_none(),
+        "the row is collapsed, its tree is gone"
+    );
 }
