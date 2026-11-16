@@ -64,7 +64,7 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
         let t = state.tabs.active();
         let s = state.active_session();
         let plan = match (&t.restore, s.is_open()) {
-            (Some(r), false) => Some((r.saved, r.draft.clone())),
+            (Some(r), false) => Some((r.saved, r.draft.clone(), r.database.clone())),
             _ => None,
         };
         let dial =
@@ -84,7 +84,7 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
     if is_form {
         {
             let mut page = shell.page.borrow_mut();
-            let (saved, draft) = plan.unwrap_or((None, None));
+            let (saved, draft, _) = plan.unwrap_or((None, None, None));
             match (saved.filter(|id| page.saved_by_id(id).is_some()), draft) {
                 (Some(id), draft) => {
                     page.go(crate::page::Target::Saved(id));
@@ -102,11 +102,23 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
         follow_page(shell, id);
         return;
     }
-    let Some((saved, draft)) = plan else { return };
+    let Some((saved, draft, database)) = plan else {
+        return;
+    };
     {
         let mut page = shell.page.borrow_mut();
         match (saved, draft) {
-            (Some(id), _) => page.go(crate::page::Target::Saved(id)),
+            (Some(id), _) => {
+                page.go(crate::page::Target::Saved(id));
+                // The tab was on another database of this connection (L2c): Connect reads the
+                // page, so it dials that one, and joins a session already open on it.
+                if let Some(db) = database.filter(|d| *d != page.draft.database) {
+                    let mut conn = page.draft.clone();
+                    conn.database = db;
+                    let (password, ssh) = (page.password.clone(), page.ssh_secret.clone());
+                    page.edit(conn, password, ssh);
+                }
+            }
             (None, Some(draft)) => page.show_draft(draft),
             (None, None) => return,
         }
@@ -132,6 +144,7 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
                     _ => None,
                 },
                 draft: Some(page.draft.clone()),
+                database: None,
             }
         };
         let mut state = shell.state.borrow_mut();

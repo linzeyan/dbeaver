@@ -20,7 +20,7 @@ import { EditUi, AskUi, ContentSel, PreviewDialog, NoticeStrip } from "editbar.s
 import { TxUi } from "transaction.slint";
 import { ObjectBar } from "objectbar.slint";
 import { StructurePane, StructureState, SectionRow } from "structure.slint";
-import { QueryUi, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
+import { QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
 import { ProcessesUi, ProcRow, ProcessesSheet } from "processes.slint";
 import { VariablesUi, VarRow, VariablesSheet } from "variables.slint";
 import { PrivilegesUi, InfoRow, PrivilegesSheet } from "privileges.slint";
@@ -29,7 +29,7 @@ import { QuickOpenUi, QoRow, QuickOpen } from "quickopen.slint";
 import { ConnectionForm, ConnectionDialog, ConnectionsState, KindInfo, ConnForm } from "connections.slint";
 import { EmptyState, EmptyUi, RecentRow } from "emptystate.slint";
 
-export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, KindInfo, ConnForm, EmptyUi, RecentRow }
+export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, KindInfo, ConnForm, EmptyUi, RecentRow }
 
 export component AppWindow inherits Window {
     // Rust owns the truth; these are a projection of it.
@@ -40,7 +40,7 @@ export component AppWindow inherits Window {
     in property <string> object-name;
     in property <string> object-scope;
     // A Query tab can be opened: the active tab's connection is a database.
-    in property <bool> can-new-query;
+    in property <bool> can-show-query;
     in property <string> status-left;
     in property <string> status-right;
     // A load is running in the active tab; the status bar offers Stop.
@@ -241,7 +241,7 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Query";
                 shortcut: @keys(Control + "3");
-                enabled: root.can-new-query;
+                enabled: root.can-show-query;
                 activated => {
                     root.select-view(2);
                 }
@@ -441,7 +441,6 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "New Query Tab";
                 shortcut: @keys(Control + T);
-                enabled: root.can-new-query;
                 activated => {
                     root.new-query-tab();
                 }

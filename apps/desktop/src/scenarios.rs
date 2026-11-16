@@ -27,6 +27,7 @@ pub const NAMES: &[&str] = &[
     "edits",
     "save-preview",
     "query",
+    "query-picker",
     "query-error",
     "plan",
     "structure",
@@ -485,6 +486,19 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
             );
             let q = ui.global::<QueryUi>();
             wait("the result grid", || q.get_has_result() && !q.get_running())?;
+        }
+        // The Query toolbar's connection menu open over the editor.
+        "query-picker" => {
+            open_table(started, id, "customers", 2)?;
+            run_query(
+                ui,
+                "SELECT id, name, city FROM customers WHERE tier = 'pro' ORDER BY city, id LIMIT 50;",
+                false,
+            );
+            let q = ui.global::<QueryUi>();
+            wait("the result grid", || q.get_has_result() && !q.get_running())?;
+            q.invoke_target_open(1);
+            wait("the connection menu", || q.get_target_menu() == 1)?;
         }
         "query-error" => {
             open_table(started, id, "customers", 2)?;

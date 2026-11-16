@@ -15,9 +15,6 @@ export global EmptyUi {
     // Up to five saved connections. The store has no last-used time (the file is shared with the
     // Swift app), so these are the first five in the sidebar's order, and the caption says so.
     in property <[RecentRow]> recent;
-    // A database connection is selected in the sidebar.
-    in property <bool> can-new-query;
-
     callback new-connection();
     callback new-query();
     callback open-recent(string);
@@ -44,7 +41,6 @@ export component EmptyState inherits Rectangle {
 
             Button {
                 text: "New Query";
-                enabled: EmptyUi.can-new-query;
                 clicked => {
                     EmptyUi.new-query();
                 }
@@ -54,8 +50,10 @@ export component EmptyState inherits Rectangle {
         if EmptyUi.recent.length > 0: HorizontalLayout {
             alignment: center;
 
+            // As wide as its widest row, so that the block (not a fixed 320px column that the rows
+            // fill from the left) is what sits on the same axis as the buttons above.
             VerticalLayout {
-                width: 320px;
+                min-width: 240px;
                 spacing: 2px;
 
                 Text {

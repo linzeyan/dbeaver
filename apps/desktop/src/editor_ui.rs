@@ -66,6 +66,13 @@ impl Controller {
         self.plans.borrow_mut().insert(key, lines);
     }
 
+    /// The Query tab was bound to another connection: a suggestion still being worked out was
+    /// asked of the old one.
+    pub(crate) fn rebound(&self) {
+        self.generation.bump();
+        *self.offer.borrow_mut() = None;
+    }
+
     pub(crate) fn clear_plan(&self, key: Key) {
         self.plans.borrow_mut().remove(&key);
     }

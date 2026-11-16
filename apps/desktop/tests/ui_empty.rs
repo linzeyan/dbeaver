@@ -1,5 +1,5 @@
 //! L2b-2 / D4: with no tab open the content area is the empty state: New Connection, New Query
-//! (enabled when a connection is selected) and the saved connections. Closing the last tab
+//! (always available; on the selected connection when there is one) and the saved connections. Closing the last tab
 //! brings it back, and its New Connection opens a form.
 mod ui_common;
 use dbclient_desktop::app::NavState;
@@ -31,19 +31,22 @@ fn the_empty_state_starts_the_window_and_returns_when_the_last_tab_closes() {
     // Launch with nothing to restore: no tab, no form, the empty state with its two buttons and
     // the saved connection.
     assert!(tab_titles(ui).is_empty());
+    assert_eq!(
+        ui.get_status_left().as_str(),
+        "",
+        "the status bar says nothing about a connection while no tab is open"
+    );
     assert!(find(ui, "Kind").is_none(), "not a New Connection tab");
     assert!(find(ui, "New Connection").is_some());
-    let new_query = get(ui, "New Query");
     assert_eq!(
-        new_query.accessible_enabled(),
-        Some(false),
-        "New Query needs a connection selected in the tree"
+        get(ui, "New Query").accessible_enabled(),
+        Some(true),
+        "New Query needs no connection: a Query tab may start with an empty picker"
     );
     assert!(find(ui, "Open Solo").is_some());
 
-    // Selecting the connection enables it; New Query connects it and opens its first Query tab.
+    // With the connection selected, New Query connects it and opens its first Query tab on it.
     click(ui, "Solo");
-    assert_eq!(get(ui, "New Query").accessible_enabled(), Some(true));
     click(ui, "New Query");
     pump_until("a Query tab on Solo", || {
         tab_titles(ui) == [query_tab("Solo")]

@@ -131,10 +131,56 @@ impl AppState {
         id
     }
 
-    /// ⌘T: a new Query tab on the active tab's session.
-    pub fn new_query_tab_on_active(&mut self) -> TabId {
-        let session = self.tabs.active().session;
+    /// A Query tab that has no connection yet (D2's `session?`): it sits on an unconnected session
+    /// of its own with no title, which is what the tab strip and the picker read as "unbound". Run
+    /// stays disabled until the picker binds it ([`AppState::rebind_query_tab`]).
+    pub fn new_unbound_query_tab(&mut self) -> TabId {
+        let session = self.sessions.add();
+        if let Some(s) = self.sessions.get_mut(session) {
+            s.title.clear();
+        }
         self.new_query_tab(session)
+    }
+
+    /// ⌘T: a new Query tab on the active tab's session; with no tab, or an active session that
+    /// holds no database connection (a form, a broker, a restored tab not yet dialled), an unbound
+    /// one.
+    pub fn new_query_tab_on_active(&mut self) -> TabId {
+        if !self.tabs.is_empty() && self.active_session().conn.is_some() {
+            let session = self.tabs.active().session;
+            self.new_query_tab(session)
+        } else {
+            self.new_unbound_query_tab()
+        }
+    }
+
+    /// Points the Query tab `tab` at `session`. The buffer, its history and its results are the
+    /// tab's and stay; the session it leaves is not closed (D7), except an unconnected one nothing
+    /// else uses (an unbound tab's own).
+    pub fn rebind_query_tab(&mut self, tab: TabId, session: SessionId) {
+        let Some(t) = self.tabs.get(tab) else { return };
+        let (old, name) = (t.session, t.query.active().name.clone());
+        if t.kind != TabKind::Query || old == session {
+            return;
+        }
+        // The new session numbers its next Query tab after this one's name.
+        if let Some(s) = self.sessions.get_mut(session) {
+            s.saw_query_name(&name);
+        }
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.session = session;
+            // A restored tab's pending dial was for the session it has just left.
+            t.restore = None;
+        }
+        self.drop_session_if_unused(old);
+    }
+
+    /// Whether `tab` is the only tab on its session: leaving it leaves the session without a view.
+    pub fn is_last_tab_of_session(&self, tab: TabId) -> bool {
+        let Some(session) = self.session_id(tab) else {
+            return false;
+        };
+        self.tabs.iter().filter(|t| t.session == session).count() == 1
     }
 
     /// View ▸ Query (⌘3): a Query tab on the active session; the active tab itself when it
@@ -193,6 +239,10 @@ impl AppState {
         match (t.kind, &t.selected) {
             (TabKind::Object, Some(o)) => {
                 (o.name().to_owned(), format!("{} @ {}", o.schema(), s.title))
+            }
+            // An unbound tab has no connection to name.
+            (TabKind::Query, _) if s.title.is_empty() => {
+                (t.query.active().name.clone(), String::new())
             }
             (TabKind::Query, _) => (
                 format!("{} · {}", t.query.active().name, s.title),
@@ -425,6 +475,54 @@ mod tests {
         assert_eq!(state.tabs.get(form).unwrap().session, open);
         assert!(state.sessions.get(own).is_none());
         assert_eq!(state.tabs.get(form).unwrap().kind, TabKind::Query);
+    }
+
+    /// L2c: the buffer is the tab's, the connection is the session's. Rebinding moves the tab and
+    /// nothing else, and only an unconnected session of nobody's goes away.
+    #[test]
+    fn rebinding_a_query_tab_keeps_its_buffer_and_leaves_the_old_session_open() {
+        let mut state = AppState::new();
+        let a = state.sessions.add();
+        let b = state.sessions.add();
+        for s in [a, b] {
+            state.sessions.get_mut(s).unwrap().link = sessions::Link::Connected;
+        }
+        state.sessions.get_mut(a).unwrap().title = "Shop".into();
+        state.sessions.get_mut(b).unwrap().title = "Archive".into();
+        let tab = state.new_query_tab(a);
+        state.tabs.get_mut(tab).unwrap().query.active_mut().text = "SELECT 1".into();
+        assert!(state.is_last_tab_of_session(tab));
+        state.rebind_query_tab(tab, b);
+        let t = state.tabs.get(tab).unwrap();
+        assert_eq!(t.session, b);
+        assert_eq!(t.query.active().text, "SELECT 1");
+        assert_eq!(
+            state.tab_label(t).0,
+            "Query 1 · Archive",
+            "the title follows"
+        );
+        assert!(state.sessions.get(a).is_some(), "D7: the old session stays");
+        // The next tab on Archive does not reuse the name the rebound tab brought.
+        let next = state.new_query_tab(b);
+        assert_eq!(state.tabs.get(next).unwrap().query.active().name, "Query 2");
+    }
+
+    #[test]
+    fn an_unbound_query_tab_has_no_connection_in_its_title_and_loses_its_session_when_bound() {
+        let mut state = AppState::new();
+        let tab = state.new_unbound_query_tab();
+        let own = state.tabs.get(tab).unwrap().session;
+        assert_eq!(state.tab_label(state.tabs.get(tab).unwrap()).0, "Query 1");
+        assert!(state.session_of(tab).unwrap().conn.is_none());
+        let open = state.sessions.add();
+        state.sessions.get_mut(open).unwrap().link = sessions::Link::Connected;
+        state.rebind_query_tab(tab, open);
+        assert!(state.sessions.get(own).is_none(), "its empty session goes");
+        // ⌘T on an active tab with no connection makes another unbound tab, not a tab on nothing.
+        let form = state.add_tab();
+        state.tabs.activate(form);
+        let q = state.new_query_tab_on_active();
+        assert!(state.session_of(q).unwrap().title.is_empty());
     }
 
     #[test]

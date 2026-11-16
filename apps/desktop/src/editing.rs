@@ -94,7 +94,13 @@ enum Ask {
     /// Disconnecting a session with an open transaction: Commit / Rollback / Cancel. The
     /// transaction is the session's, so closing a tab never asks it (the connection outlives its
     /// tabs); only the end of the connection does.
-    Transaction { session: SessionId },
+    ///
+    /// `rebind` is the Query tab that is leaving the session for another (L2c, D7): the answer
+    /// ends the transaction and then completes that move instead of disconnecting.
+    Transaction {
+        session: SessionId,
+        rebind: Option<(TabId, crate::query_target::Target)>,
+    },
     /// Quitting (window close, File ▸ Quit) while tabs hold edits or transactions: one question
     /// naming every such tab. Discard All and Quit / Cancel.
     Quit { lines: Vec<String> },
@@ -1020,7 +1026,10 @@ fn continue_disconnect(shell: &Rc<Shell>, session: SessionId) {
         .get(session)
         .is_some_and(|s| s.tx_open());
     if tx {
-        *shell.editing.ask.borrow_mut() = Some(Ask::Transaction { session });
+        *shell.editing.ask.borrow_mut() = Some(Ask::Transaction {
+            session,
+            rebind: None,
+        });
         content::push(shell);
         return;
     }
@@ -1028,7 +1037,27 @@ fn continue_disconnect(shell: &Rc<Shell>, session: SessionId) {
     shell.update(|s| s.close_session(session));
 }
 
-fn end_session_tx(shell: &Rc<Shell>, session: SessionId, commit: bool) {
+/// A Query tab is leaving `session`, its last tab, while a transaction is open on it: the same
+/// question Disconnect asks. Cancel keeps the binding.
+pub(crate) fn ask_rebind_transaction(
+    shell: &Rc<Shell>,
+    session: SessionId,
+    tab: TabId,
+    target: crate::query_target::Target,
+) {
+    *shell.editing.ask.borrow_mut() = Some(Ask::Transaction {
+        session,
+        rebind: Some((tab, target)),
+    });
+    content::push(shell);
+}
+
+fn end_session_tx(
+    shell: &Rc<Shell>,
+    session: SessionId,
+    commit: bool,
+    rebind: Option<(TabId, crate::query_target::Target)>,
+) {
     let conn = shell
         .state
         .borrow()
@@ -1047,7 +1076,10 @@ fn end_session_tx(shell: &Rc<Shell>, session: SessionId, commit: bool) {
                         if commit { "Committed" } else { "Rolled back" },
                         false,
                     );
-                    continue_disconnect(shell, session);
+                    match rebind {
+                        Some((tab, target)) => crate::query_target::apply(shell, tab, target),
+                        None => continue_disconnect(shell, session),
+                    }
                 }
                 Err(message) => say(shell, message, true),
             })
@@ -1155,7 +1187,7 @@ fn answer(shell: &Rc<Shell>, which: i32) {
                 continue_close(shell, tab, then);
             }
         }
-        Ask::Transaction { session } => end_session_tx(shell, session, which == 0),
+        Ask::Transaction { session, rebind } => end_session_tx(shell, session, which == 0, rebind),
         Ask::Quit { .. } => discard_everything_and_quit(shell),
         Ask::Deletions { tab, then, .. } => save_now(shell, tab, then),
     }
@@ -1297,7 +1329,7 @@ fn describe(shell: &Rc<Shell>, ask: &Ask) -> (String, String, String, Option<Str
             "Save".into(),
             None,
         ),
-        Ask::Transaction { session } => (
+        Ask::Transaction { session, .. } => (
             format!(
                 "Open transaction in {}",
                 shell

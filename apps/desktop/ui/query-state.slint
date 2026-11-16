@@ -55,9 +55,38 @@ export struct SuggestRow {
     kind: string,
 }
 
+// One entry of the Query tab's connection or database menu. `key` is what Rust gets back: a saved
+// connection's id, or a database's name.
+export struct TargetRow {
+    key: string,
+    title: string,
+    // Two-letter driver badge and connection colour; empty / 0 for a database.
+    badge: string,
+    color: int,
+    current: bool,
+}
+
 export global QueryUi {
-    // `Shop · main`: the connection the tab runs on (L2c turns it into pickers).
-    in property <string> session-label;
+    // The execution target, shown as two pickers on the toolbar: the connection the tab runs on
+    // (empty while the tab has none) and its database.
+    in property <string> target-connection;
+    in property <string> target-badge;
+    in property <int> target-color;
+    in property <string> target-database;
+    // Whether the connection has more than one database to choose from (SQLite's `main` has not).
+    in property <bool> target-database-menu;
+    // False while a connect for the tab is in flight (the picker is also disabled while it runs).
+    in property <bool> target-enabled: true;
+    // Why the last attempt to move the tab failed.
+    in property <string> target-error;
+    // 0 closed, 1 connection menu, 2 database menu.
+    in-out property <int> target-menu;
+    in property <[TargetRow]> target-conns;
+    in property <[TargetRow]> target-dbs;
+    in property <bool> target-loading;
+    // Asks Rust to fill and open a menu / to move the tab.
+    callback target-open(int);
+    callback target-choose(int, string);
     // The Query tab's text. Two-way bound to the editor: Rust writes it only when another
     // tab becomes active, never while somebody types.
     in-out property <string> editor-text;

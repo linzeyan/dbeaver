@@ -92,6 +92,8 @@ pub(crate) struct Shell {
     pub(crate) structure: structure::Controller,
     /// The Query view's runs, one per buffer.
     pub(crate) query: query::Controller,
+    /// The Query tab's connection and database pickers.
+    pub(crate) target: crate::query_target::Controller,
     /// The broker pane: per-tab message rings and the one drain timer.
     pub(crate) broker: broker_ui::Controller,
     /// The Watch pane under the Content tab (etcd).
@@ -188,8 +190,13 @@ impl Shell {
                 ui.set_object_scope(SharedString::new());
             }
         }
-        ui.set_can_new_query(session.conn.is_some());
-        ui.set_status_left(SharedString::from(session.title.as_str()));
+        ui.set_can_show_query(session.conn.is_some());
+        // Nothing connection-specific while no tab is open.
+        ui.set_status_left(if state.tabs.is_empty() {
+            SharedString::new()
+        } else {
+            SharedString::from(session.title.as_str())
+        });
         ui.set_can_close_tab(state.can_close_tab());
         ui.set_show_empty(state.tabs.is_empty());
         ui.set_show_form(!state.tabs.is_empty() && tab.kind == TabKind::Form);
@@ -305,6 +312,7 @@ pub fn start_with_vault(
         content: content::Controller::default(),
         structure: structure::Controller::default(),
         query: query::Controller::default(),
+        target: crate::query_target::Controller::default(),
         broker: broker_ui::Controller::default(),
         live: crate::live_ui::Controller::default(),
         editing: crate::editing::Controller::default(),
@@ -339,6 +347,7 @@ pub fn start_with_vault(
     content::wire(&ui, &shell);
     structure::wire(&ui, &shell);
     query::wire(&ui, &shell);
+    crate::query_target::wire(&ui, &shell);
     editor_ui::wire(&ui, &shell);
     broker_ui::wire(&ui, &shell);
     crate::live_ui::wire(&ui, &shell);
@@ -417,9 +426,7 @@ pub fn start_with_vault(
         let shell = shell.clone();
         move || {
             shell.update(|s| {
-                if s.active_session().conn.is_some() && !s.tabs.is_empty() {
-                    s.new_query_tab_on_active();
-                }
+                s.new_query_tab_on_active();
             })
         }
     });

@@ -362,22 +362,7 @@ pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
         g.set_filter(page.filter.as_str().into());
     }
 
-    // The empty state's New Query acts on the selected connection, when that is a database.
-    let selected_db = side
-        .selected
-        .and_then(|k| {
-            session_of_key(&state, k)
-                .map(|s| !is_broker(&state, s))
-                .or(match k {
-                    ConnKey::Saved(id) => page
-                        .saved_by_id(&id)
-                        .map(|c| dbengine::kind_of(&c.scheme) != dbengine::Kind::Broker),
-                    ConnKey::Adhoc(_) => None,
-                })
-        })
-        .unwrap_or(false);
     let e = ui.global::<EmptyUi>();
-    e.set_can_new_query(selected_db);
     e.set_recent(slint::ModelRc::new(slint::VecModel::from(
         page.in_tree_order()
             .into_iter()
@@ -562,7 +547,7 @@ pub(crate) fn open_form(shell: &Rc<Shell>, id: Uuid) {
         if let Some(t) = s.tabs.get_mut(tab) {
             t.restore = Some(Restore {
                 saved: Some(id),
-                draft: None,
+                ..Restore::default()
             });
         }
     });
@@ -580,10 +565,28 @@ pub(crate) fn new_query(shell: &Rc<Shell>, key: ConnKey) {
     }
 }
 
-/// The empty state's New Query: on the connection selected in the tree.
+/// The empty state's New Query: on the connection selected in the tree when that is a database
+/// connection, otherwise a Query tab with no connection, whose picker chooses one.
 fn new_query_selected(shell: &Rc<Shell>) {
-    if let Some(key) = shell.side.selected() {
-        new_query(shell, key);
+    let on_database = shell.side.selected().filter(|key| {
+        let state = shell.state.borrow();
+        match session_of_key(&state, *key) {
+            Some(s) => !is_broker(&state, s),
+            None => match key {
+                ConnKey::Saved(id) => shell
+                    .page
+                    .borrow()
+                    .saved_by_id(id)
+                    .is_some_and(|c| dbengine::kind_of(&c.scheme) != dbengine::Kind::Broker),
+                ConnKey::Adhoc(_) => false,
+            },
+        }
+    });
+    match on_database {
+        Some(key) => new_query(shell, key),
+        None => shell.update(|s| {
+            s.new_unbound_query_tab();
+        }),
     }
 }
 

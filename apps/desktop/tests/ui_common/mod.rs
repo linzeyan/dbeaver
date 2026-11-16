@@ -413,6 +413,14 @@ pub fn can_save_staged(ui: &AppWindow) -> bool {
     find(ui, "Save the changes").is_some_and(|e| e.accessible_enabled() == Some(true))
 }
 
+/// Waits until the Query tab's statement has ended: Run is back in place of Stop. The grid shows
+/// its rows a moment before that, and the target pickers stay disabled until then.
+pub fn wait_idle(ui: &AppWindow) {
+    pump_until("the Query tab to be idle (Run, not Stop)", || {
+        find(ui, "Stop").is_none() && find(ui, "Run").is_some()
+    });
+}
+
 /// The title of the Query tab a connect leaves behind: `Query 1 · <connection>` (L2b: connecting a
 /// Form tab turns it into the first Query tab of the connection).
 pub fn query_tab(connection: &str) -> String {

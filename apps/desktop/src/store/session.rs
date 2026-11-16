@@ -19,8 +19,9 @@ use uuid::Uuid;
 use super::connections::SavedConnection;
 use super::{set_aside, write_atomic};
 
-/// 3, not 2: the Swift app's file is already version 2.
-pub const VERSION: u32 = 3;
+/// 4, not 2: the Swift app's file is already version 2. Version 3 had no per-tab database, so a
+/// Query tab on a second database of a saved connection came back on the connection's default.
+pub const VERSION: u32 = 4;
 const SWIFT_VERSION: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +51,9 @@ pub struct TabRecord {
     pub saved: Option<String>,
     /// Set only for a tab opened by hand: the draft's fields, never its password.
     pub draft: Option<SavedConnection>,
+    /// The database the tab's session was on, when that is not just the connection's own default
+    /// (a saved id alone cannot say it). `None` for a tab that was never connected.
+    pub database: Option<String>,
     /// `structure`, `content` or `query`.
     pub view: String,
     /// An Object tab's object.
@@ -82,6 +86,7 @@ impl TabRecord {
             kind: kind.to_owned(),
             saved: saved.map(|id| id.hyphenated().to_string()),
             draft,
+            database: None,
             view: view.to_owned(),
             selected,
             buffers,
@@ -336,6 +341,13 @@ mod tests {
         std::fs::write(
             &path,
             r#"{"version": 1, "active": 0, "tabs": [{"title": "x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(load(dir.path()), None);
+        // Version 3 lacks the database field: ignored rather than read with a wrong default.
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "active": 0, "tabs": [{"title": "x", "kind": "query", "saved": null, "draft": null, "view": "query", "selected": null, "buffers": []}]}"#,
         )
         .unwrap();
         assert_eq!(load(dir.path()), None);

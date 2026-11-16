@@ -26,6 +26,7 @@ mod page;
 mod privileges;
 mod processes;
 mod query;
+mod query_target;
 mod quickopen;
 mod scenarios;
 mod screenshot;

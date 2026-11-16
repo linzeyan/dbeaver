@@ -1,7 +1,9 @@
 import { Button, LineEdit, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { GridArea } from "contentpane.slint";
-import { QueryUi, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
+import { QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
+import { ColorDot } from "connections.slint";
+import { DriverBadge } from "badge.slint";
 import { SqlEditor } from "editor.slint";
 import { HistoryPanel } from "history-panel.slint";
 import { IconButton } from "iconbutton.slint";
@@ -329,8 +331,140 @@ component PlanView inherits Rectangle {
     }
 }
 
+// One picker of the toolbar's execution target: colour dot and badge (a connection), the name, a
+// chevron when there is a menu. Without a menu (SQLite's one database) it is a plain label.
+component TargetButton inherits Rectangle {
+    in property <string> text;
+    in property <string> placeholder;
+    in property <string> badge;
+    in property <int> dot;
+    in property <bool> menu: true;
+    in property <bool> enabled: true;
+    in property <bool> open;
+    in property <string> label;
+    callback clicked();
+
+    height: 28px;
+    preferred-width: row.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.open ? Theme.accent-selection : Theme.border-control;
+    background: root.menu && root.enabled && ta.has-hover ? Theme.surface-raised : transparent;
+
+    row := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.dot > 0: ColorDot {
+            index: root.dot;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if root.badge != "": DriverBadge {
+            text: root.badge;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.text != "" ? root.text : root.placeholder;
+            color: root.text != "" ? Theme.text-primary : Theme.text-tertiary;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+            opacity: root.enabled ? 1 : 0.5;
+        }
+
+        if root.menu: Image {
+            source: @image-url("icons/chevron-down.svg");
+            colorize: Theme.text-tertiary;
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.menu && root.enabled;
+        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.clicked();
+        }
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-value: root.text;
+        accessible-enabled: root.menu && root.enabled;
+        accessible-expanded: root.open;
+        accessible-action-default => {
+            if root.menu && root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// One row of a target menu. The accessible label says what choosing does, so that it is not the
+// same words as the sidebar row of the same connection.
+component TargetItem inherits Rectangle {
+    in property <TargetRow> item;
+    callback chosen();
+
+    height: 28px;
+    background: ta.has-hover ? Theme.surface-overlay : transparent;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding-left: Theme.space-s;
+        padding-right: Theme.space-s;
+        spacing: Theme.space-s;
+
+        if root.item.color > 0: ColorDot {
+            index: root.item.color;
+            y: (parent.height - self.height) / 2;
+        }
+
+        if root.item.badge != "": DriverBadge {
+            text: root.item.badge;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.item.title;
+            color: Theme.text-primary;
+            font-size: 12px;
+            font-weight: root.item.current ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.item.current: Image {
+            source: @image-url("icons/check.svg");
+            colorize: Theme.accent-selection;
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    ta := TouchArea {
+        clicked => {
+            root.chosen();
+        }
+        accessible-role: button;
+        accessible-label: (QueryUi.target-menu == 1 ? "Use connection " : "Use database ") + root.item.title;
+        accessible-checkable: true;
+        accessible-checked: root.item.current;
+        accessible-action-default => {
+            root.chosen();
+        }
+    }
+}
+
 // A Query tab: toolbar, editor, outcome list, results.
-export component QueryPane {
+export component QueryPane inherits Rectangle {
     // Rust asks for a caret by bumping `QueryUi.select-serial`.
     private property <int> select-serial: QueryUi.select-serial;
     changed select-serial => {
@@ -339,27 +473,35 @@ export component QueryPane {
     }
 
     VerticalLayout {
-        // Toolbar, dbx order: Run (Stop takes its slot while running), Run Script, Explain, Format,
-        // then History at the right. Icons from ui/icons, labels stay the accessible names.
-        HorizontalLayout {
+        // Toolbar, dbx order: the execution target, Run (Stop takes its slot while running), Run
+        // Script, Explain, Format, then History at the right. Icons from ui/icons, labels stay the
+        // accessible names.
+        bar := HorizontalLayout {
             padding: Theme.space-s;
             spacing: Theme.space-xs;
-            // Static for now: which connection and database the tab runs on.
-            Rectangle {
-                height: 28px;
-                preferred-width: scope-label.preferred-width + 20px;
-                horizontal-stretch: 0;
-                border-radius: 5px;
-                border-width: 1px;
-                border-color: Theme.border-control;
+            // Where the buffer runs (dbx's SqlExecutionTargetPicker). Both are disabled while a
+            // statement runs: it holds the connection's lane.
+            conn-picker := TargetButton {
+                label: "Query connection";
+                text: QueryUi.target-connection;
+                placeholder: "Choose a connection";
+                badge: QueryUi.target-badge;
+                dot: QueryUi.target-color;
+                enabled: QueryUi.target-enabled && !QueryUi.running;
+                open: QueryUi.target-menu == 1;
+                clicked => {
+                    QueryUi.target-open(1);
+                }
+            }
 
-                scope-label := Text {
-                    text: QueryUi.session-label;
-                    color: Theme.text-secondary;
-                    font-size: 12px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    accessible-role: text;
+            if QueryUi.target-connection != "": db-picker := TargetButton {
+                label: "Query database";
+                text: QueryUi.target-database;
+                menu: QueryUi.target-database-menu;
+                enabled: QueryUi.target-enabled && !QueryUi.running;
+                open: QueryUi.target-menu == 2;
+                clicked => {
+                    QueryUi.target-open(2);
                 }
             }
 
@@ -428,6 +570,22 @@ export component QueryPane {
             }
 
             TransactionControl { }
+        }
+
+        if QueryUi.target-error != "": Rectangle {
+            height: 24px;
+            background: Theme.semantic-danger.with-alpha(0.10);
+
+            Text {
+                x: Theme.space-m;
+                width: parent.width - 2 * Theme.space-m;
+                text: QueryUi.target-error;
+                color: Theme.semantic-danger-text;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: text;
+            }
         }
 
         editor := SqlEditor {
@@ -515,6 +673,68 @@ export component QueryPane {
                     accessible-role: text;
                 }
             }
+        }
+    }
+    // The picker menus: an overlay inside the pane (not a PopupWindow, so that it is part of the
+    // window's tree like the completion list). The backdrop closes it on a click anywhere else.
+    if QueryUi.target-menu != 0: TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {
+            QueryUi.target-menu = 0;
+        }
+    }
+
+    if QueryUi.target-menu != 0: Rectangle {
+        x: QueryUi.target-menu == 1 ? conn-picker.x : conn-picker.width + bar.spacing + bar.padding;
+        y: bar.height;
+        width: 280px;
+        height: min(max(QueryUi.target-menu == 1 ? QueryUi.target-conns.length * 28px : QueryUi.target-dbs.length * 28px, 28px) + 8px, 320px);
+        background: Theme.surface-canvas;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.border-control;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000033;
+        drop-shadow-offset-y: 4px;
+
+        // Swallows clicks on the menu's own padding so they do not reach the backdrop.
+        TouchArea { }
+
+        if QueryUi.target-menu == 1: ListView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+
+            for r in QueryUi.target-conns: TargetItem {
+                item: r;
+                chosen => {
+                    QueryUi.target-choose(1, r.key);
+                }
+            }
+        }
+
+        if QueryUi.target-menu == 2: ListView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+
+            for r in QueryUi.target-dbs: TargetItem {
+                item: r;
+                chosen => {
+                    QueryUi.target-choose(2, r.key);
+                }
+            }
+        }
+
+        if QueryUi.target-menu == 2 && QueryUi.target-loading: Text {
+            text: "Loading…";
+            color: Theme.text-tertiary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }

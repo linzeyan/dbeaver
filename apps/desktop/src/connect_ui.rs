@@ -48,6 +48,9 @@ pub enum After {
     NewQuery,
     /// A broker clicked in the tree: its Broker tab (a Form tab becomes one by itself).
     Broker,
+    /// The Query tab's connection picker chose this connection: the tab moves onto the session
+    /// that opens (and a failure is said on that tab, not in the sidebar).
+    Rebind(TabId),
 }
 
 /// The question being asked, if any.
@@ -332,8 +335,8 @@ fn start(shell: &Rc<Shell>, pending: Pending, password: Option<String>) {
 
 /// Connects saved connection `id` from the sidebar, with no form involved: the stored password
 /// (or the question for it), and a session of its own unless a restored tab's unconnected one
-/// is waiting for exactly this.
-pub(crate) fn connect_saved(shell: &Rc<Shell>, id: Uuid, after: After) {
+/// is waiting for exactly this. Whether a connect was started (not when one is already running).
+pub(crate) fn connect_saved(shell: &Rc<Shell>, id: Uuid, after: After) -> bool {
     let prepared = {
         let page = shell.page.borrow();
         page.saved_by_id(&id).cloned().map(|conn| {
@@ -342,14 +345,14 @@ pub(crate) fn connect_saved(shell: &Rc<Shell>, id: Uuid, after: After) {
             (conn, password, ssh_secret)
         })
     };
-    let Some((conn, password, ssh_secret)) = prepared else {
-        return;
+    let Some((mut conn, password, ssh_secret)) = prepared else {
+        return false;
     };
     let session = {
         let mut state = shell.state.borrow_mut();
         // A connect for this connection is already on its way.
         if state.sessions.iter().any(|s| s.saved == Some(id) && s.busy) {
-            return;
+            return false;
         }
         // Restored Object / Query tabs share one unconnected session; connecting it connects them.
         let waiting = state
@@ -362,6 +365,15 @@ pub(crate) fn connect_saved(shell: &Rc<Shell>, id: Uuid, after: After) {
                 tabs.peek().is_some() && tabs.all(|t| t.kind != TabKind::Form)
             });
         let session = waiting.unwrap_or_else(|| state.sessions.add());
+        // A restored tab that was on another database of this connection dials that one.
+        if let Some(db) = state
+            .tabs
+            .iter()
+            .filter(|t| t.session == session)
+            .find_map(|t| t.restore.as_ref()?.database.clone())
+        {
+            conn.database = db;
+        }
         if let Some(s) = state.sessions.get_mut(session) {
             s.saved = Some(id);
             s.title = conn.title();
@@ -379,6 +391,7 @@ pub(crate) fn connect_saved(shell: &Rc<Shell>, id: Uuid, after: After) {
         after,
     };
     start(shell, pending, password);
+    true
 }
 
 fn run(shell: &Rc<Shell>, pending: Pending, password: String) {
@@ -401,7 +414,7 @@ fn run(shell: &Rc<Shell>, pending: Pending, password: String) {
             Some(fields) => match dbengine::ssh::bastion(&fields) {
                 Ok(config) => Some(config),
                 Err(message) => {
-                    fail(shell, tab, action, message);
+                    fail(shell, tab, action, message, after);
                     return;
                 }
             },
@@ -520,7 +533,19 @@ async fn open_and_probe(request: ConnectRequest, action: Action) -> Result<Outco
     }
 }
 
-pub(crate) fn fail(shell: &Rc<Shell>, tab: SessionId, action: Action, message: String) {
+pub(crate) fn fail(
+    shell: &Rc<Shell>,
+    tab: SessionId,
+    action: Action,
+    message: String,
+    after: After,
+) {
+    // The picker's connect: the session made for it goes, the tab stays where it was and says why.
+    if let After::Rebind(picker) = after {
+        shell.update(|s| s.drop_session_if_unused(tab));
+        crate::query_target::failed(shell, picker, message);
+        return;
+    }
     let text = match action {
         Action::Test => format!("Test failed: {message}"),
         Action::Connect => message,
@@ -575,7 +600,7 @@ fn finish(
     after: After,
 ) {
     match result {
-        Err(message) => fail(shell, tab, action, message),
+        Err(message) => fail(shell, tab, action, message, after),
         Ok(Outcome::Tested(info)) => shell.update(|s| {
             if let Some(t) = s.sessions.get_mut(tab) {
                 t.busy = false;
@@ -604,7 +629,15 @@ fn finish(
                 if after == After::NewQuery && s.sessions.get(tab).is_some() {
                     s.new_query_tab(tab);
                 }
+                if let After::Rebind(picker) = after
+                    && s.sessions.get(tab).is_some()
+                {
+                    s.rebind_query_tab(picker, tab);
+                }
             });
+            if let After::Rebind(picker) = after {
+                crate::query_target::bound(shell, picker);
+            }
             crate::navigator::connected(shell, tab);
         }
         Ok(Outcome::OpenedBroker(broker)) => {
@@ -711,6 +744,9 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
             show_dialog(&shell, Dialog::None);
             // A connect from the tree that was never answered leaves no session behind.
             if let Dialog::Password(p) = dialog {
+                if let After::Rebind(picker) = p.after {
+                    crate::query_target::done(&shell, picker);
+                }
                 shell.update(|s| s.drop_session_if_unused(p.session));
             }
         }

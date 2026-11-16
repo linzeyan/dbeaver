@@ -151,7 +151,7 @@ pub fn snapshot(state: &AppState, form: Option<ActiveForm>) -> Session {
             } else {
                 (None, None)
             };
-            TabRecord::new(
+            let mut record = TabRecord::new(
                 s.title.clone(),
                 tab_kind_word(t.kind),
                 saved,
@@ -167,7 +167,17 @@ pub fn snapshot(state: &AppState, form: Option<ActiveForm>) -> Session {
                 } else {
                     Vec::new()
                 },
-            )
+            );
+            // A saved id cannot say which database the tab was rebound to, so it is kept apart.
+            record.database = if t.kind == TabKind::Form {
+                None
+            } else if connected {
+                s.dial.as_ref().map(|d| d.settings.database.clone())
+            } else {
+                t.restore.as_ref().and_then(|r| r.database.clone())
+            }
+            .filter(|d| !d.is_empty());
+            record
         })
         .collect();
     let active = tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
@@ -188,7 +198,9 @@ pub fn rebuild(
     state.tabs.set_idle_session(idle);
     // One session per saved connection for the tabs that work on it; a Form tab, and a tab
     // whose connection is not saved (or no longer is), keeps one of its own.
-    let mut shared: HashMap<Uuid, super::SessionId> = HashMap::new();
+    // The database is part of the key: two Query tabs on one connection but different databases
+    // were two sessions (D1) and must not come back as one.
+    let mut shared: HashMap<(Uuid, Option<String>), super::SessionId> = HashMap::new();
     for record in &session.tabs {
         let plan = plan_tab(record, |u| saved_title(u).is_some());
         let mut kind = tab_kind_from(&record.kind);
@@ -197,16 +209,17 @@ pub fn rebuild(
             kind = TabKind::Form;
         }
         let share = kind != TabKind::Form;
+        let database = record.database.clone().filter(|_| share);
         let existing = plan
             .saved
             .filter(|_| share)
-            .and_then(|u| shared.get(&u).copied());
+            .and_then(|u| shared.get(&(u, database.clone())).copied());
         let sid = match existing {
             Some(sid) => sid,
             None => {
                 let sid = state.sessions.add();
                 if let (true, Some(u)) = (share, plan.saved) {
-                    shared.insert(u, sid);
+                    shared.insert((u, database.clone()), sid);
                 }
                 let s = state.sessions.get_mut(sid).expect("just added");
                 let (title, color) = match plan.saved.and_then(|u| saved_title(&u)) {
@@ -253,6 +266,7 @@ pub fn rebuild(
         t.restore = Some(Restore {
             saved: plan.saved,
             draft: plan.draft,
+            database,
         });
     }
     state.tabs.set_active_index(session.active);
@@ -494,6 +508,60 @@ mod tests {
         );
         assert_eq!(s.tabs[1].draft.as_ref().unwrap().host, "h");
         assert_eq!(s.active, 1);
+    }
+
+    /// L2c: a Query tab rebound to another database of its connection comes back on that database
+    /// (and not sharing a session with the tab that stayed), and an unbound tab comes back unbound.
+    #[test]
+    fn a_rebound_and_an_unbound_query_tab_survive_a_round_trip() {
+        let shop = Uuid::new_v4();
+        let buffer = |text: &str| {
+            vec![BufferRecord {
+                name: "Query 1".into(),
+                text: text.into(),
+            }]
+        };
+        let mut stayed = record("Shop", "query", shop, "query");
+        stayed.buffers = buffer("select 1");
+        let mut rebound = record("Shop", "query", shop, "query");
+        rebound.buffers = buffer("select 2");
+        rebound.database = Some("archive".into());
+        let unbound = TabRecord::new(
+            String::new(),
+            "query",
+            None,
+            None,
+            "query",
+            None,
+            buffer("select 3"),
+        );
+        let file = Session::new(0, vec![stayed, rebound, unbound]);
+        let mut back = AppState::new();
+        rebuild(&mut back, &file, titled(&[(shop, "Shop")]));
+        let tabs: Vec<_> = back.tabs.iter().collect();
+        assert_eq!(tabs.len(), 3);
+        assert_ne!(
+            tabs[0].session, tabs[1].session,
+            "one connection, two databases: two sessions"
+        );
+        assert_eq!(
+            tabs[1].restore.as_ref().unwrap().database.as_deref(),
+            Some("archive")
+        );
+        let s = back.session_of(tabs[2].id).unwrap();
+        assert!(
+            s.title.is_empty() && s.saved.is_none(),
+            "comes back unbound"
+        );
+        assert_eq!(tabs[2].query.active().text, "select 3");
+        assert!(!tabs[2].restore.as_ref().unwrap().dialable());
+
+        // Written again before anything connects, the database is still there.
+        let again = snapshot(&back, None);
+        assert_eq!(again.tabs[1].database.as_deref(), Some("archive"));
+        assert_eq!(again.tabs[0].database, None);
+        assert_eq!(again.tabs[2].saved, None);
+        assert_eq!(again.tabs[2].title, "");
     }
 
     #[test]

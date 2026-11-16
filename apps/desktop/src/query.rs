@@ -1046,19 +1046,17 @@ fn outcome_message(o: &Outcome) -> (String, bool) {
     }
 }
 
-/// `Shop · main`: the connection and database a Query tab runs on.
-fn session_label(session: &crate::state::Session) -> String {
-    let database = session.database().filter(|d| !d.is_empty()).or_else(|| {
-        session
-            .conn
-            .as_ref()
-            .filter(|c| c.scheme() == "sqlite")
-            .map(|_| "main")
-    });
-    match database {
-        Some(d) => format!("{} · {d}", session.title),
-        None => session.title.clone(),
-    }
+/// Whether a statement of Query tab `tab` is in flight: the picker cannot move it then (the run
+/// holds its connection's lane, and its results would land under another connection's name).
+pub(crate) fn tab_running(shell: &Rc<Shell>, tab: TabId) -> bool {
+    let key = {
+        let state = shell.state.borrow();
+        let Some(t) = state.tabs.get(tab) else {
+            return false;
+        };
+        (t.id, t.query.active().id)
+    };
+    shell.query.get(key).is_some_and(|tr| tr.st.borrow().active)
 }
 
 /// Pushes the active tab's Query state into the window. Cheap enough to call after any change.
@@ -1086,7 +1084,7 @@ fn push_query(shell: &Rc<Shell>) {
     let ctl = &shell.query;
 
     // Snapshot the state, then release it.
-    let (key, view, has_conn, text, live, label) = {
+    let (key, view, has_conn, text, live) = {
         let state = shell.state.borrow();
         let tab = state.tabs.active();
         let q = &tab.query;
@@ -1100,7 +1098,6 @@ fn push_query(shell: &Rc<Shell>) {
             state.active_session().conn.is_some(),
             q.active().text.clone(),
             live,
-            session_label(state.active_session()),
         )
     };
 
@@ -1127,8 +1124,8 @@ fn push_query(shell: &Rc<Shell>) {
         ctl.shown_buffer.set(Some(key));
         g.set_editor_text(text.as_str().into());
     }
-    g.set_session_label(label.as_str().into());
     g.set_can_run(has_conn && !text.trim().is_empty());
+    crate::query_target::push(shell);
     crate::editor_ui::push(shell);
 
     let tr = if has_conn && view == ViewTab::Query {

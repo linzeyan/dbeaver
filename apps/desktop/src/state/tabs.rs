@@ -44,6 +44,9 @@ pub struct Restore {
     /// A saved connection's row, or a draft, for the form (and for the dial of a non-Form tab).
     pub saved: Option<uuid::Uuid>,
     pub draft: Option<SavedConnection>,
+    /// The database of the saved connection this tab was on (D1: sessions are keyed by it), when
+    /// it differs from the connection's own. Only a non-Form tab carries it.
+    pub database: Option<String>,
 }
 
 impl Restore {
