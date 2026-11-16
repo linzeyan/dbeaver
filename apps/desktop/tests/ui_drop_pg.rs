@@ -4,15 +4,8 @@
 mod ui_common;
 use ui_common::*;
 
-fn psql(sql: &str) -> String {
-    docker_exec(
-        "pg-bench",
-        &["psql", "-U", "bench", "-d", "bench", "-At", "-c", sql],
-    )
-}
-
 #[test]
-#[ignore = "needs the bench PostgreSQL: make db-up"]
+#[ignore = "needs PostgreSQL: make db-up (or PG_CONTAINER / PG_PORT)"]
 fn drop_a_table_whose_content_tab_is_open() {
     psql("DROP TABLE IF EXISTS public.v3_drop_me");
     psql(
@@ -22,7 +15,15 @@ fn drop_a_table_whose_content_tab_is_open() {
     let started = h.build();
     let ui = &started.ui;
     settle();
-    quick_connect_server(ui, "PostgreSQL", 55432, "bench", "bench", "bench", "public");
+    quick_connect_server(
+        ui,
+        "PostgreSQL",
+        pg_port(),
+        "bench",
+        "bench",
+        "bench",
+        "public",
+    );
     click(ui, "public");
     pump_until("the table in the navigator", || {
         find(ui, "v3_drop_me").is_some()

@@ -758,6 +758,17 @@ pub fn run_in_query_tab(ui: &AppWindow, sql: &str, button: &str) {
     click(ui, button);
 }
 
+/// L1 7a: the Structure tab prints a key column as "<name>  PK" in one cell. Asserts the column
+/// is there with the badge. (A bare "<name>" label may legitimately remain: the key's own index
+/// lists the column unbadged.)
+pub fn assert_pk_column(ls: &[String], name: &str) {
+    let badged = format!("{name}  PK");
+    assert!(
+        ls.iter().any(|l| l == &badged),
+        "{name:?} should show the PK badge ({badged:?}); labels {ls:?}"
+    );
+}
+
 /// The V5 flow for a SQL server: navigator → Content → filter → edit/add/delete → Save → re-read
 /// externally → Query tab (SELECT, script with an error) → Structure → Manual Commit + Rollback.
 pub fn sql_server_flow(ui: &AppWindow, srv: &SqlServer) {
@@ -854,8 +865,13 @@ pub fn sql_server_flow(ui: &AppWindow, srv: &SqlServer) {
         find(ui, "v5_items_qty").is_some()
     });
     let ls = labels(ui);
-    for c in ["id", "name", "qty", "v5_items_qty"] {
+    assert_pk_column(&ls, "id");
+    for c in ["name", "qty", "v5_items_qty"] {
         assert!(ls.iter().any(|l| l == c), "{c:?} missing from {ls:?}");
+        assert!(
+            !ls.iter().any(|l| l == &format!("{c}  PK")),
+            "{c:?} must not carry the PK badge: {ls:?}"
+        );
     }
 
     // Manual Commit: an UPDATE, then Rollback leaves the row unchanged.

@@ -4,13 +4,21 @@ use std::time::{Duration, Instant};
 use ui_common::*;
 
 #[test]
-#[ignore = "needs the bench PostgreSQL: make db-up"]
+#[ignore = "needs PostgreSQL: make db-up (or PG_CONTAINER / PG_PORT)"]
 fn stop_ends_a_sleeping_script_statement() {
     let h = Harness::init();
     let started = h.build();
     let ui = &started.ui;
     settle();
-    quick_connect_server(ui, "PostgreSQL", 55432, "bench", "bench", "bench", "public");
+    quick_connect_server(
+        ui,
+        "PostgreSQL",
+        pg_port(),
+        "bench",
+        "bench",
+        "bench",
+        "public",
+    );
     click(ui, "Query");
     pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
     type_into(
@@ -76,7 +84,7 @@ fn stop_ends_a_sleeping_script_statement() {
     let mut left = String::new();
     for _ in 0..20 {
         left = docker_exec(
-            "pg-bench",
+            &pg_container(),
             &[
                 "psql",
                 "-U",

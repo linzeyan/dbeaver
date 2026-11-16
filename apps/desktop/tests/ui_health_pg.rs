@@ -10,16 +10,9 @@ struct Unpause;
 impl Drop for Unpause {
     fn drop(&mut self) {
         let _ = std::process::Command::new("docker")
-            .args(["unpause", "pg-bench"])
+            .args(["unpause", &pg_container()])
             .output();
     }
-}
-
-fn psql(sql: &str) -> String {
-    docker_exec(
-        "pg-bench",
-        &["psql", "-U", "bench", "-d", "bench", "-At", "-c", sql],
-    )
 }
 
 fn dot(ui: &dbclient_desktop::app::AppWindow) -> i32 {
@@ -31,7 +24,7 @@ fn dot(ui: &dbclient_desktop::app::AppWindow) -> i32 {
 }
 
 #[test]
-#[ignore = "needs the bench PostgreSQL: make db-up (pauses and unpauses pg-bench)"]
+#[ignore = "needs PostgreSQL: make db-up (or PG_CONTAINER / PG_PORT); pauses and unpauses that container"]
 fn pause_ping_down_refuse_reconnect_up() {
     let _unpause = Unpause;
     psql("DROP TABLE IF EXISTS public.v3_health");
@@ -41,7 +34,15 @@ fn pause_ping_down_refuse_reconnect_up() {
     let started = h.build();
     let ui = &started.ui;
     settle();
-    quick_connect_server(ui, "PostgreSQL", 55432, "bench", "bench", "bench", "public");
+    quick_connect_server(
+        ui,
+        "PostgreSQL",
+        pg_port(),
+        "bench",
+        "bench",
+        "bench",
+        "public",
+    );
     click(ui, "public");
     pump_until("the table", || find(ui, "v3_health").is_some());
     click(ui, "v3_health");
@@ -55,7 +56,7 @@ fn pause_ping_down_refuse_reconnect_up() {
     edit_cell(ui, 1, "label", "uno");
     assert_eq!(mark(ui, 1, "label"), "edited");
 
-    docker_exec_host(&["pause", "pg-bench"]);
+    docker_exec_host(&["pause", &pg_container()]);
     started.ping_all();
     pump_until_with(
         &|| format!("Down: status {:?} dot {}", ui.get_status_down(), dot(ui)),
@@ -87,7 +88,7 @@ fn pause_ping_down_refuse_reconnect_up() {
     );
 
     eprintln!("step: unpause");
-    docker_exec_host(&["unpause", "pg-bench"]);
+    docker_exec_host(&["unpause", &pg_container()]);
     eprintln!("step: discard");
     click(ui, "Discard the changes");
     pump_until("the edit to be discarded", || {
@@ -122,7 +123,7 @@ fn pause_ping_down_refuse_reconnect_up() {
     let _ = std::process::Command::new("docker")
         .args([
             "exec",
-            "pg-bench",
+            &pg_container(),
             "psql",
             "-U",
             "bench",

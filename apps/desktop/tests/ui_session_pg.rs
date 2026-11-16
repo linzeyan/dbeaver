@@ -7,15 +7,8 @@ use slint::ComponentHandle;
 use slint::platform::WindowEvent;
 use ui_common::*;
 
-fn psql(sql: &str) -> String {
-    docker_exec(
-        "pg-bench",
-        &["psql", "-U", "bench", "-d", "bench", "-At", "-c", sql],
-    )
-}
-
 #[test]
-#[ignore = "needs the bench PostgreSQL: make db-up"]
+#[ignore = "needs PostgreSQL: make db-up (or PG_CONTAINER / PG_PORT)"]
 fn postgres_session_restore_and_close_guard() {
     psql("DROP TABLE IF EXISTS public.v3_session");
     psql("CREATE TABLE public.v3_session(id int PRIMARY KEY, label text)");
@@ -29,7 +22,7 @@ fn postgres_session_restore_and_close_guard() {
     type_into(ui, "Name", "PgBench");
     choose(ui, "Kind", "PostgreSQL");
     type_into(ui, "Host", "127.0.0.1");
-    type_into(ui, "Port", "55432");
+    type_into(ui, "Port", &pg_port().to_string());
     type_into(ui, "Database", "bench");
     type_into(ui, "User", "bench");
     type_into(ui, "Password", "bench");
@@ -45,7 +38,7 @@ fn postgres_session_restore_and_close_guard() {
     let saved =
         std::fs::read_to_string(h.config_dir().join("dbclient").join("connections.json")).unwrap();
     assert!(
-        saved.contains("PgBench") && saved.contains("55432"),
+        saved.contains("PgBench") && saved.contains(&pg_port().to_string()),
         "{saved}"
     );
     // The secret is the one string that appears nowhere but the vault: the file holds "bench" as
@@ -126,7 +119,7 @@ fn postgres_session_restore_and_close_guard() {
     assert_eq!(value(ui, "Name"), "PgBench");
     assert_eq!(value(ui, "Kind"), "PostgreSQL");
     assert_eq!(value(ui, "Host"), "127.0.0.1");
-    assert_eq!(value(ui, "Port"), "55432");
+    assert_eq!(value(ui, "Port"), pg_port().to_string());
     assert_eq!(value(ui, "Database"), "bench");
     assert_eq!(value(ui, "User"), "bench");
     click(ui, "Connect");
@@ -151,7 +144,7 @@ fn postgres_session_restore_and_close_guard() {
     let _ = std::process::Command::new("docker")
         .args([
             "exec",
-            "pg-bench",
+            &pg_container(),
             "psql",
             "-U",
             "bench",
