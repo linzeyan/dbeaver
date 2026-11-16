@@ -320,7 +320,21 @@ pub fn quick_connect_sqlite(ui: &AppWindow, path: &Path) {
     });
 }
 
-/// Expands `main`, opens `table` and switches to the Content view; waits for the first row.
+/// The title of the Query tab a connect leaves behind: `Query 1 · <connection>` (L2b: connecting a
+/// Form tab turns it into the first Query tab of the connection).
+pub fn query_tab(connection: &str) -> String {
+    format!("Query 1 · {connection}")
+}
+
+/// Whether a control (not just a caption that happens to say the same) carries `label`.
+pub fn listed(ui: &AppWindow, label: &str) -> bool {
+    all(ui, label)
+        .iter()
+        .any(|e| e.accessible_role() != Some(i_slint_backend_testing::AccessibleRole::Text))
+}
+
+/// Expands `main`, opens `table` (a click on its row opens or focuses its Object tab, on Content for
+/// a relation) and waits for the first row.
 pub fn open_content(ui: &AppWindow, table: &str, first_cell: &str) {
     if find(ui, table).is_none() {
         click(ui, "main");
@@ -330,6 +344,38 @@ pub fn open_content(ui: &AppWindow, table: &str, first_cell: &str) {
     click(ui, "Content");
     pump_until("the first grid row", || find(ui, first_cell).is_some());
     settle();
+}
+
+/// Opens `object` on its Structure view: its Object tab, then the Structure half of the toggle.
+pub fn open_structure(ui: &AppWindow, object: &str) {
+    if find(ui, object).is_none() {
+        click(ui, "main");
+    }
+    pump_until("the object in the navigator", || find(ui, object).is_some());
+    click(ui, object);
+    click(ui, "Structure");
+}
+
+/// The tabs in the strip, left to right, by title.
+pub fn tab_titles(ui: &AppWindow) -> Vec<String> {
+    let mut tabs: Vec<_> = i_slint_backend_testing::ElementQuery::from_root(ui)
+        .match_descendants()
+        .match_accessible_role(i_slint_backend_testing::AccessibleRole::Tab)
+        .find_all()
+        .into_iter()
+        .filter(shown)
+        .filter(|e| e.accessible_checkable() != Some(true))
+        .map(|e| {
+            (
+                e.absolute_position().x,
+                e.accessible_label().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    tabs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The tree reports an element once per path to it: one entry per place on screen.
+    tabs.dedup_by(|a, b| a.0 == b.0);
+    tabs.into_iter().map(|(_, l)| l).collect()
 }
 
 /// The grid as the user reads it: `(row number from 1, column) -> text`, from the cells'
@@ -548,8 +594,7 @@ pub fn open_processes(ui: &AppWindow) -> Vec<String> {
 /// one row, and that row is the id the app's own session reports for itself (`own_id_sql`), a
 /// session that also appears in the server's own process list.
 pub fn check_processes_mark(ui: &AppWindow, own_id_sql: &str) {
-    click(ui, "Query");
-    pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
+    show_query(ui);
     type_into(ui, "SQL editor", own_id_sql);
     click(ui, "Run");
     pump_until("the id result", || {
@@ -752,10 +797,17 @@ impl SqlServer<'_> {
 
 /// Runs `sql` in the Query tab with the toolbar button `button` ("Run" / "Run Script").
 pub fn run_in_query_tab(ui: &AppWindow, sql: &str, button: &str) {
-    click(ui, "Query");
-    pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
+    show_query(ui);
     type_into(ui, "SQL editor", sql);
     click(ui, button);
+}
+
+/// View ▸ Query (⌘3): the Query tab in front, a new one unless one already is.
+pub fn show_query(ui: &AppWindow) {
+    if find(ui, "SQL editor").is_none() {
+        chord(ui, &[Key::Control], "3");
+    }
+    pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
 }
 
 /// L1 7a: the Structure tab prints a key column as "<name>  PK" in one cell. Asserts the column
@@ -859,8 +911,8 @@ pub fn sql_server_flow(ui: &AppWindow, srv: &SqlServer) {
         "{ls:?}"
     );
 
-    // Structure: columns and the index.
-    click(ui, "Structure");
+    // Structure: columns and the index (the table's own tab, then the toggle's other half).
+    open_structure(ui, "v5_items");
     pump_until_with(&|| format!("structure; labels {:?}", labels(ui)), || {
         find(ui, "v5_items_qty").is_some()
     });
@@ -1011,9 +1063,16 @@ pub fn connect_open_server(ui: &AppWindow, kind: &str, port: u16) {
             .invoke_accessible_default_action();
         settle();
     }
+    // The Form tab is a Query tab now; the connection's tree is what says it is open.
     pump_until_with(
         &|| format!("the navigator; labels {:?}", labels(ui)),
-        || find(ui, "Structure").is_some() || find(ui, "Content").is_some(),
+        || {
+            use slint::Model;
+            ui.global::<dbclient_desktop::app::NavState>()
+                .get_rows()
+                .row_count()
+                > 0
+        },
     );
     settle();
 }

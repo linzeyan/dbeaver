@@ -1,8 +1,10 @@
 //! What a tab talks to, apart from the tab: the connection, its health, its sidebar tree.
 //!
-//! In L2a every tab owns exactly one session (created with the tab, dropped with it), which is
-//! today's behaviour; sharing one between tabs is a later step. The split exists so the async
-//! plumbing can be keyed by what it really belongs to.
+//! A Form tab owns an unconnected session of its own; connecting turns the tab into a Query tab
+//! and, when the same saved connection is already open on the same database, joins that
+//! session instead of dialling a second one (D1). Object and Query tabs of one session share the
+//! connection, so a Manual Commit transaction is the session's, not a tab's. A session goes when
+//! its last tab does.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -114,6 +116,8 @@ pub struct Session {
     pub health: Health,
     /// The sidebar tree belongs to the connection.
     pub nav: NavigatorState,
+    /// The number the next Query tab on this session is named with.
+    next_query: u64,
 }
 
 impl Session {
@@ -132,7 +136,30 @@ impl Session {
             dial: None,
             health: Health::Unknown,
             nav: NavigatorState::default(),
+            next_query: 1,
         }
+    }
+
+    /// `Query N` for a new Query tab on this session; each name is used once.
+    pub fn query_name(&mut self) -> String {
+        let name = format!("Query {}", self.next_query);
+        self.next_query += 1;
+        name
+    }
+
+    /// A Query tab restored as `name` was numbered by an earlier run: new ones continue after it.
+    pub fn saw_query_name(&mut self, name: &str) {
+        if let Some(n) = name
+            .strip_prefix("Query ")
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            self.next_query = self.next_query.max(n + 1);
+        }
+    }
+
+    /// The database this session is open on (what D1 keys on besides the saved id).
+    pub fn database(&self) -> Option<&str> {
+        self.dial.as_ref().map(|d| d.settings.database.as_str())
     }
 
     /// Whether a transaction is open on the connection.
@@ -152,7 +179,7 @@ pub fn redial_refusal(staged_edits: usize, tx_open: bool) -> Result<(), String> 
         (true, true) => "unsaved edits and an open transaction",
     };
     Err(format!(
-        "This tab has {what}, which switching connection would lose. Save or discard them, or use \"Open in New Tab\"."
+        "This connection has {what}, which switching database would lose. Save or discard them first."
     ))
 }
 
@@ -214,6 +241,17 @@ impl Sessions {
     pub fn iter(&self) -> impl Iterator<Item = &Session> {
         self.map.values()
     }
+
+    /// The connected session opened from saved connection `saved` on `database`, if any (D1).
+    /// A connection that was not saved has no identity to share on, and a broker's pane is a
+    /// tab's own state, so brokers are not shared.
+    pub fn find_open(&self, saved: Option<uuid::Uuid>, database: &str) -> Option<SessionId> {
+        let saved = saved?;
+        self.map
+            .values()
+            .find(|s| s.saved == Some(saved) && s.conn.is_some() && s.database() == Some(database))
+            .map(|s| s.id)
+    }
 }
 
 #[cfg(test)]
@@ -250,7 +288,7 @@ mod tests {
         assert!(redial_refusal(0, false).is_ok());
         let m = redial_refusal(2, false).unwrap_err();
         assert!(
-            m.contains("unsaved edits") && m.contains("Open in New Tab"),
+            m.contains("unsaved edits") && m.contains("switching database"),
             "{m}"
         );
         assert!(

@@ -9,7 +9,7 @@ use dbsql::{Dialect, Span};
 /// Longest a statement is quoted in the outcome list.
 pub const OUTCOME_TEXT_CHARS: usize = 80;
 
-// ---- buffers ----------------------------------------------------------------------------------
+// ---- the buffer -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Buffer {
@@ -22,19 +22,13 @@ pub struct Buffer {
 pub enum RenameError {
     /// The name is empty or only whitespace.
     Blank,
-    /// No buffer has that id (closed since).
-    Unknown,
 }
 
-/// The buffers of one connection tab. Never empty; in memory only (persisted in Phase 18).
+/// What a Query tab edits: one buffer. Several buffers on one connection are several Query tabs,
+/// so there is no list here. Persisted by the session file (`state::restore`).
 #[derive(Debug, Clone)]
 pub struct QueryState {
-    pub buffers: Vec<Buffer>,
-    /// Always a valid index.
-    pub active: usize,
-    next_id: u64,
-    /// The number the next default name gets.
-    next_number: u64,
+    buffer: Buffer,
 }
 
 impl Default for QueryState {
@@ -44,125 +38,39 @@ impl Default for QueryState {
 }
 
 impl QueryState {
-    /// One empty buffer, `Query 1`.
+    /// An empty buffer, `Query 1`.
     pub fn new() -> Self {
+        Self::named("Query 1", "")
+    }
+
+    pub fn named(name: &str, text: &str) -> Self {
         QueryState {
-            buffers: vec![Buffer {
+            // The id is part of the key of the tab's run; one buffer per tab makes 1 enough.
+            buffer: Buffer {
                 id: 1,
-                name: "Query 1".into(),
-                text: String::new(),
-            }],
-            active: 0,
-            next_id: 2,
-            next_number: 2,
+                name: name.to_owned(),
+                text: text.to_owned(),
+            },
         }
-    }
-
-    /// The buffers of a restored session: `(name, text)` in order, `active` clamped. An empty
-    /// list is the single empty `Query 1`.
-    pub fn from_buffers(list: Vec<(String, String)>, active: usize) -> Self {
-        if list.is_empty() {
-            return Self::new();
-        }
-        let buffers: Vec<Buffer> = list
-            .into_iter()
-            .enumerate()
-            .map(|(i, (name, text))| Buffer {
-                id: i as u64 + 1,
-                name,
-                text,
-            })
-            .collect();
-        let n = buffers.len() as u64;
-        QueryState {
-            active: active.min(buffers.len() - 1),
-            buffers,
-            next_id: n + 1,
-            next_number: n + 1,
-        }
-    }
-
-    /// Appends a buffer named `Query N` (the next number no buffer carries) and activates it.
-    pub fn add(&mut self) -> u64 {
-        let name = loop {
-            let candidate = format!("Query {}", self.next_number);
-            self.next_number += 1;
-            if !self.buffers.iter().any(|b| b.name == candidate) {
-                break candidate;
-            }
-        };
-        let id = self.next_id;
-        self.next_id += 1;
-        self.buffers.push(Buffer {
-            id,
-            name,
-            text: String::new(),
-        });
-        self.active = self.buffers.len() - 1;
-        id
     }
 
     pub fn active(&self) -> &Buffer {
-        &self.buffers[self.active]
+        &self.buffer
     }
 
     pub fn active_mut(&mut self) -> &mut Buffer {
-        &mut self.buffers[self.active]
+        &mut self.buffer
     }
 
-    fn index_of(&self, id: u64) -> Option<usize> {
-        self.buffers.iter().position(|b| b.id == id)
-    }
-
-    pub fn activate(&mut self, id: u64) {
-        if let Some(i) = self.index_of(id) {
-            self.active = i;
-        }
-    }
-
-    /// Whether buffers can be closed: the last one never is.
-    pub fn can_close(&self) -> bool {
-        self.buffers.len() > 1
-    }
-
-    /// Closes `id`. Refused for the last buffer and for an unknown id. Closing the active
-    /// buffer activates its right neighbour, or the left one when it was rightmost.
-    pub fn close(&mut self, id: u64) -> bool {
-        if !self.can_close() {
-            return false;
-        }
-        let Some(index) = self.index_of(id) else {
-            return false;
-        };
-        self.buffers.remove(index);
-        if index < self.active {
-            self.active -= 1;
-        } else if self.active >= self.buffers.len() {
-            self.active = self.buffers.len() - 1;
-        }
-        true
-    }
-
-    /// Renames `id` to `name` without its surrounding whitespace. A blank name is refused and
-    /// the old one stays.
-    pub fn rename(&mut self, id: u64, name: &str) -> Result<(), RenameError> {
+    /// Renames the buffer to `name` without its surrounding whitespace. A blank name is refused
+    /// and the old one stays.
+    pub fn rename(&mut self, name: &str) -> Result<(), RenameError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(RenameError::Blank);
         }
-        let i = self.index_of(id).ok_or(RenameError::Unknown)?;
-        self.buffers[i].name = name.to_owned();
+        self.buffer.name = name.to_owned();
         Ok(())
-    }
-
-    /// ⌘⇧] — wraps from the last to the first.
-    pub fn next(&mut self) {
-        self.active = (self.active + 1) % self.buffers.len();
-    }
-
-    /// ⌘⇧[ — wraps from the first to the last.
-    pub fn previous(&mut self) {
-        self.active = (self.active + self.buffers.len() - 1) % self.buffers.len();
     }
 }
 
@@ -329,93 +237,27 @@ mod tests {
         dbsql::for_scheme("sqlite")
     }
 
-    // ---- buffers
+    // ---- buffer
 
     #[test]
-    fn starts_with_query_1_and_new_ones_count_up() {
-        let mut q = QueryState::new();
+    fn a_new_buffer_is_query_1_and_empty() {
+        let q = QueryState::new();
         assert_eq!(q.active().name, "Query 1");
-        q.add();
-        q.add();
-        let names: Vec<_> = q.buffers.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Query 1", "Query 2", "Query 3"]);
-        assert_eq!(q.active().name, "Query 3", "a new buffer is the active one");
-    }
-
-    #[test]
-    fn a_new_name_never_repeats_one_in_use() {
-        let mut q = QueryState::new();
-        let second = q.add();
-        q.rename(second, "Query 3").unwrap();
-        q.add();
-        assert_eq!(q.active().name, "Query 4");
+        assert!(q.active().text.is_empty());
     }
 
     #[test]
     fn rename_trims_and_refuses_blank() {
         let mut q = QueryState::new();
-        let id = q.active().id;
-        assert_eq!(q.rename(id, "  report  "), Ok(()));
+        assert_eq!(q.rename("  report  "), Ok(()));
         assert_eq!(q.active().name, "report");
-        assert_eq!(q.rename(id, "   "), Err(RenameError::Blank));
-        assert_eq!(q.rename(id, ""), Err(RenameError::Blank));
+        assert_eq!(q.rename("   "), Err(RenameError::Blank));
+        assert_eq!(q.rename(""), Err(RenameError::Blank));
         assert_eq!(
             q.active().name,
             "report",
             "a refused rename changes nothing"
         );
-        assert_eq!(q.rename(999, "x"), Err(RenameError::Unknown));
-    }
-
-    #[test]
-    fn the_last_buffer_cannot_be_closed() {
-        let mut q = QueryState::new();
-        let only = q.active().id;
-        assert!(!q.can_close());
-        assert!(!q.close(only));
-        assert_eq!(q.buffers.len(), 1);
-        q.add();
-        assert!(q.can_close());
-        assert!(q.close(only));
-        assert!(!q.can_close());
-    }
-
-    #[test]
-    fn closing_keeps_the_active_index_valid() {
-        let mut q = QueryState::new();
-        let a = q.buffers[0].id;
-        let b = q.add();
-        let c = q.add();
-        // Active is c (rightmost); closing it falls back to b.
-        assert!(q.close(c));
-        assert_eq!(q.active().id, b);
-        // Closing a buffer left of the active one keeps the same buffer active.
-        assert!(q.close(a));
-        assert_eq!(q.active().id, b);
-        assert!(!q.close(12345));
-    }
-
-    #[test]
-    fn cycling_wraps_both_ways() {
-        let mut q = QueryState::new();
-        let ids: Vec<u64> = std::iter::once(q.buffers[0].id)
-            .chain([q.add(), q.add()])
-            .collect();
-        assert_eq!(q.active().id, ids[2]);
-        q.next();
-        assert_eq!(q.active().id, ids[0], "next wraps last → first");
-        q.previous();
-        assert_eq!(q.active().id, ids[2], "previous wraps first → last");
-        q.previous();
-        assert_eq!(q.active().id, ids[1]);
-    }
-
-    #[test]
-    fn cycling_one_buffer_stays_put() {
-        let mut q = QueryState::new();
-        q.next();
-        q.previous();
-        assert_eq!(q.active, 0);
     }
 
     // ---- what to run

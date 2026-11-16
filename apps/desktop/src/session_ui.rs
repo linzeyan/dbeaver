@@ -38,9 +38,11 @@ pub(crate) fn restore(shell: &Rc<Shell>) -> usize {
 }
 
 /// When the active tab is a restored one that has not connected, puts its connection (the saved
-/// row, or the draft without a password) on the connection page. Once per activation.
+/// row, or the draft without a password) on the connection page. Once per activation. An Object,
+/// Query or Broker tab then dials it too, asking for the password the way Connect does: its
+/// content cannot be shown otherwise.
 pub(crate) fn show_restored_form(shell: &Rc<Shell>) {
-    let (id, plan) = {
+    let (id, plan, dial) = {
         let state = shell.state.borrow();
         let t = state.tabs.active();
         let s = state.active_session();
@@ -48,7 +50,10 @@ pub(crate) fn show_restored_form(shell: &Rc<Shell>) {
             (Some(r), false) => Some((r.saved, r.draft.clone())),
             _ => None,
         };
-        (t.id, plan)
+        let dial = t.kind != crate::state::TabKind::Form
+            && !s.busy
+            && t.restore.as_ref().is_some_and(|r| r.dialable());
+        (t.id, plan, dial)
     };
     if shell.session.shown.replace(Some(id)) == Some(id) {
         return;
@@ -64,6 +69,13 @@ pub(crate) fn show_restored_form(shell: &Rc<Shell>) {
     }
     if let Some(ui) = shell.ui.upgrade() {
         crate::connect_ui::push_form(&ui, &shell.page.borrow());
+    }
+    if dial {
+        // After this render: Connect renders again, and may open the password question.
+        let shell = shell.clone();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            crate::connect_ui::begin(&shell, crate::connect_ui::Action::Connect)
+        });
     }
 }
 

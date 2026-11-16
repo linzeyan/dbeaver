@@ -21,7 +21,8 @@ fn transfer_sqlite_to_sqlite() {
     wait_rows(ui, 5);
     click(ui, "New connection tab");
     quick_connect_sqlite(ui, &right);
-    click(ui, left.to_str().unwrap());
+    // The source is the Object tab of the table opened on the first connection.
+    click(ui, "items");
     pump_until("the source tab's grid", || find(ui, "name row 1").is_some());
 
     let g = ui.global::<TransferUi>();

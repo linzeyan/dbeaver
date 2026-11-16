@@ -21,8 +21,15 @@ fn quick_connect_then_open_a_table() {
     assert_eq!(value(ui, "Host"), "");
 
     quick_connect_sqlite(ui, &db);
-    // The tab is titled with the file, the navigator shows the schema, then the table.
-    assert!(find(ui, &format!("Close {}", db.display())).is_some());
+    // Connecting turned the form's tab into the first Query tab of the connection, titled with the
+    // connection's name (the file); the navigator shows the schema, then the table.
+    assert!(
+        find(
+            ui,
+            &format!("Close {}", query_tab(&db.display().to_string()))
+        )
+        .is_some()
+    );
     click(ui, "main");
     pump_until("the table in the navigator", || find(ui, "items").is_some());
     assert_eq!(
@@ -31,6 +38,11 @@ fn quick_connect_then_open_a_table() {
     );
 
     open_content(ui, "items", "name row 1");
+    // The table opened in a tab of its own, beside the Query tab.
+    assert_eq!(
+        tab_titles(ui),
+        [query_tab(&db.display().to_string()), "items".to_owned()]
+    );
     wait_rows(ui, 5);
     assert_eq!(cell(ui, 1, "id").as_deref(), Some("1"));
     assert_eq!(cell(ui, 1, "name").as_deref(), Some("apple"));

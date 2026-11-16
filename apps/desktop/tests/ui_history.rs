@@ -35,8 +35,9 @@ fn history_and_favorites_panel() {
             && find(ui, "SELECT name FROM items WHERE qty = 3").is_some()
     });
     type_into(ui, "Filter history", "qty = 3");
+    // (The footer under the result also quotes the last statement, as plain text.)
     pump_until_with(&|| format!("filtered; {:?}", labels(ui)), || {
-        find(ui, "SELECT count(*) FROM items").is_none()
+        !listed(ui, "SELECT count(*) FROM items")
     });
     assert!(find(ui, "SELECT name FROM items WHERE qty = 3").is_some());
 

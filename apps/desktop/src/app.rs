@@ -17,7 +17,7 @@ use crate::navigator;
 use crate::page::Page;
 use crate::query;
 use crate::state::navigator::Node;
-use crate::state::{AppState, TabId, ViewTab};
+use crate::state::{AppState, TabId, TabKind, ViewTab};
 use crate::store::{paths, secrets};
 use crate::structure;
 
@@ -28,6 +28,40 @@ fn view_index(view: ViewTab) -> i32 {
         ViewTab::Structure => 0,
         ViewTab::Content => 1,
         ViewTab::Query => 2,
+    }
+}
+
+/// Updates the strip row by row when only values changed. A rebuilt strip replaces its tab
+/// elements, which would swallow the second click of a double-click (the rename) and close a name
+/// field that is open.
+fn sync_tabs(model: &VecModel<TabItem>, items: Vec<TabItem>) {
+    use slint::Model;
+    if model.row_count() != items.len() {
+        model.set_vec(items);
+        return;
+    }
+    for (i, item) in items.into_iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(&item) {
+            model.set_row_data(i, item);
+        }
+    }
+}
+
+/// The kind icon of a tab (`TabItem.icon`).
+fn tab_icon(tab: &crate::state::tabs::TabState) -> i32 {
+    use crate::state::navigator::SelectedObject;
+    use dbconn::RelationKind;
+    match (tab.kind, &tab.selected) {
+        (TabKind::Form, _) => 0,
+        (TabKind::Object, Some(SelectedObject::Relation { kind, .. })) => match kind {
+            RelationKind::View | RelationKind::MaterializedView => 2,
+            _ => 1,
+        },
+        (TabKind::Object, Some(SelectedObject::Routine { .. })) => 3,
+        (TabKind::Object, Some(SelectedObject::Sequence { .. })) => 4,
+        (TabKind::Object, None) => 1,
+        (TabKind::Query, _) => 5,
+        (TabKind::Broker, _) => 6,
     }
 }
 
@@ -109,26 +143,48 @@ impl Shell {
         let Some(ui) = self.ui.upgrade() else { return };
         let state = self.state.borrow();
         let active = state.tabs.active().id;
-        self.tabs.set_vec(
+        sync_tabs(
+            &self.tabs,
             state
                 .tabs
                 .iter()
                 .filter_map(|t| {
                     let s = state.sessions.get(t.session)?;
+                    let (title, subtitle) = state.tab_label(t);
                     Some(TabItem {
                         id: t.id.0 as i32,
-                        title: SharedString::from(s.title.as_str()),
+                        title: SharedString::from(title),
+                        subtitle: SharedString::from(subtitle),
                         active: t.id == active,
                         color_index: s.color as i32,
                         status: crate::health::dot(s.link, &s.health),
                         read_only: s.safety.read_only,
                         production: s.safety.production,
+                        icon: tab_icon(t),
+                        renamable: t.kind == TabKind::Query,
+                        edit_text: SharedString::from(t.query.active().name.as_str()),
                     })
                 })
                 .collect::<Vec<_>>(),
         );
-        ui.set_active_view(view_index(state.tabs.active().view));
+        let tab = state.tabs.active();
+        ui.set_active_view(view_index(tab.view));
         let session = state.active_session();
+        match (&tab.kind, &tab.selected) {
+            (TabKind::Object, Some(o)) => {
+                ui.set_object_name(SharedString::from(o.name()));
+                ui.set_object_scope(SharedString::from(format!(
+                    "{} @ {}",
+                    o.schema(),
+                    session.title
+                )));
+            }
+            _ => {
+                ui.set_object_name(SharedString::new());
+                ui.set_object_scope(SharedString::new());
+            }
+        }
+        ui.set_can_new_query(session.conn.is_some());
         ui.set_status_left(SharedString::from(session.title.as_str()));
         ui.set_can_close_tab(state.can_close_tab());
         ui.set_show_connections(session.conn.is_none() && session.broker.is_none());
@@ -335,12 +391,44 @@ pub fn start_with_vault(
         let shell = shell.clone();
         move || shell.update(|s| s.tabs.previous())
     });
+    // ⌘1 / ⌘2 flip the active Object tab between Structure and Content; ⌘3 is a Query tab.
     ui.on_select_view({
         let shell = shell.clone();
-        move |index| {
-            if let Some(view) = view_from_index(index) {
-                shell.update(|s| s.tabs.set_view(view));
+        move |index| match view_from_index(index) {
+            Some(ViewTab::Query) => shell.update(|s| {
+                s.show_query();
+            }),
+            Some(view) => shell.update(|s| {
+                if s.tabs.active().kind == TabKind::Object {
+                    s.tabs.set_view(view);
+                }
+            }),
+            None => {}
+        }
+    });
+    ui.on_new_query_tab({
+        let shell = shell.clone();
+        move || {
+            shell.update(|s| {
+                s.new_query_tab_on_active();
+            })
+        }
+    });
+    ui.on_rename_tab({
+        let shell = shell.clone();
+        move |id, name| {
+            let ok = shell
+                .state
+                .borrow_mut()
+                .tabs
+                .get_mut(TabId(id as u64))
+                .is_some_and(|t| t.query.rename(name.as_str()).is_ok());
+            if ok {
+                // Not now: this runs inside the name field, and the redraw replaces that field.
+                let shell = shell.clone();
+                Timer::single_shot(Duration::ZERO, move || shell.render());
             }
+            ok
         }
     });
 

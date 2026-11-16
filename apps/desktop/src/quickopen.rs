@@ -13,9 +13,9 @@ use slint::{ComponentHandle, ModelRc, Timer, VecModel};
 
 use crate::app::{AppWindow, QoRow, QuickOpenUi, Shell};
 use crate::page::badge;
+use crate::state::TabId;
 use crate::state::navigator::SelectedObject;
 use crate::state::quickopen::{self, Item, ItemKind};
-use crate::state::{TabId, ViewTab};
 
 #[derive(Default)]
 pub(crate) struct Controller {
@@ -31,8 +31,13 @@ fn collect(shell: &Shell) -> Vec<Item> {
     let show_system = state.show_system;
     let front = state.tabs.active();
     let mut out = Vec::new();
+    // A session shared by several tabs is listed once, under the first of them.
+    let mut seen = std::collections::HashSet::new();
     for (tab, session) in state.tabs_with_sessions() {
-        let is_front = tab.id == front.id;
+        if !seen.insert(session.id) {
+            continue;
+        }
+        let is_front = session.id == front.session;
         let scheme = session
             .conn
             .as_ref()
@@ -47,7 +52,8 @@ fn collect(shell: &Shell) -> Vec<Item> {
         for r in session.nav.loaded_relations(show_system) {
             out.push(Item {
                 kind: ItemKind::Relation,
-                tab: Some(tab.id.0),
+                // The tab in front stays in front; another connection is brought to its first tab.
+                tab: Some(if is_front { front.id.0 } else { tab.id.0 }),
                 schema: r.schema.clone(),
                 name: r.name.clone(),
                 sql: String::new(),
@@ -197,18 +203,14 @@ fn accept(shell: &Rc<Shell>, index: i32) {
                 name: item.name,
                 kind,
             };
-            let differs = shell.state.borrow().tabs.active().selected.as_ref() != Some(&object);
-            if differs && let Some(message) = crate::editing::selection_refusal(shell) {
-                crate::editing::say(shell, message, true);
-                return;
-            }
             shell.update(|s| {
-                s.tabs.select(object);
-                s.tabs.set_view(ViewTab::Content);
+                s.open_object(object);
             });
         }
         ItemKind::Favorite => {
-            shell.update(|s| s.tabs.set_view(ViewTab::Query));
+            shell.update(|s| {
+                s.show_query();
+            });
             let text = item.sql;
             // After the render that builds the editor, which only exists on the Query view.
             let shell = shell.clone();

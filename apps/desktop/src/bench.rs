@@ -285,6 +285,7 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
         session.title = "bench".into();
         session.conn = Some(conn);
         let t = state.tabs.active_mut();
+        t.kind = crate::state::TabKind::Object;
         t.selected = Some(SelectedObject::Relation {
             schema: schema.clone(),
             name: relation.clone(),

@@ -76,8 +76,12 @@ fn empty_a_table_and_create_and_drop_a_database() {
     pump_until_with(&|| format!("created; {:?}", labels(ui)), || {
         psql("SELECT count(*) FROM pg_database WHERE datname='v6_db'") == "1"
     });
+    // Listed in the navigator itself (not just on screen somewhere: the open sheet also says v6_db).
     pump_until_with(&|| format!("listed; {:?}", labels(ui)), || {
-        find(ui, "v6_db").is_some()
+        ui.global::<NavState>()
+            .get_rows()
+            .iter()
+            .any(|r| r.label == "v6_db")
     });
 
     // Drop it.

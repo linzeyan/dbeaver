@@ -298,10 +298,37 @@ enum Outcome {
     OpenedBroker(Arc<BrokerConnection>),
 }
 
+/// D1: Connect on a saved connection that is already open on the same database joins that
+/// session instead of dialling a second connection, so Manual Commit, the tree and the health of
+/// the two tabs are one.
+fn join_open(shell: &Rc<Shell>) -> bool {
+    let (saved, database) = {
+        let page = shell.page.borrow();
+        let saved = match page.selection {
+            Selection::Saved(id) => Some(id),
+            _ => None,
+        };
+        (saved, page.draft.database.clone())
+    };
+    {
+        let mut state = shell.state.borrow_mut();
+        let Some(open) = state.sessions.find_open(saved, &database) else {
+            return false;
+        };
+        let tab = state.tabs.active().id;
+        state.join_session(tab, open);
+    }
+    shell.render();
+    true
+}
+
 /// Test or Connect for the active tab: asks for a password first when nothing has one.
-fn begin(shell: &Rc<Shell>, action: Action) {
+pub(crate) fn begin(shell: &Rc<Shell>, action: Action) {
     let tab = shell.state.borrow().active_session().id;
     if shell.state.borrow().active_session().busy {
+        return;
+    }
+    if action == Action::Connect && join_open(shell) {
         return;
     }
     let password = shell.page.borrow().resolve_password();
@@ -460,6 +487,19 @@ pub(crate) fn fail(shell: &Rc<Shell>, tab: SessionId, action: Action, message: S
     });
 }
 
+/// The Form tab that dialled `session` is now a Query tab (or the broker's) on it.
+fn become_query_tabs(state: &mut crate::state::AppState, session: SessionId) {
+    let forms: Vec<TabId> = state
+        .tabs
+        .iter()
+        .filter(|t| t.session == session && t.kind == crate::state::TabKind::Form)
+        .map(|t| t.id)
+        .collect();
+    for id in forms {
+        state.connected_tab(id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish(
     shell: &Rc<Shell>,
@@ -498,6 +538,7 @@ fn finish(
                     t.link = Link::Connected;
                     t.notice = Notice::None;
                 }
+                become_query_tabs(s, tab);
             });
             crate::navigator::connected(shell, tab);
         }
@@ -518,6 +559,7 @@ fn finish(
                 for t in s.tabs.iter_mut().filter(|t| t.session == tab) {
                     t.restore = None;
                 }
+                become_query_tabs(s, tab);
             });
             // The broker pane is the tab's: each tab on the session gets its own state.
             let tabs: Vec<TabId> = shell

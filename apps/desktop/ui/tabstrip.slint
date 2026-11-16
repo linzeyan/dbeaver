@@ -1,3 +1,4 @@
+import { LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { LockGlyph, WarnGlyph } from "glyphs.slint";
 
@@ -11,12 +12,46 @@ export struct TabItem {
     status: int,
     read-only: bool,
     production: bool,
+    // The kind icon: 0 connection form, 1 table, 2 view, 3 routine, 4 sequence, 5 query, 6 broker.
+    icon: int,
+    // `main @ Shop` under an object's name; read by assistive technology.
+    subtitle: string,
+    // A Query tab can be renamed; `edit-text` is the name without the connection after it.
+    renamable: bool,
+    edit-text: string,
 }
 
 component TabButton {
     in property <TabItem> item;
+    // Whether this tab's name is being edited.
+    in property <bool> renaming;
     callback activate();
     callback close();
+    callback start-rename();
+    callback commit-rename(string) -> bool;
+    callback cancel-rename();
+
+    pure function kind-icon(icon: int) -> image {
+        if icon == 1 {
+            return @image-url("icons/table-2.svg");
+        }
+        if icon == 2 {
+            return @image-url("icons/eye.svg");
+        }
+        if icon == 3 {
+            return @image-url("icons/square-function.svg");
+        }
+        if icon == 4 {
+            return @image-url("icons/list-ordered.svg");
+        }
+        if icon == 5 {
+            return @image-url("icons/square-terminal.svg");
+        }
+        if icon == 6 {
+            return @image-url("icons/layers.svg");
+        }
+        return @image-url("icons/plug.svg");
+    }
 
     min-width: 120px;
     max-width: 220px;
@@ -40,12 +75,19 @@ component TabButton {
             background: root.item.production ? Theme.semantic-danger : (root.item.active ? Theme.accent-selection : transparent);
         }
 
+        // Underneath the name field, which therefore still gets its own clicks.
         body := TouchArea {
             clicked => {
                 root.activate();
             }
+            double-clicked => {
+                if root.item.renamable {
+                    root.start-rename();
+                }
+            }
             accessible-role: tab;
             accessible-label: root.item.title;
+            accessible-description: root.item.subtitle;
             accessible-action-default => {
                 root.activate();
             }
@@ -63,21 +105,45 @@ component TabButton {
                 background: Theme.connection-color(root.item.color-index);
             }
 
-            // Status dot: grey never asked, green connected, red failed.
-            Rectangle {
-                width: 8px;
-                height: 8px;
+            // The kind, tinted by the link: grey never asked, green connected, red failed.
+            Image {
+                source: root.kind-icon(root.item.icon);
+                colorize: root.item.status == 1 ? Theme.accent-execute : (root.item.status == 2 ? Theme.semantic-danger : Theme.text-data-faint);
+                width: 13px;
+                height: 13px;
                 y: (parent.height - self.height) / 2;
-                border-radius: 4px;
-                background: root.item.status == 1 ? Theme.accent-execute : (root.item.status == 2 ? Theme.semantic-danger : Theme.text-data-faint);
             }
 
-            Text {
+            if !root.renaming: Text {
                 text: root.item.title;
                 color: root.item.active ? Theme.text-primary : Theme.text-secondary;
                 font-size: 12px;
                 vertical-alignment: center;
                 overflow: elide;
+            }
+
+            // Return commits, Escape cancels. A blank name is refused and the field stays.
+            if root.renaming: LineEdit {
+                horizontal-stretch: 1;
+                font-size: 12px;
+                text: root.item.edit-text;
+                accessible-label: "Query name";
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted(text) => {
+                    if root.commit-rename(text) {
+                        root.cancel-rename();
+                    }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        root.cancel-rename();
+                        return accept;
+                    }
+                    return reject;
+                }
             }
 
             if root.item.read-only: LockGlyph {
@@ -88,7 +154,7 @@ component TabButton {
                 y: (parent.height - self.height) / 2;
             }
 
-            close-area := TouchArea {
+            if !root.renaming: close-area := TouchArea {
                 width: 20px;
                 clicked => {
                     root.close();
@@ -120,6 +186,9 @@ export component TabStrip {
     callback activate(int);
     callback close(int);
     callback add();
+    callback rename(int, string) -> bool;
+    // The tab whose name is being edited, or -1.
+    private property <int> renaming-id: -1;
 
     height: 32px;
 
@@ -136,11 +205,21 @@ export component TabStrip {
             alignment: start;
             for item in root.tabs: TabButton {
                 item: item;
+                renaming: root.renaming-id == item.id;
                 activate => {
                     root.activate(item.id);
                 }
                 close => {
                     root.close(item.id);
+                }
+                start-rename => {
+                    root.renaming-id = item.id;
+                }
+                commit-rename(text) => {
+                    return root.rename(item.id, text);
+                }
+                cancel-rename => {
+                    root.renaming-id = -1;
                 }
             }
 

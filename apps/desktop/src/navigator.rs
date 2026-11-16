@@ -18,10 +18,10 @@ use slint::{ComponentHandle, SharedString};
 
 use crate::app::{AppWindow, NavRow, NavState, Shell};
 use crate::bridge;
-use crate::connect_ui::{self, Action, with_shell};
+use crate::connect_ui::with_shell;
 use crate::state::SessionId;
 use crate::state::navigator::{Loaded, Node, NodeKind, Ticket, container_noun, load_failed};
-use crate::state::sessions::{Dial, Link, Notice};
+use crate::state::sessions::Dial;
 use crate::store::connections as store;
 use crate::store::paths;
 use dbconn::RelationKind;
@@ -318,9 +318,9 @@ pub(crate) fn connected(shell: &Rc<Shell>, session: SessionId) {
         // A connection that is new has not been asked anything yet.
         s.health = crate::state::sessions::Health::Unknown;
         let conn = s.conn.clone().map(|c| (c, show));
-        // A restored tab gets back the object it had selected; nothing else is restored.
+        // The tabs of a restored session have what they were restored with: nothing to put back.
         for t in state.tabs.iter_mut().filter(|t| t.session == session) {
-            t.selected = t.restore.take().and_then(|r| r.selected);
+            t.restore = None;
         }
         conn
     };
@@ -360,15 +360,12 @@ fn select(shell: &Rc<Shell>, index: i32) {
     let Some(node) = node_at(shell, index) else {
         return;
     };
-    // Databases, schemas and groups are not objects: clicking one leaves the selection be.
+    // Databases, schemas and groups are not objects: clicking one opens nothing. An object has a
+    // tab of its own, so nothing staged in the tab in front is at risk.
     if let Some(object) = node.object() {
-        // Another table would drop the staged rows of this one without asking.
-        let differs = shell.state.borrow().tabs.active().selected.as_ref() != Some(&object);
-        if differs && let Some(message) = crate::editing::selection_refusal(shell) {
-            crate::editing::say(shell, message, true);
-            return;
-        }
-        shell.update(|s| s.tabs.select(object));
+        shell.update(|s| {
+            s.open_object(object);
+        });
     }
 }
 
@@ -568,68 +565,6 @@ fn redialed(
     load_roots(shell, session, false);
 }
 
-/// "Open in New Tab": the same settings on `node`'s database, in a tab of its own.
-fn open_in_new_tab(shell: &Rc<Shell>, node: &Node) {
-    let NodeKind::Database { .. } = node.kind else {
-        return;
-    };
-    let database = node.name.clone();
-    let source = {
-        let state = shell.state.borrow();
-        let t = state.active_session();
-        t.dial
-            .clone()
-            .map(|d| (d, t.title.clone(), t.color, t.safety, t.saved))
-    };
-    let Some((dial, title, color, safety, saved)) = source else {
-        return;
-    };
-    let request = match dial_request(&dial, &database) {
-        Ok(request) => request,
-        Err(message) => return say(shell, shell.state.borrow().active_session().id, message),
-    };
-    let Some(ui) = shell.ui.upgrade() else { return };
-    let session = {
-        let mut state = shell.state.borrow_mut();
-        let id = state.add_tab();
-        if let Some(t) = state.session_of_mut(id) {
-            t.busy = true;
-            t.title = title;
-            t.color = color;
-            t.safety = safety;
-            t.saved = saved;
-            t.notice = Notice::Progress("Connecting…".into());
-            t.id
-        } else {
-            return;
-        }
-    };
-    shell.render();
-    let mut dial = dial;
-    dial.settings.database = database;
-    bridge::spawn(
-        &ui.as_weak(),
-        open(request),
-        move |_ui, result: Result<Arc<Connection>, String>| {
-            with_shell(|shell| match result {
-                Err(message) => connect_ui::fail(shell, session, Action::Connect, message),
-                Ok(conn) => {
-                    shell.update(|s| {
-                        if let Some(t) = s.sessions.get_mut(session) {
-                            t.busy = false;
-                            t.conn = Some(conn);
-                            t.dial = Some(dial);
-                            t.link = Link::Connected;
-                            t.notice = Notice::None;
-                        }
-                    });
-                    connected(shell, session);
-                }
-            })
-        },
-    );
-}
-
 /// View ▸ Show System Schemas: flips the Sidebar setting (saved, and told to every connection's
 /// completion cache, which keeps its own copy).
 pub(crate) fn toggle_show_system(shell: &Rc<Shell>) {
@@ -661,14 +596,6 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
         move |index| {
             if let Some(node) = node_at(&shell, index) {
                 switch_to(&shell, &node);
-            }
-        }
-    });
-    g.on_open_in_new_tab({
-        let shell = shell.clone();
-        move |index| {
-            if let Some(node) = node_at(&shell, index) {
-                open_in_new_tab(&shell, &node);
             }
         }
     });

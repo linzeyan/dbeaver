@@ -19,8 +19,7 @@ fn stop_ends_a_sleeping_script_statement() {
         "bench",
         "public",
     );
-    click(ui, "Query");
-    pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
+    show_query(ui);
     type_into(
         ui,
         "SQL editor",

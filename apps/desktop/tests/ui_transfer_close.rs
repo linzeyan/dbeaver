@@ -38,7 +38,8 @@ fn closing_the_source_tab_stops_the_transfer() {
     open_content(ui, "big", "n row 1");
     click(ui, "New connection tab");
     quick_connect_sqlite(ui, &right);
-    click(ui, left.to_str().unwrap());
+    // The source is the Object tab of the table opened on the first connection.
+    click(ui, "big");
     pump_until("the source tab's grid", || find(ui, "n row 1").is_some());
     ui.global::<TransferUi>().invoke_transfer();
     pump_until("the transfer sheet", || find(ui, "Target table").is_some());
@@ -46,8 +47,9 @@ fn closing_the_source_tab_stops_the_transfer() {
     click(ui, "Transfer");
     pump_until("rows arriving in the target", || target_rows(&right) > 0);
 
-    click(ui, &format!("Close {}", left.display()));
-    assert!(find(ui, &format!("Close {}", left.display())).is_none());
+    // The transfer belongs to the Object tab it started from: closing that tab stops it.
+    click(ui, "Close big");
+    assert!(find(ui, "Close big").is_none());
     // Let any in-flight batch land, then the count must stay put.
     let until = Instant::now() + Duration::from_millis(1500);
     pump_until("a moment to pass", || Instant::now() > until);

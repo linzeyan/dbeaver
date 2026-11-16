@@ -97,7 +97,11 @@ fn open(shell: &Rc<Shell>) {
         }
         let mut right = Vec::new();
         let mut right_names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (_, t) in state.tabs_with_sessions() {
+            if !seen.insert(t.id) {
+                continue;
+            }
             let Some(c) = t.conn.clone() else { continue };
             for s in t.nav.visible_schema_names(show_system) {
                 right_names.push(format!("{} · {}", t.title, s));

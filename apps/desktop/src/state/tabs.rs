@@ -1,4 +1,4 @@
-//! The connection tab strip as plain data. No Slint types: the UI is a view of this.
+//! The tab strip as plain data. No Slint types: the UI is a view of this.
 
 use super::navigator::SelectedObject;
 use super::query::QueryState;
@@ -19,26 +19,55 @@ pub enum ViewTab {
     Query,
 }
 
-/// What a restored tab still has to put back once it is shown or connected. Built from the
-/// session file; nothing here has touched a server.
+/// What a tab is. The key of each kind lives in `TabState`'s fields rather than in the variants,
+/// so the per-tab controllers (content, structure, query, broker) keep keying on `TabId`:
+///
+/// * `Form`: the connection page; its session is its own and unconnected. `restore` holds the
+///   saved id or draft it shows.
+/// * `Object`: one relation, routine or sequence of the session, in `selected`; `view` is
+///   Content or Structure.
+/// * `Query`: one buffer (`query` holds exactly one) run on the session; `view` is Query.
+/// * `Broker`: the session's broker pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKind {
+    Form,
+    Object,
+    Query,
+    Broker,
+}
+
+/// What a restored tab still has to put back once it is shown. Built from the session file;
+/// nothing here has touched a server. The connection it names is dialled when the tab is first
+/// shown.
 #[derive(Debug, Clone, Default)]
 pub struct Restore {
-    /// The form to show when this tab becomes active: a saved connection's row, or a draft.
+    /// A saved connection's row, or a draft, for the form (and for the dial of a non-Form tab).
     pub saved: Option<uuid::Uuid>,
     pub draft: Option<SavedConnection>,
-    /// Put back as the tab's selection once it has connected.
-    pub selected: Option<SelectedObject>,
+}
+
+impl Restore {
+    /// Whether there is something to dial: a saved connection, or a draft with an address. A
+    /// saved connection that has since been deleted leaves a blank draft, which is not.
+    pub fn dialable(&self) -> bool {
+        self.saved.is_some()
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|d| !d.host.is_empty() || !d.path.is_empty())
+    }
 }
 
 #[derive(Debug)]
 pub struct TabState {
     pub id: TabId,
-    /// The connection this tab works on. In L2a each tab has its own.
+    pub kind: TabKind,
+    /// The connection this tab works on. Tabs of one saved connection and database share it.
     pub session: SessionId,
     pub view: ViewTab,
-    /// The one object selected in the tree. Phase 08 shows a relation's rows.
+    /// An Object tab's object. `None` on the other kinds.
     pub selected: Option<SelectedObject>,
-    /// The Query view's buffers. In memory only until Phase 18.
+    /// A Query tab's buffer (exactly one).
     pub query: QueryState,
     /// How many staged row changes the Content tab holds. Written by `editing::push_edit`;
     /// read by `AppState::can_redial` and by the quit/close questions.
@@ -56,25 +85,30 @@ pub struct Tabs {
 }
 
 impl Tabs {
-    /// One tab on `session`, active.
+    /// One Form tab on `session`, active.
     pub fn new(session: SessionId) -> Self {
         let mut tabs = Tabs {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
         };
-        tabs.add(session);
+        tabs.add(session, TabKind::Form);
         tabs
     }
 
-    /// Appends a tab on `session` and activates it.
-    pub fn add(&mut self, session: SessionId) -> TabId {
+    /// Appends a tab of `kind` on `session` and activates it.
+    pub fn add(&mut self, session: SessionId, kind: TabKind) -> TabId {
         let id = TabId(self.next_id);
         self.next_id += 1;
         self.tabs.push(TabState {
             id,
+            kind,
             session,
-            view: ViewTab::default(),
+            view: match kind {
+                TabKind::Query => ViewTab::Query,
+                TabKind::Object => ViewTab::Content,
+                _ => ViewTab::Structure,
+            },
             selected: None,
             query: QueryState::new(),
             staged_edits: 0,
@@ -84,13 +118,14 @@ impl Tabs {
         id
     }
 
-    /// Session restore: replaces the tabs by one fresh tab per session in `sessions` (the caller
-    /// passes at least one) and makes `active` the active one (clamped). Returns their ids in order.
-    pub fn reset_to(&mut self, sessions: &[SessionId], active: usize) -> Vec<TabId> {
+    /// Session restore: drops every tab; the caller adds the restored ones.
+    pub fn clear(&mut self) {
         self.tabs.clear();
-        let ids: Vec<TabId> = sessions.iter().map(|s| self.add(*s)).collect();
-        self.active = active.min(ids.len() - 1);
-        ids
+    }
+
+    /// Makes the tab at `index` (clamped) the active one.
+    pub fn set_active_index(&mut self, index: usize) {
+        self.active = index.min(self.tabs.len().saturating_sub(1));
     }
 
     /// Closes `id`. Refuses (returns `false`) when it is the last tab, and when
@@ -144,8 +179,8 @@ impl Tabs {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    /// Selects `object` on the active tab. A routine or a sequence has no rows, so choosing one
-    /// while on Content moves to Structure; Query stays where it is.
+    /// Points the active Object tab at `object` (a foreign-key jump moves it in place). A routine
+    /// or a sequence has no rows, so choosing one while on Content moves to Structure.
     pub fn select(&mut self, object: SelectedObject) {
         let tab = &mut self.tabs[self.active];
         if tab.view == ViewTab::Content && !matches!(object, SelectedObject::Relation { .. }) {
@@ -157,6 +192,18 @@ impl Tabs {
     /// Sets which pane the active tab shows.
     pub fn set_view(&mut self, view: ViewTab) {
         self.tabs[self.active].view = view;
+    }
+
+    /// The Object tab of `session` showing `object`, if one is open.
+    pub fn find_object(&self, session: SessionId, object: &SelectedObject) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| {
+                t.kind == TabKind::Object
+                    && t.session == session
+                    && t.selected.as_ref() == Some(object)
+            })
+            .map(|t| t.id)
     }
 
     pub fn len(&self) -> usize {
@@ -189,11 +236,7 @@ mod tests {
     }
 
     fn add(tabs: &mut Tabs) -> TabId {
-        tabs.add(SessionId(tabs.len() as u64 + 100))
-    }
-
-    fn sessions(n: u64) -> Vec<SessionId> {
-        (0..n).map(SessionId).collect()
+        tabs.add(SessionId(tabs.len() as u64 + 100), TabKind::Form)
     }
 
     fn ids(tabs: &Tabs) -> Vec<u64> {
@@ -223,15 +266,31 @@ mod tests {
     }
 
     #[test]
-    fn reset_to_builds_the_restored_strip() {
+    fn set_active_index_clamps() {
         let mut tabs = new_tabs();
-        let ids = tabs.reset_to(&sessions(3), 1);
-        assert_eq!(ids.len(), 3);
-        assert_eq!(tabs.len(), 3);
-        assert_eq!(tabs.active().id, ids[1]);
-        let ids = tabs.reset_to(&sessions(2), 9);
-        assert_eq!(tabs.active().id, ids[1], "an index past the end is clamped");
-        assert_eq!(tabs.reset_to(&sessions(1), 0).len(), 1);
+        let a = tabs.active().id;
+        let b = add(&mut tabs);
+        tabs.set_active_index(0);
+        assert_eq!(tabs.active().id, a);
+        tabs.set_active_index(9);
+        assert_eq!(tabs.active().id, b);
+    }
+
+    #[test]
+    fn an_object_is_found_on_its_own_session_only() {
+        let obj = SelectedObject::Sequence {
+            schema: "s".into(),
+            name: "q".into(),
+        };
+        let mut tabs = new_tabs();
+        let t = tabs.add(SessionId(7), TabKind::Object);
+        tabs.get_mut(t).unwrap().selected = Some(obj.clone());
+        assert_eq!(tabs.find_object(SessionId(7), &obj), Some(t));
+        assert_eq!(
+            tabs.find_object(SessionId(8), &obj),
+            None,
+            "the same name on another session is another object"
+        );
     }
 
     #[test]

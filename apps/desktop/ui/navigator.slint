@@ -39,7 +39,6 @@ export global NavState {
     callback row-toggled(int);
     callback row-double-clicked(int);
     callback switch-to(int);
-    callback open-in-new-tab(int);
     callback filter-edited(string);
     callback refresh();
     callback drop-relation(int);
@@ -201,12 +200,6 @@ component Row {
                     enabled: root.entry.kind == 1;
                     activated => {
                         NavState.switch-to(root.index);
-                    }
-                }
-                MenuItem {
-                    title: "Open in New Tab";
-                    activated => {
-                        NavState.open-in-new-tab(root.index);
                     }
                 }
                 if NavState.can-change-databases && root.entry.kind == 1: MenuItem {

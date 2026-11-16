@@ -1,5 +1,5 @@
-import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { IconButton } from "iconbutton.slint";
 
 export global TxUi {
     // The driver can hold a transaction open at all.
@@ -14,60 +14,41 @@ export global TxUi {
     callback rollback();
 }
 
-// In the toolbar row: the mode switch, Commit and Rollback, and a warning while work is pending.
+// In a toolbar: the mode switch, Commit and Rollback, and a warning while work is pending. The
+// state is the session's, so every tab on the connection shows the same.
 export component TransactionControl inherits HorizontalLayout {
     spacing: Theme.space-xs;
     alignment: end;
 
     // A toggle that does not own its state: Rust says whether the mode changed, because
     // `Session::set_autocommit` refuses while a transaction is open.
-    Rectangle {
-        height: 28px;
-        min-width: 112px;
-        border-radius: 6px;
-        border-width: 1px;
-        border-color: Theme.border-control;
-        background: TxUi.manual ? Theme.accent-selection.with-alpha(0.22) : (area.has-hover && TxUi.transactional ? Theme.surface-raised : transparent);
-        opacity: TxUi.transactional ? 1.0 : 0.45;
-
-        Text {
-            text: TxUi.manual ? "Manual Commit ✓" : "Manual Commit";
-            color: Theme.text-primary;
-            font-size: 12px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        area := TouchArea {
-            enabled: TxUi.transactional;
-            clicked => {
-                TxUi.set-manual(!TxUi.manual);
-            }
-            accessible-role: checkbox;
-            accessible-label: "Manual Commit";
-            accessible-checkable: true;
-            accessible-checked: TxUi.manual;
-            accessible-action-default => {
-                if TxUi.transactional {
-                    TxUi.set-manual(!TxUi.manual);
-                }
-            }
+    IconButton {
+        icon: @image-url("icons/layers.svg");
+        text: "Manual Commit";
+        enabled: TxUi.transactional;
+        checkable: true;
+        checked: TxUi.manual;
+        active: TxUi.manual;
+        tint: TxUi.manual ? Theme.accent-selection : Theme.text-secondary;
+        clicked => {
+            TxUi.set-manual(!TxUi.manual);
         }
     }
 
-    Button {
+    IconButton {
+        icon: @image-url("icons/check.svg");
         text: "Commit";
         enabled: TxUi.open;
-        accessible-label: "Commit";
+        tint: Theme.accent-execute;
         clicked => {
             TxUi.commit();
         }
     }
 
-    Button {
+    IconButton {
+        icon: @image-url("icons/rotate-ccw.svg");
         text: "Rollback";
         enabled: TxUi.open;
-        accessible-label: "Rollback";
         clicked => {
             TxUi.rollback();
         }

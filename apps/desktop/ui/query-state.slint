@@ -1,12 +1,6 @@
 // What the Query view shows and does. Rust owns the truth (`query.rs`, `state/query.rs`).
 // Split from querypane.slint so that the editor and the history panel can read it too.
 
-export struct BufferItem {
-    id: int,
-    name: string,
-    active: bool,
-}
-
 // One line of the Run Script outcome list.
 export struct OutcomeRow {
     index: int,
@@ -62,12 +56,10 @@ export struct SuggestRow {
 }
 
 export global QueryUi {
-    in property <[BufferItem]> buffers;
-    in property <bool> can-close-buffer;
-    // The buffer whose name is being edited, or -1.
-    in-out property <int> renaming-id: -1;
-    // The active buffer's text. Two-way bound to the editor: Rust writes it only when another
-    // buffer becomes active, never while somebody types.
+    // `Shop · main`: the connection the tab runs on (L2c turns it into pickers).
+    in property <string> session-label;
+    // The Query tab's text. Two-way bound to the editor: Rust writes it only when another
+    // tab becomes active, never while somebody types.
     in-out property <string> editor-text;
 
     in property <bool> running;
@@ -82,6 +74,8 @@ export global QueryUi {
     in property <bool> message-is-error;
     // The line under the grid.
     in property <string> footer;
+    // The statement whose rows the grid holds, for the footer's right side.
+    in property <string> footer-sql;
     in property <bool> footer-is-error;
 
     // A caret request: byte offsets into `editor-text`, honoured when `select-serial` changes.
@@ -146,11 +140,6 @@ export global QueryUi {
     callback run();
     callback run-script();
     callback stop();
-    callback new-buffer();
-    callback close-buffer(int);
-    callback activate-buffer(int);
-    // Returns false when the name was refused (blank), so the field stays open.
-    callback rename-commit(int, string) -> bool;
     callback outcome-selected(int);
     callback text-edited(string);
     // "1\n2\n3…" for the text: one number per line, for the editor's gutter.

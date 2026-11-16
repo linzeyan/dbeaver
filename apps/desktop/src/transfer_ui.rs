@@ -55,8 +55,8 @@ struct Task {
     kind: Kind,
     rows: u64,
     stopping: bool,
-    /// A transfer writes into another tab's connection: closing that tab must end it too.
-    target_tab: Option<TabId>,
+    /// A transfer writes into another connection: closing the last tab on it must end it too.
+    target_session: Option<crate::state::SessionId>,
     running: Option<RunningTask>,
 }
 
@@ -185,12 +185,15 @@ fn selected_table(shell: &Rc<Shell>) -> Option<(String, String)> {
     }
 }
 
+/// The other open connections a transfer can write into, each with the first of its tabs (the
+/// handle the sheet and `write_context` work by).
 fn other_connected_tabs(shell: &Rc<Shell>, this: TabId) -> Vec<(TabId, String)> {
-    shell
-        .state
-        .borrow()
+    let state = shell.state.borrow();
+    let own = state.session_id(this);
+    let mut seen = std::collections::HashSet::new();
+    state
         .tabs_with_sessions()
-        .filter(|(t, s)| t.id != this && s.conn.is_some())
+        .filter(|(t, s)| Some(t.session) != own && s.conn.is_some() && seen.insert(s.id))
         .map(|(t, s)| (t.id, s.title.clone()))
         .collect()
 }
@@ -221,7 +224,7 @@ fn register(shell: &Rc<Shell>, tab: TabId, kind: Kind) -> Option<(u64, Handle)> 
             kind,
             rows: 0,
             stopping: false,
-            target_tab: None,
+            target_session: None,
             running: Some(RunningTask::new(kind.label(), move || stop.press())),
         },
     );
@@ -896,7 +899,7 @@ fn start_transfer(shell: &Rc<Shell>, sheet: TransferSheet) {
         return;
     };
     if let Some(task) = shell.transfer.tasks.borrow_mut().get_mut(&tab) {
-        task.target_tab = Some(target_tab);
+        task.target_session = shell.state.borrow().session_id(target_tab);
     }
     let report = reporter(shell.ui.clone(), tab, serial);
     let table = sheet.table.trim().to_owned();
@@ -1274,17 +1277,20 @@ fn project_sheet(shell: &Rc<Shell>, g: &TransferUi<'_>) {
 }
 
 /// A task holds its own connections, so nothing else would end it when its tab closes: stop it.
-/// That is its own tab, or, for a transfer, the tab it writes into.
+/// That is its own tab, or, for a transfer, the connection it writes into.
 fn stop_orphans(shell: &Rc<Shell>) {
     let gone: Vec<TabId> = {
         let state = shell.state.borrow();
         let open = |id: TabId| state.tabs.iter().any(|t| t.id == id);
+        let session_open = |id: crate::state::SessionId| state.sessions.get(id).is_some();
         shell
             .transfer
             .tasks
             .borrow()
             .iter()
-            .filter(|(id, task)| !open(**id) || task.target_tab.is_some_and(|t| !open(t)))
+            .filter(|(id, task)| {
+                !open(**id) || task.target_session.is_some_and(|s| !session_open(s))
+            })
             .map(|(id, _)| *id)
             .collect()
     };

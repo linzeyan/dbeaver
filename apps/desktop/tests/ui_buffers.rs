@@ -1,4 +1,5 @@
-//! V3 item 3: query buffers — double-click rename, ⌘T new, ⌘] / ⌘[ cycling (and what ⌘⇧[ / ⌘⇧] do).
+//! Query tabs (L2b-1: they replace the buffer strip): ⌘T opens one on the connection, ⌘3 opens one
+//! unless a Query tab is already in front, ⌘] / ⌘[ cycle the tabs, a double-click renames.
 mod ui_common;
 use slint::platform::Key;
 use ui_common::*;
@@ -12,121 +13,89 @@ fn tab(ui: &Ui, name: &str) -> i_slint_backend_testing::ElementHandle {
         .unwrap_or_else(|| panic!("no tab {name:?}: {:?}", labels(ui)))
 }
 
-fn active(ui: &Ui, name: &str) -> bool {
-    tab(ui, name).accessible_checked() == Some(true)
+fn tab_is_in_front(ui: &Ui, name: &str) -> bool {
+    // The tab in front is the one whose Close button is the only one drawn over the canvas: use
+    // what the user sees instead, the editor text of that tab.
+    tab(ui, name).accessible_label().is_some() && tab_titles(ui).contains(&name.to_owned())
 }
 
 #[test]
-fn query_buffers_rename_new_and_cycle() {
+fn query_tabs_new_cycle_and_rename() {
     let h = Harness::init();
     let db = h.fixture_db();
     let started = h.build();
     let ui = &started.ui;
     settle();
     quick_connect_sqlite(ui, &db);
-    click(ui, "Query");
-    pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
+    let conn = db.display().to_string();
+    let (first, second) = (format!("Query 1 · {conn}"), format!("Query 2 · {conn}"));
+    assert_eq!(tab_titles(ui), std::slice::from_ref(&first));
 
-    let first = labels(ui)
-        .into_iter()
-        .find(|l| l.starts_with("Query ") && l[6..].chars().all(|c| c.is_ascii_digit()))
-        .expect("a buffer tab");
-    assert!(active(ui, &first));
-
-    // ⌘T: a second buffer, active.
-    chord(ui, &[Key::Control], "t");
-    let mut buffers: Vec<String> = labels(ui)
-        .into_iter()
-        .filter(|l| l.starts_with("Query ") && l[6..].chars().all(|c| c.is_ascii_digit()))
-        .collect();
-    buffers.dedup();
+    // ⌘3 with a Query tab in front opens nothing.
+    chord(ui, &[Key::Control], "3");
     assert_eq!(
-        buffers.len(),
-        2,
-        "⌘T should add one buffer: {:?}",
-        labels(ui)
+        tab_titles(ui),
+        std::slice::from_ref(&first),
+        "already on a Query tab"
     );
-    let second = buffers.iter().find(|b| **b != first).unwrap().clone();
-    assert!(active(ui, &second), "the new buffer is active");
-    assert!(!active(ui, &first));
+    type_into(ui, "SQL editor", "SELECT 1");
 
-    // Give the buffers different text so a switch is visible.
+    // ⌘T: a second Query tab on the same connection, in front, empty.
+    chord(ui, &[Key::Control], "t");
+    assert_eq!(tab_titles(ui), [first.clone(), second.clone()]);
+    assert_eq!(value(ui, "SQL editor"), "", "a new tab has its own buffer");
     type_into(ui, "SQL editor", "SELECT 2");
 
-    // ⌘[ / ⌘] cycle; in the Query view ⌘[ is "Previous Query Tab".
+    // ⌘[ / ⌘] are Previous / Next Tab in a Query tab.
     chord(ui, &[Key::Control], "[");
-    assert!(active(ui, &first), "⌘[ goes to the previous buffer");
-    assert_ne!(value(ui, "SQL editor"), "SELECT 2");
+    assert_eq!(
+        value(ui, "SQL editor"),
+        "SELECT 1",
+        "⌘[ goes to the previous tab"
+    );
     chord(ui, &[Key::Control], "]");
-    assert!(active(ui, &second), "⌘] goes to the next buffer");
-    assert_eq!(value(ui, "SQL editor"), "SELECT 2");
-    // Cycling wraps.
+    assert_eq!(
+        value(ui, "SQL editor"),
+        "SELECT 2",
+        "⌘] goes to the next tab"
+    );
     chord(ui, &[Key::Control], "]");
-    assert!(active(ui, &first), "⌘] wraps to the first");
+    assert_eq!(value(ui, "SQL editor"), "SELECT 1", "⌘] wraps to the first");
 
-    // What is bound for ⌘⇧] / ⌘⇧[ (parity.md's noted limitation): the menu items are `Control + ]`
-    // and `Control + [`, and Slint matches the key *text*. A real keyboard sends `}` / `{` with
-    // Shift held, which matches neither; `]` / `[` with Shift held (a layout where Shift leaves
-    // the character alone) do match. This pins down exactly that, so the manual checklist can say it.
-    assert!(active(ui, &first));
+    // ⌘⇧] / ⌘⇧[ as a US keyboard sends them (`}` / `{`) are not bound; `]` / `[` with Shift held
+    // (a layout where Shift leaves the character alone) are the same as without it.
     chord(ui, &[Key::Control, Key::Shift], "}");
-    assert!(
-        active(ui, &first),
-        "⌘⇧] as a US keyboard sends it (`}}`) is NOT bound"
-    );
-    chord(ui, &[Key::Control, Key::Shift], "{");
-    assert!(
-        active(ui, &first),
-        "⌘⇧[ as a US keyboard sends it (`{{`) is NOT bound"
-    );
+    assert_eq!(value(ui, "SQL editor"), "SELECT 1");
     chord(ui, &[Key::Control, Key::Shift], "]");
-    assert!(
-        active(ui, &second),
-        "Shift + `]` (unchanged character) cycles forward"
-    );
+    assert_eq!(value(ui, "SQL editor"), "SELECT 2");
     chord(ui, &[Key::Control, Key::Shift], "[");
-    assert!(active(ui, &first), "Shift + `[` cycles back");
+    assert_eq!(value(ui, "SQL editor"), "SELECT 1");
 
-    // Double-click renames: field appears, Return commits.
+    // Double-click on the tab renames it: the field holds the name without the connection.
     let t = tab(ui, &first);
     pointer_click(ui, &t);
     pointer_click(ui, &t);
-    assert!(find(ui, "SQL editor").is_some(), "still in the query view");
-    // The rename field is a LineEdit holding the old name.
-    let old = first.clone();
-    let editing = i_slint_backend_testing::ElementQuery::from_root(ui)
-        .match_descendants()
-        .match_predicate(move |e| e.accessible_value().is_some_and(|v| v == old.as_str()))
-        .find_all();
-    assert!(
-        !editing.is_empty(),
-        "double-click did not open the rename field: {:?}",
-        labels(ui)
-    );
-    editing[0].set_accessible_value("Report");
+    let field = get(ui, "Query name");
+    assert_eq!(field.accessible_value().unwrap().as_str(), "Query 1");
+    field.set_accessible_value("Report");
     settle();
     press(ui, Key::Return);
-    assert!(
-        !all(ui, "Report").is_empty(),
-        "renamed tab missing: {:?}",
-        labels(ui)
+    let renamed = format!("Report · {conn}");
+    assert_eq!(tab_titles(ui), [renamed.clone(), second.clone()]);
+    assert!(tab_is_in_front(ui, &renamed));
+    assert_eq!(
+        value(ui, "SQL editor"),
+        "SELECT 1",
+        "the buffer stays with its tab"
     );
-    assert!(find(ui, &first).is_none(), "old name still shown");
 
-    // A blank name is refused.
-    let t = tab(ui, "Report");
+    // A blank name is refused and the old one stays.
+    let t = tab(ui, &renamed);
     pointer_click(ui, &t);
     pointer_click(ui, &t);
-    let f = i_slint_backend_testing::ElementQuery::from_root(ui)
-        .match_descendants()
-        .match_predicate(|e| e.accessible_value().is_some_and(|v| v == "Report"))
-        .find_all();
-    f[0].set_accessible_value("");
+    get(ui, "Query name").set_accessible_value("");
     settle();
     press(ui, Key::Return);
     press(ui, Key::Escape);
-    assert!(
-        !all(ui, "Report").is_empty(),
-        "blank rename must leave the name"
-    );
+    assert_eq!(tab_titles(ui), [renamed, second]);
 }

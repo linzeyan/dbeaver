@@ -10,8 +10,7 @@ fn etcdctl(args: &[&str]) -> String {
 }
 
 fn run_statement(ui: &dbclient_desktop::app::AppWindow, text: &str) {
-    click(ui, "Query");
-    pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
+    show_query(ui);
     type_into(ui, "SQL editor", text);
     click(ui, "Run");
 }

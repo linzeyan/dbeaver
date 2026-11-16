@@ -976,7 +976,9 @@ fn continue_close(shell: &Rc<Shell>, tab: TabId, then: Then) {
     if staged_in(shell, tab) > 0 {
         *shell.editing.ask.borrow_mut() = Some(Ask::Staged { tab, then });
         content::push(shell);
-    } else if tx_open(shell, tab) {
+    } else if shell.state.borrow().is_last_on_session(tab) && tx_open(shell, tab) {
+        // The transaction is the session's: closing one of several tabs on it loses nothing,
+        // closing the last one ends the connection.
         *shell.editing.ask.borrow_mut() = Some(Ask::Transaction { tab, then });
         content::push(shell);
     } else {
@@ -1014,14 +1016,17 @@ pub fn quit_lines(tabs: &[(String, usize, bool)]) -> Vec<String> {
 /// window may close now.
 pub(crate) fn request_quit(shell: &Rc<Shell>) -> bool {
     let tabs: Vec<(String, usize, bool)> = {
-        let ids: Vec<(TabId, String)> = shell
-            .state
-            .borrow()
-            .tabs_with_sessions()
-            .map(|(t, s)| (t.id, s.title.clone()))
-            .collect();
+        let ids: Vec<(TabId, String, bool)> = {
+            let state = shell.state.borrow();
+            let mut seen = std::collections::HashSet::new();
+            state
+                .tabs_with_sessions()
+                // One transaction per session, however many tabs share it.
+                .map(|(t, s)| (t.id, s.title.clone(), seen.insert(s.id)))
+                .collect()
+        };
         ids.into_iter()
-            .map(|(id, title)| (title, staged_in(shell, id), tx_open(shell, id)))
+            .map(|(id, title, first)| (title, staged_in(shell, id), first && tx_open(shell, id)))
             .collect()
     };
     let lines = quit_lines(&tabs);

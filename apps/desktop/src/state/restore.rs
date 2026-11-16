@@ -1,6 +1,10 @@
-//! Session restore as plain data: what a [`Tabs`] strip becomes a [`Session`], and what a
+//! Session restore as plain data: what the tab strip becomes a [`Session`], and what a
 //! session becomes a strip again. No Slint types and no server: a restored tab is *not
-//! connected*, so everything here is a unit test.
+//! connected*, so everything here is a unit test. Object and Query tabs of one saved connection
+//! come back sharing one (unconnected) session, as they were; the first of them to be shown
+//! dials it.
+
+use std::collections::HashMap;
 
 use uuid::Uuid;
 
@@ -8,7 +12,7 @@ use super::AppState;
 use super::navigator::SelectedObject;
 use super::query::QueryState;
 use super::sessions::Notice;
-use super::tabs::{Restore, ViewTab};
+use super::tabs::{Restore, TabKind, ViewTab};
 use crate::store::connections::{SavedConnection, color_index};
 use crate::store::session::{BufferRecord, ObjectRecord, Session, TabRecord, plan_tab};
 use dbconn::RelationKind;
@@ -26,6 +30,24 @@ fn view_from(word: &str) -> ViewTab {
         "content" => ViewTab::Content,
         "query" => ViewTab::Query,
         _ => ViewTab::Structure,
+    }
+}
+
+fn tab_kind_word(kind: TabKind) -> &'static str {
+    match kind {
+        TabKind::Form => "form",
+        TabKind::Object => "object",
+        TabKind::Query => "query",
+        TabKind::Broker => "broker",
+    }
+}
+
+fn tab_kind_from(word: &str) -> TabKind {
+    match word {
+        "object" => TabKind::Object,
+        "query" => TabKind::Query,
+        "broker" => TabKind::Broker,
+        _ => TabKind::Form,
     }
 }
 
@@ -118,7 +140,7 @@ pub fn snapshot(state: &AppState, form: Option<ActiveForm>) -> Session {
             let connected = s.dial.is_some() && (s.conn.is_some() || s.broker.is_some());
             let (saved, draft) = if connected {
                 (s.saved, s.dial.as_ref().map(|d| d.settings.clone()))
-            } else if t.id == active_id && form.is_some() {
+            } else if t.kind == TabKind::Form && t.id == active_id && form.is_some() {
                 // What is on the connection page now, edits and all.
                 match form.take() {
                     Some(f) => (f.saved, Some(f.draft)),
@@ -129,29 +151,22 @@ pub fn snapshot(state: &AppState, form: Option<ActiveForm>) -> Session {
             } else {
                 (None, None)
             };
-            let selected = if connected {
-                t.selected.as_ref().map(object_record)
-            } else {
-                t.restore
-                    .as_ref()
-                    .and_then(|r| r.selected.as_ref())
-                    .map(object_record)
-            };
             TabRecord::new(
                 s.title.clone(),
+                tab_kind_word(t.kind),
                 saved,
                 draft.as_ref(),
                 view_word(t.view),
-                selected,
-                t.query
-                    .buffers
-                    .iter()
-                    .map(|b| BufferRecord {
+                t.selected.as_ref().map(object_record),
+                if t.kind == TabKind::Query {
+                    let b = t.query.active();
+                    vec![BufferRecord {
                         name: b.name.clone(),
                         text: b.text.clone(),
-                    })
-                    .collect(),
-                t.query.active,
+                    }]
+                } else {
+                    Vec::new()
+                },
             )
         })
         .collect();
@@ -166,46 +181,86 @@ pub fn rebuild(
     session: &Session,
     saved_title: impl Fn(&Uuid) -> Option<(String, usize)>,
 ) {
-    let ids = state.reset_tabs(session.tabs.len(), session.active);
-    for (id, record) in ids.into_iter().zip(&session.tabs) {
+    state.sessions.clear();
+    state.tabs.clear();
+    // One session per saved connection for the tabs that work on it; a Form tab, and a tab
+    // whose connection is not saved (or no longer is), keeps one of its own.
+    let mut shared: HashMap<Uuid, super::SessionId> = HashMap::new();
+    for record in &session.tabs {
         let plan = plan_tab(record, |u| saved_title(u).is_some());
-        let Some((t, s)) = state.tab_and_session_mut(id) else {
+        let mut kind = tab_kind_from(&record.kind);
+        let object = record.selected.as_ref().and_then(object_from);
+        if kind == TabKind::Object && object.is_none() {
+            kind = TabKind::Form;
+        }
+        let share = kind != TabKind::Form;
+        let existing = plan
+            .saved
+            .filter(|_| share)
+            .and_then(|u| shared.get(&u).copied());
+        let sid = match existing {
+            Some(sid) => sid,
+            None => {
+                let sid = state.sessions.add();
+                if let (true, Some(u)) = (share, plan.saved) {
+                    shared.insert(u, sid);
+                }
+                let s = state.sessions.get_mut(sid).expect("just added");
+                let (title, color) = match plan.saved.and_then(|u| saved_title(&u)) {
+                    Some((title, color)) => (title, color),
+                    None => (
+                        record.title.clone(),
+                        plan.draft.as_ref().map_or(0, |d| color_index(&d.color)),
+                    ),
+                };
+                s.title = title;
+                s.color = color;
+                s.saved = plan.saved;
+                s.notice = Notice::Note(plan.note.clone().unwrap_or_else(|| {
+                    if kind == TabKind::Form {
+                        "Restored from your last session. Press Connect to reopen it.".to_owned()
+                    } else {
+                        "Restored from your last session.".to_owned()
+                    }
+                }));
+                sid
+            }
+        };
+        let id = state.tabs.add(sid, kind);
+        let Some(t) = state.tabs.get_mut(id) else {
             continue;
         };
-        let (title, color) = match plan.saved.and_then(|u| saved_title(&u)) {
-            Some((title, color)) => (title, color),
-            None => (
-                record.title.clone(),
-                plan.draft.as_ref().map_or(0, |d| color_index(&d.color)),
-            ),
-        };
-        s.title = title;
-        s.color = color;
         t.view = view_from(&record.view);
-        s.saved = plan.saved;
-        t.query = QueryState::from_buffers(
-            record
-                .buffers
-                .iter()
-                .map(|b| (b.name.clone(), b.text.clone()))
-                .collect(),
-            record.active_buffer,
-        );
-        s.notice = Notice::Note(plan.note.clone().unwrap_or_else(|| {
-            "Restored from your last session. Press Connect to reopen it.".to_owned()
-        }));
+        match kind {
+            TabKind::Object => t.selected = object,
+            TabKind::Query => {
+                let b = record.buffers.first();
+                t.query = QueryState::named(
+                    b.map_or("Query 1", |b| b.name.as_str()),
+                    b.map_or("", |b| b.text.as_str()),
+                );
+                t.view = ViewTab::Query;
+                let name = t.query.active().name.clone();
+                if let Some(s) = state.sessions.get_mut(sid) {
+                    s.saw_query_name(&name);
+                }
+            }
+            _ => {}
+        }
         t.restore = Some(Restore {
             saved: plan.saved,
             draft: plan.draft,
-            selected: record.selected.as_ref().and_then(object_from),
         });
     }
+    if state.tabs.len() == 0 {
+        state.add_tab();
+    }
+    state.tabs.set_active_index(session.active);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::sessions::Dial;
 
     fn titled<'a>(known: &'a [(Uuid, &'a str)]) -> impl Fn(&Uuid) -> Option<(String, usize)> + 'a {
         move |u| {
@@ -216,65 +271,118 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_strip_survives_snapshot_and_rebuild_without_connecting() {
-        let saved = Uuid::new_v4();
-        let mut state = AppState::new();
-        {
-            let s = state.active_session_mut();
-            s.title = "Prod".into();
-            s.saved = Some(saved);
-            s.dial = Some(Dial {
-                settings: SavedConnection {
-                    id: saved,
-                    scheme: "postgres".into(),
-                    host: "db".into(),
-                    ..SavedConnection::default()
-                },
-                password: "hunter2-secret".into(),
-                ssh_secret: "ssh-secret".into(),
-            });
-            let t = state.tabs.active_mut();
-            t.view = ViewTab::Query;
-            t.query = QueryState::from_buffers(
-                vec![
-                    ("migration".into(), "select 1".into()),
-                    ("Query 2".into(), "".into()),
-                ],
-                1,
-            );
+    fn table(name: &str) -> SelectedObject {
+        SelectedObject::Relation {
+            schema: "main".into(),
+            name: name.into(),
+            kind: RelationKind::Table,
         }
-        state.add_tab();
-        let session = snapshot(&state, None);
-        // A tab with a dial but no live connection is not "connected": nothing to record but
-        // what the strip says. Give it a restore plan instead, as a restored tab would have.
-        let json = serde_json::to_string(&session).unwrap();
-        assert!(
-            !json.contains("hunter2-secret") && !json.contains("ssh-secret"),
-            "{json}"
+    }
+
+    fn record(title: &str, kind: &str, saved: Uuid, view: &str) -> TabRecord {
+        TabRecord::new(
+            title.into(),
+            kind,
+            Some(saved),
+            None,
+            view,
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// A strip of every kind on two saved connections comes back with the same kinds, keys and
+    /// buffer text, sharing sessions the way the tabs did, and nothing connected; and written
+    /// out again (a second quit before connecting) it is the same file.
+    #[test]
+    fn every_tab_kind_survives_rebuild_and_snapshot_without_connecting() {
+        let shop = Uuid::new_v4();
+        let logs = Uuid::new_v4();
+        let mut object = record("Shop", "object", shop, "structure");
+        object.selected = Some(object_record(&table("customers")));
+        let mut query1 = record("Shop", "query", shop, "query");
+        query1.buffers = vec![BufferRecord {
+            name: "Query 1".into(),
+            text: "select 1".into(),
+        }];
+        let mut query2 = record("Shop", "query", shop, "query");
+        query2.buffers = vec![BufferRecord {
+            name: "migration".into(),
+            text: String::new(),
+        }];
+        let session = Session::new(
+            1,
+            vec![
+                query1,
+                object,
+                query2,
+                record("Logs", "query", logs, "query"),
+                record("Shop", "form", shop, "structure"),
+            ],
         );
 
         let mut back = AppState::new();
-        rebuild(&mut back, &session, titled(&[(saved, "Prod renamed")]));
-        let sessions = &back.sessions;
-        let back = &back.tabs;
-        assert_eq!(back.len(), 2);
-        assert_eq!(back.iter().next().unwrap().view, ViewTab::Query);
-        assert_eq!(back.iter().next().unwrap().query.buffers.len(), 2);
-        assert_eq!(back.iter().next().unwrap().query.active, 1);
-        assert!(back.iter().all(|t| {
-            let s = sessions.get(t.session).unwrap();
-            s.conn.is_none() && s.broker.is_none() && s.dial.is_none()
-        }));
+        rebuild(
+            &mut back,
+            &session,
+            titled(&[(shop, "Shop renamed"), (logs, "Logs")]),
+        );
+        let tabs: Vec<_> = back.tabs.iter().collect();
+        let kinds: Vec<_> = tabs.iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                TabKind::Query,
+                TabKind::Object,
+                TabKind::Query,
+                TabKind::Query,
+                TabKind::Form
+            ]
+        );
+        assert_eq!(tabs[0].query.active().text, "select 1");
+        assert_eq!(tabs[2].query.active().name, "migration");
+        assert_eq!(tabs[1].selected, Some(table("customers")));
+        assert_eq!(tabs[1].view, ViewTab::Structure, "the view comes back too");
         assert!(
-            back.iter().all(|t| t.restore.is_some()),
-            "each tab remembers what to show"
+            tabs[0].session == tabs[1].session && tabs[1].session == tabs[2].session,
+            "tabs of one saved connection share a session again"
+        );
+        assert_ne!(tabs[0].session, tabs[3].session);
+        assert_ne!(
+            tabs[0].session, tabs[4].session,
+            "a form keeps its own session"
+        );
+        assert!(tabs.iter().all(|t| {
+            let s = back.sessions.get(t.session).unwrap();
+            s.conn.is_none() && s.broker.is_none() && s.dial.is_none() && t.restore.is_some()
+        }));
+        assert_eq!(back.session_of(tabs[0].id).unwrap().title, "Shop renamed");
+        assert_eq!(back.tabs.active().id, tabs[1].id, "active tab kept");
+        // A new Query tab continues the numbering ("Query 1" is taken) instead of starting over.
+        let (sid, object_tab) = (tabs[0].session, tabs[1].id);
+        let next = back.new_query_tab(sid);
+        assert_eq!(back.tabs.get(next).unwrap().query.active().name, "Query 2");
+        back.close_tab(next);
+        back.tabs.activate(object_tab);
+
+        let again = snapshot(&back, None);
+        let json = serde_json::to_string(&again).unwrap();
+        assert!(
+            !json.contains("password") && !json.contains("secret"),
+            "{json}"
         );
         assert_eq!(
-            back.active().id,
-            back.iter().nth(1).unwrap().id,
-            "active index kept"
+            again
+                .tabs
+                .iter()
+                .map(|t| t.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["query", "object", "query", "query", "form"]
         );
+        assert_eq!(again.tabs[0].buffers, session.tabs[0].buffers);
+        assert_eq!(again.tabs[1].selected, session.tabs[1].selected);
+        assert_eq!(again.tabs[1].saved, session.tabs[1].saved);
+        assert_eq!(again.active, 1);
     }
 
     #[test]
@@ -284,15 +392,15 @@ mod tests {
             0,
             vec![TabRecord::new(
                 "Old prod".into(),
+                "query",
                 Some(gone),
                 None,
-                "content",
+                "query",
                 None,
                 vec![BufferRecord {
                     name: "q".into(),
                     text: "select 2".into(),
                 }],
-                0,
             )],
         );
         let mut state = AppState::new();
@@ -303,6 +411,7 @@ mod tests {
         assert_eq!(s.title, "Old prod");
         let r = t.restore.as_ref().unwrap();
         assert!(r.saved.is_none() && r.draft.is_some(), "a draft tab");
+        assert!(!r.dialable(), "a blank draft is not dialled on its own");
         match &s.notice {
             Notice::Note(n) => assert!(n.contains("no longer exists"), "{n}"),
             other => panic!("expected a note, got {other:?}"),
@@ -315,7 +424,26 @@ mod tests {
     }
 
     #[test]
-    fn the_active_unconnected_tab_records_the_connection_page() {
+    fn an_object_tab_without_its_object_comes_back_as_a_form() {
+        let session = Session::new(
+            0,
+            vec![TabRecord::new(
+                "x".into(),
+                "object",
+                None,
+                None,
+                "content",
+                None,
+                Vec::new(),
+            )],
+        );
+        let mut state = AppState::new();
+        rebuild(&mut state, &session, titled(&[]));
+        assert_eq!(state.tabs.active().kind, TabKind::Form);
+    }
+
+    #[test]
+    fn the_active_unconnected_form_tab_records_the_connection_page() {
         let id = Uuid::new_v4();
         let mut state = AppState::new();
         let s = snapshot(

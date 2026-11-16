@@ -8,6 +8,9 @@ export component IconButton {
     in property <string> label;
     in property <bool> enabled: true;
     in property <bool> active: false;
+    // A toggle (Manual Commit): `checked` is what assistive technology reads.
+    in property <bool> checkable: false;
+    in property <bool> checked: false;
     in property <color> tint: Theme.text-secondary;
     callback clicked();
 
@@ -52,6 +55,8 @@ export component IconButton {
         accessible-role: button;
         accessible-label: root.label != "" ? root.label : root.text;
         accessible-enabled: root.enabled;
+        accessible-checkable: root.checkable;
+        accessible-checked: root.checked;
         accessible-action-default => {
             if root.enabled {
                 root.clicked();

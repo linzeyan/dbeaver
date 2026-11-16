@@ -35,10 +35,10 @@ fn transfer_postgres_to_sqlite() {
     click(ui, "Content");
     pump_until("the grid", || find(ui, "name row 1").is_some());
     wait_rows(ui, 7);
-    let pg_title = "bench@127.0.0.1/bench";
     click(ui, "New connection tab");
     quick_connect_sqlite(ui, &target);
-    click(ui, pg_title);
+    // The source is the PostgreSQL table's own tab.
+    click(ui, "v6_src");
     pump_until("the source grid", || find(ui, "name row 1").is_some());
 
     let g = ui.global::<TransferUi>();

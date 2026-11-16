@@ -10,8 +10,7 @@ fn query_run_script_error_format_history() {
     let ui = &started.ui;
     settle();
     quick_connect_sqlite(ui, &db);
-    click(ui, "Query");
-    pump_until("the SQL editor", || find(ui, "SQL editor").is_some());
+    show_query(ui);
 
     // Type a statement and run it.
     type_into(

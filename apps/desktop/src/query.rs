@@ -28,15 +28,15 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use dbengine::Connection;
 use dbengine::ops::query;
-use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::app::{AppWindow, BufferItem, ContentState, GridColumn, OutcomeRow, QueryUi, Shell};
+use crate::app::{AppWindow, ContentState, GridColumn, OutcomeRow, QueryUi, Shell};
 use crate::bridge::RunningTask;
 use crate::connect_ui::with_shell;
 use crate::content::{BATCH_ROWS, Generation, MAX_ROWS, rows_to_keep};
@@ -74,13 +74,27 @@ enum Event {
 }
 
 /// Runs `jobs` in order on the lane and stops at the first statement that does not succeed.
+///
+/// `holding` says whether this run has the lane. Tabs of one session share the connection, so
+/// a run can be queued behind another tab's statement; `driver().cancel()` interrupts whoever holds
+/// the connection, so Stop must only call it while it is this run that does (see `begin`).
 async fn execute(
     conn: Arc<Connection>,
     jobs: Vec<String>,
     stop: Arc<AtomicBool>,
+    holding: Arc<AtomicBool>,
     emit: impl Fn(Event),
 ) {
-    let _lane = conn.lane().await;
+    let lane = conn.lane().await;
+    holding.store(true, Ordering::SeqCst);
+    run_jobs(&conn, &jobs, &stop, &emit).await;
+    // Before the lane is let go: a Stop after this point must not cancel the next holder's work.
+    holding.store(false, Ordering::SeqCst);
+    drop(lane);
+    emit(Event::End);
+}
+
+async fn run_jobs(conn: &Connection, jobs: &[String], stop: &AtomicBool, emit: &impl Fn(Event)) {
     for (index, sql) in jobs.iter().enumerate() {
         // A Stop pressed while this run waited for the lane, or between two statements.
         if stop.load(Ordering::SeqCst) {
@@ -102,7 +116,7 @@ async fn execute(
                 position,
             }
         };
-        let mut stream = match query::run(&conn, sql, BATCH_ROWS).await {
+        let mut stream = match query::run(conn, sql, BATCH_ROWS).await {
             Ok(stream) => stream,
             Err(e) => {
                 emit(failed(e));
@@ -145,7 +159,6 @@ async fn execute(
             position: None,
         });
     }
-    emit(Event::End);
 }
 
 // ---- state ------------------------------------------------------------------------------------
@@ -218,7 +231,6 @@ pub struct Controller {
     installed: Cell<Option<Key>>,
     /// Whose text the editor holds.
     shown_buffer: Cell<Option<Key>>,
-    buffers: Rc<VecModel<BufferItem>>,
     outcomes: Rc<VecModel<OutcomeRow>>,
     select_serial: Cell<i32>,
     /// A run waiting for the danger dialog's answer: `script`.
@@ -279,8 +291,7 @@ fn project_columns(tr: &TabRun) {
     );
 }
 
-/// Replaces a model's rows only when they differ: rebuilding the buffer strip would close a name
-/// field that is open in it.
+/// Replaces a model's rows only when they differ: rebuilding would reset the list's scroll.
 fn sync_vec<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     let same = model.row_count() == rows.len()
         && rows
@@ -430,8 +441,9 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
     shell.editor.clear_plan(key);
     let number = tr.generation.bump();
     let stop = Arc::new(AtomicBool::new(false));
+    let holding = Arc::new(AtomicBool::new(false));
     {
-        let (stop, conn) = (stop.clone(), conn.clone());
+        let (stop, holding, conn) = (stop.clone(), holding.clone(), conn.clone());
         let mut st = tr.st.borrow_mut();
         *st = RunState {
             active: true,
@@ -442,6 +454,11 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
             explain: explain.map(|(_, product)| product),
             task: Some(RunningTask::new("Running", move || {
                 stop.store(true, Ordering::SeqCst);
+                // Queued behind another tab's statement: the flag is all it takes, and cancelling
+                // the connection would stop that other tab's statement instead.
+                if !holding.load(Ordering::SeqCst) {
+                    return;
+                }
                 let driver = conn.driver().clone();
                 dbengine::runtime().spawn(async move {
                     // A cancel that finds nothing running still succeeds.
@@ -455,7 +472,7 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
     push(shell);
 
     let ui = shell.ui.clone();
-    dbengine::runtime().spawn(execute(conn, jobs, stop, move |event| {
+    dbengine::runtime().spawn(execute(conn, jobs, stop, holding, move |event| {
         let _ = ui.upgrade_in_event_loop(move |_window| {
             with_shell(|shell| apply(shell, key, number, event))
         });
@@ -1029,6 +1046,21 @@ fn outcome_message(o: &Outcome) -> (String, bool) {
     }
 }
 
+/// `Shop · main`: the connection and database a Query tab runs on.
+fn session_label(session: &crate::state::Session) -> String {
+    let database = session.database().filter(|d| !d.is_empty()).or_else(|| {
+        session
+            .conn
+            .as_ref()
+            .filter(|c| c.scheme() == "sqlite")
+            .map(|_| "main")
+    });
+    match database {
+        Some(d) => format!("{} · {d}", session.title),
+        None => session.title.clone(),
+    }
+}
+
 /// Pushes the active tab's Query state into the window. Cheap enough to call after any change.
 pub(crate) fn push(shell: &Rc<Shell>) {
     push_query(shell);
@@ -1054,32 +1086,21 @@ fn push_query(shell: &Rc<Shell>) {
     let ctl = &shell.query;
 
     // Snapshot the state, then release it.
-    let (key, view, has_conn, items, can_close, text, live) = {
+    let (key, view, has_conn, text, live, label) = {
         let state = shell.state.borrow();
         let tab = state.tabs.active();
         let q = &tab.query;
         let mut live: HashSet<Key> = HashSet::new();
         for t in state.tabs.iter() {
-            for b in &t.query.buffers {
-                live.insert((t.id, b.id));
-            }
+            live.insert((t.id, t.query.active().id));
         }
         (
             (tab.id, q.active().id),
             tab.view,
             state.active_session().conn.is_some(),
-            q.buffers
-                .iter()
-                .enumerate()
-                .map(|(i, b)| BufferItem {
-                    id: b.id as i32,
-                    name: b.name.as_str().into(),
-                    active: i == q.active,
-                })
-                .collect::<Vec<_>>(),
-            q.can_close(),
             q.active().text.clone(),
             live,
+            session_label(state.active_session()),
         )
     };
 
@@ -1102,13 +1123,11 @@ fn push_query(shell: &Rc<Shell>) {
     }
 
     let g = ui.global::<QueryUi>();
-    sync_vec(&ctl.buffers, items);
-    g.set_can_close_buffer(can_close);
     if ctl.shown_buffer.get() != Some(key) {
         ctl.shown_buffer.set(Some(key));
         g.set_editor_text(text.as_str().into());
-        g.set_renaming_id(-1);
     }
+    g.set_session_label(label.as_str().into());
     g.set_can_run(has_conn && !text.trim().is_empty());
     crate::editor_ui::push(shell);
 
@@ -1124,6 +1143,7 @@ fn push_query(shell: &Rc<Shell>) {
         g.set_outcomes(ModelRc::from(ctl.outcomes.clone()));
         g.set_message("".into());
         g.set_footer("".into());
+        g.set_footer_sql("".into());
         return;
     };
 
@@ -1208,6 +1228,14 @@ fn push_query(shell: &Rc<Shell>) {
     g.set_message_is_error(is_error);
     g.set_footer(st.footer.as_str().into());
     g.set_footer_is_error(st.footer_is_error);
+    // The Content footer's `rows · ms · SQL`: the statement that left these rows.
+    let footer_sql = match st.held.and_then(|h| st.spans.get(h)) {
+        Some(span) if showing_rows && !st.is_script && !st.footer_is_error => {
+            crate::content::footer_sql(slice_chars(&st.snapshot, span))
+        }
+        _ => String::new(),
+    };
+    g.set_footer_sql(footer_sql.as_str().into());
     let running = st.active;
     drop(st);
 
@@ -1243,7 +1271,6 @@ pub(crate) fn column_resized(shell: &Rc<Shell>, column: i32, width: f32) -> bool
 
 pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     let g = ui.global::<QueryUi>();
-    g.set_buffers(ModelRc::from(shell.query.buffers.clone()));
     g.set_outcomes(ModelRc::from(shell.query.outcomes.clone()));
 
     g.on_run({
@@ -1271,61 +1298,6 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
         move || stop(&shell)
     });
 
-    g.on_new_buffer({
-        let shell = shell.clone();
-        move || {
-            shell.update(|s| {
-                s.tabs.active_mut().query.add();
-            })
-        }
-    });
-    ui.on_new_query_buffer({
-        let shell = shell.clone();
-        move || {
-            shell.update(|s| {
-                s.tabs.active_mut().query.add();
-            })
-        }
-    });
-    g.on_close_buffer({
-        let shell = shell.clone();
-        move |id| {
-            shell.update(|s| {
-                s.tabs.active_mut().query.close(id as u64);
-            })
-        }
-    });
-    g.on_activate_buffer({
-        let shell = shell.clone();
-        move |id| shell.update(|s| s.tabs.active_mut().query.activate(id as u64))
-    });
-    ui.on_next_query_buffer({
-        let shell = shell.clone();
-        move || shell.update(|s| s.tabs.active_mut().query.next())
-    });
-    ui.on_previous_query_buffer({
-        let shell = shell.clone();
-        move || shell.update(|s| s.tabs.active_mut().query.previous())
-    });
-    g.on_rename_commit({
-        let shell = shell.clone();
-        move |id, name| {
-            let ok = shell
-                .state
-                .borrow_mut()
-                .tabs
-                .active_mut()
-                .query
-                .rename(id as u64, name.as_str())
-                .is_ok();
-            if ok {
-                // Not now: this runs inside the name field, and the redraw replaces that field.
-                let shell = shell.clone();
-                Timer::single_shot(Duration::ZERO, move || shell.render());
-            }
-            ok
-        }
-    });
     g.on_line_numbers(|text| line_numbers(&text).into());
     g.on_text_edited({
         let shell = shell.clone();
@@ -1431,6 +1403,7 @@ mod tests {
             conn.clone(),
             jobs.iter().map(|s| s.to_string()).collect(),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
             move |e| {
                 log.lock().unwrap().push(match e {
                     Event::Begin(i) => format!("begin {i}"),
@@ -1495,6 +1468,34 @@ mod tests {
         eprintln!("{log:#?}");
     }
 
+    /// Two Query tabs on one session queue on one lane. A run that is still waiting is not the
+    /// one the connection is working for, so its Stop must not call `driver().cancel()`, which
+    /// would interrupt the other tab's statement: `holding` is what Stop looks at.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_run_does_not_hold_the_lane_until_it_gets_it() {
+        let (_dir, conn) = sqlite().await;
+        let first = conn.lane().await;
+        let holding = Arc::new(AtomicBool::new(false));
+        let run = tokio::spawn(execute(
+            conn.clone(),
+            vec!["SELECT 1".into()],
+            Arc::new(AtomicBool::new(false)),
+            holding.clone(),
+            |_| {},
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !holding.load(Ordering::SeqCst),
+            "queued behind another run: not holding"
+        );
+        drop(first);
+        run.await.unwrap();
+        assert!(
+            !holding.load(Ordering::SeqCst),
+            "let go again before the lane is released"
+        );
+    }
+
     #[tokio::test]
     async fn a_stop_before_the_run_starts_runs_nothing() {
         let (_dir, conn) = sqlite().await;
@@ -1504,6 +1505,7 @@ mod tests {
             conn,
             vec!["SELECT 1".into()],
             Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
             move |e| {
                 log.lock()
                     .unwrap()

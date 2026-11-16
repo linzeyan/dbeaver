@@ -1,113 +1,11 @@
 import { Button, LineEdit, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { GridArea } from "contentpane.slint";
-import { QueryUi, BufferItem, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
+import { QueryUi, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
 import { SqlEditor } from "editor.slint";
 import { HistoryPanel } from "history-panel.slint";
 import { IconButton } from "iconbutton.slint";
-
-component BufferTab {
-    in property <BufferItem> item;
-
-    min-width: 96px;
-    max-width: 200px;
-    horizontal-stretch: 0;
-
-    Rectangle {
-        background: root.item.active ? Theme.surface-canvas : (area.has-hover ? Theme.surface-overlay : Theme.surface-raised);
-
-        Rectangle {
-            y: parent.height - 2px;
-            height: 2px;
-            background: root.item.active ? Theme.accent-selection : transparent;
-        }
-
-        Rectangle {
-            x: parent.width - 1px;
-            width: 1px;
-            background: Theme.border-hairline;
-        }
-
-        // Underneath the name field, which therefore still gets its own clicks.
-        area := TouchArea {
-            clicked => {
-                QueryUi.activate-buffer(root.item.id);
-            }
-            double-clicked => {
-                QueryUi.renaming-id = root.item.id;
-            }
-            accessible-role: tab;
-            accessible-label: root.item.name;
-            accessible-checkable: true;
-            accessible-checked: root.item.active;
-            accessible-action-default => {
-                QueryUi.activate-buffer(root.item.id);
-            }
-        }
-
-        HorizontalLayout {
-            padding-left: Theme.space-s;
-            padding-right: Theme.space-xs;
-            spacing: Theme.space-xs;
-
-            if QueryUi.renaming-id != root.item.id: Text {
-                text: root.item.name;
-                color: root.item.active ? Theme.text-primary : Theme.text-secondary;
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-
-            // Return commits, Escape cancels. A blank name is refused and the field stays.
-            if QueryUi.renaming-id == root.item.id: LineEdit {
-                horizontal-stretch: 1;
-                font-size: 12px;
-                text: root.item.name;
-                init => {
-                    self.focus();
-                    self.select-all();
-                }
-                accepted(text) => {
-                    if QueryUi.rename-commit(root.item.id, text) {
-                        QueryUi.renaming-id = -1;
-                    }
-                }
-                key-pressed(event) => {
-                    if event.text == Key.Escape {
-                        QueryUi.renaming-id = -1;
-                        return accept;
-                    }
-                    return reject;
-                }
-            }
-
-            if QueryUi.can-close-buffer && QueryUi.renaming-id != root.item.id: close-area := TouchArea {
-                width: 18px;
-                clicked => {
-                    QueryUi.close-buffer(root.item.id);
-                }
-                accessible-role: button;
-                accessible-label: "Close " + root.item.name;
-                accessible-action-default => {
-                    QueryUi.close-buffer(root.item.id);
-                }
-
-                Rectangle {
-                    background: close-area.has-hover ? Theme.surface-overlay : transparent;
-                    border-radius: 4px;
-                    Text {
-                        text: "×";
-                        color: Theme.text-secondary;
-                        font-size: 14px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-        }
-    }
-}
+import { TransactionControl } from "transaction.slint";
 
 // One row of the Summary: # · status chip · statement (and the server's message when it failed)
 // · rows returned · rows affected · time. Clicking opens that statement's result.
@@ -431,7 +329,7 @@ component PlanView inherits Rectangle {
     }
 }
 
-// The Query view: buffer strip, toolbar, editor, outcome list, results.
+// A Query tab: toolbar, editor, outcome list, results.
 export component QueryPane {
     // Rust asks for a caret by bumping `QueryUi.select-serial`.
     private property <int> select-serial: QueryUi.select-serial;
@@ -441,53 +339,30 @@ export component QueryPane {
     }
 
     VerticalLayout {
-        // Buffer strip.
-        Rectangle {
-            height: 28px;
-            background: Theme.surface-raised;
-
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                background: Theme.border-hairline;
-            }
-
-            HorizontalLayout {
-                alignment: start;
-                for item in QueryUi.buffers: BufferTab {
-                    item: item;
-                }
-
-                add-area := TouchArea {
-                    width: 28px;
-                    clicked => {
-                        QueryUi.new-buffer();
-                    }
-                    accessible-role: button;
-                    accessible-label: "New query tab";
-                    accessible-action-default => {
-                        QueryUi.new-buffer();
-                    }
-
-                    Rectangle {
-                        background: add-area.has-hover ? Theme.surface-overlay : transparent;
-                        Text {
-                            text: "+";
-                            color: Theme.text-secondary;
-                            font-size: 16px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
-        }
-
         // Toolbar, dbx order: Run (Stop takes its slot while running), Run Script, Explain, Format,
         // then History at the right. Icons from ui/icons, labels stay the accessible names.
         HorizontalLayout {
             padding: Theme.space-s;
             spacing: Theme.space-xs;
+            // Static for now: which connection and database the tab runs on.
+            Rectangle {
+                height: 28px;
+                preferred-width: scope-label.preferred-width + 20px;
+                horizontal-stretch: 0;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: Theme.border-control;
+
+                scope-label := Text {
+                    text: QueryUi.session-label;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: text;
+                }
+            }
+
             IconButton {
                 icon: QueryUi.running ? @image-url("icons/square.svg") : @image-url("icons/play.svg");
                 tint: QueryUi.running ? Theme.semantic-danger : Theme.accent-execute;
@@ -551,6 +426,8 @@ export component QueryPane {
                     QueryUi.showing-plan = !QueryUi.showing-plan;
                 }
             }
+
+            TransactionControl { }
         }
 
         editor := SqlEditor {
@@ -605,19 +482,38 @@ export component QueryPane {
             height: 190px;
         }
 
+        // The same `rows · ms · SQL` line as under the Content grid when a statement left rows;
+        // otherwise the one-line summary (rows affected, the error).
         if QueryUi.footer != "": Rectangle {
-            height: 22px;
+            height: 26px;
             background: Theme.surface-raised;
 
-            Text {
-                x: Theme.space-m;
-                width: parent.width - 2 * Theme.space-m;
-                text: QueryUi.footer;
-                color: QueryUi.footer-is-error ? Theme.semantic-danger-text : Theme.text-secondary;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
-                accessible-role: text;
+            HorizontalLayout {
+                padding-left: Theme.space-m;
+                padding-right: Theme.space-m;
+                spacing: Theme.space-m;
+
+                Text {
+                    text: QueryUi.footer;
+                    color: QueryUi.footer-is-error ? Theme.semantic-danger-text : Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: QueryUi.footer-sql == "" ? 1 : 0;
+                    accessible-role: text;
+                }
+
+                if QueryUi.footer-sql != "": Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: QueryUi.footer-sql;
+                    color: Theme.text-data-faint;
+                    font-size: 11px;
+                    font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: text;
+                }
             }
         }
     }

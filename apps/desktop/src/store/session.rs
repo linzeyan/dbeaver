@@ -5,9 +5,10 @@
 //! connection records only its id (so edits made to the saved entry later apply), and a tab
 //! dialled by hand records the draft's fields, which never include the secret.
 //!
-//! A file with a higher `version` than this build writes — including the Swift app's own
-//! `session.json`, which is version 2 and a different shape — is ignored on load and never
-//! overwritten, so the two front ends do not destroy each other's file.
+//! A file with a higher `version` than this build writes, and the Swift app's own `session.json`
+//! (version 2, a different shape), is ignored on load and never overwritten, so the two front
+//! ends do not destroy each other's file. An older file of ours (version 1: one connection per
+//! tab, no tab kinds) is ignored too, and replaced at the next quit: no migration.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,9 @@ use uuid::Uuid;
 use super::connections::SavedConnection;
 use super::{set_aside, write_atomic};
 
-pub const VERSION: u32 = 1;
+/// 3, not 2: the Swift app's file is already version 2.
+pub const VERSION: u32 = 3;
+const SWIFT_VERSION: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BufferRecord {
@@ -41,15 +44,18 @@ pub struct ObjectRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabRecord {
     pub title: String,
+    /// `form`, `object`, `query` or `broker`.
+    pub kind: String,
     /// Set only for a tab opened from a saved connection.
     pub saved: Option<String>,
     /// Set only for a tab opened by hand: the draft's fields, never its password.
     pub draft: Option<SavedConnection>,
     /// `structure`, `content` or `query`.
     pub view: String,
+    /// An Object tab's object.
     pub selected: Option<ObjectRecord>,
+    /// A Query tab's buffer (exactly one).
     pub buffers: Vec<BufferRecord>,
-    pub active_buffer: usize,
 }
 
 impl TabRecord {
@@ -57,12 +63,12 @@ impl TabRecord {
     /// that is not a known, non-secret connection field can ride along.
     pub fn new(
         title: String,
+        kind: &str,
         saved: Option<Uuid>,
         draft: Option<&SavedConnection>,
         view: &str,
         selected: Option<ObjectRecord>,
         buffers: Vec<BufferRecord>,
-        active_buffer: usize,
     ) -> TabRecord {
         let draft = match saved {
             Some(_) => None,
@@ -73,12 +79,12 @@ impl TabRecord {
         };
         TabRecord {
             title,
+            kind: kind.to_owned(),
             saved: saved.map(|id| id.hyphenated().to_string()),
             draft,
             view: view.to_owned(),
             selected,
             buffers,
-            active_buffer,
         }
     }
 }
@@ -153,16 +159,18 @@ fn version_on_disk(path: &Path) -> Option<u64> {
         .as_u64()
 }
 
-fn is_newer(path: &Path) -> bool {
-    version_on_disk(path).is_some_and(|v| v > u64::from(VERSION))
+/// A file that is not ours to replace: from a newer build, or the Swift app's.
+fn is_foreign(path: &Path) -> bool {
+    version_on_disk(path).is_some_and(|v| v > u64::from(VERSION) || v == SWIFT_VERSION)
 }
 
-/// Reads the last session. No file, a newer one, or an empty one is `None`; an unreadable one
+/// Reads the last session. No file, a foreign or older one, or an empty one is `None`; an unreadable one
 /// is set aside (`session.json.corrupt`) and also `None`.
 pub fn load(dir: &Path) -> Option<Session> {
     let path = file_path(dir);
     let bytes = std::fs::read(&path).ok()?;
-    if is_newer(&path) {
+    // Foreign, or one of our own older shapes: ignored, and left where it is until we write.
+    if is_foreign(&path) || version_on_disk(&path).is_some_and(|v| v != u64::from(VERSION)) {
         return None;
     }
     match serde_json::from_slice::<Session>(&bytes) {
@@ -175,12 +183,12 @@ pub fn load(dir: &Path) -> Option<Session> {
     }
 }
 
-/// Writes the session, unless the file there is from a newer build: that one is left alone.
+/// Writes the session, unless the file there is foreign: that one is left alone.
 pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
     let path = file_path(dir);
-    if is_newer(&path) {
+    if is_foreign(&path) {
         return Err(io::Error::other(
-            "session.json is from a newer version and is left as it is",
+            "session.json belongs to another version or app and is left as it is",
         ));
     }
     let mut bytes = serde_json::to_vec_pretty(session).map_err(io::Error::other)?;
@@ -188,10 +196,10 @@ pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
     write_atomic(&path, &bytes)
 }
 
-/// Forgets the last session (Reopen Tabs turned off), except a file from a newer build.
+/// Forgets the last session (Reopen Tabs turned off), except a foreign file.
 pub fn clear(dir: &Path) {
     let path = file_path(dir);
-    if path.exists() && !is_newer(&path) {
+    if path.exists() && !is_foreign(&path) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -203,6 +211,7 @@ mod tests {
     fn tab(saved: Option<Uuid>, draft: Option<&SavedConnection>) -> TabRecord {
         TabRecord::new(
             "Prod".into(),
+            "query",
             saved,
             draft,
             "query",
@@ -212,17 +221,10 @@ mod tests {
                 name: "users".into(),
                 relation_kind: Some("table".into()),
             }),
-            vec![
-                BufferRecord {
-                    name: "migration".into(),
-                    text: "select 1;".into(),
-                },
-                BufferRecord {
-                    name: "Query 2".into(),
-                    text: String::new(),
-                },
-            ],
-            1,
+            vec![BufferRecord {
+                name: "migration".into(),
+                text: "select 1;".into(),
+            }],
         )
     }
 
@@ -323,6 +325,24 @@ mod tests {
         assert!(save(dir.path(), &Session::new(0, vec![tab(None, None)])).is_err());
         clear(dir.path());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    #[test]
+    fn an_older_file_of_ours_is_ignored_without_being_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Version 1 had no tab kinds: it must neither be read as this shape nor reported corrupt.
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "active": 0, "tabs": [{"title": "x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(load(dir.path()), None);
+        assert!(path.exists());
+        assert!(!path.with_file_name("session.json.corrupt").exists());
+        save(dir.path(), &Session::new(0, vec![tab(None, None)])).unwrap();
+        assert!(load(dir.path()).is_some(), "the next quit replaces it");
     }
 
     #[test]

@@ -160,6 +160,24 @@ pub enum SelectedObject {
     },
 }
 
+impl SelectedObject {
+    pub fn schema(&self) -> &str {
+        match self {
+            SelectedObject::Relation { schema, .. }
+            | SelectedObject::Routine { schema, .. }
+            | SelectedObject::Sequence { schema, .. } => schema,
+        }
+    }
+
+    /// What a tab calls it: a relation's or sequence's name, a routine's id.
+    pub fn name(&self) -> &str {
+        match self {
+            SelectedObject::Relation { name, .. } | SelectedObject::Sequence { name, .. } => name,
+            SelectedObject::Routine { id, .. } => id,
+        }
+    }
+}
+
 /// What a load was started under. A result is applied only if its ticket is still the
 /// latest for what it loads: a newer expand of the same schema, a refresh, a reset (new
 /// connection) or a closed tab all make it stale.
