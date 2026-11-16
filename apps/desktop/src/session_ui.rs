@@ -30,7 +30,7 @@ pub(crate) fn restore(shell: &Rc<Shell>) -> usize {
     };
     let page = shell.page.borrow();
     let mut state = shell.state.borrow_mut();
-    rebuild(&mut state.tabs, &last, |id| {
+    rebuild(&mut state, &last, |id| {
         page.saved_by_id(id)
             .map(|c| (c.title(), color_index(&c.color)))
     });
@@ -43,7 +43,8 @@ pub(crate) fn show_restored_form(shell: &Rc<Shell>) {
     let (id, plan) = {
         let state = shell.state.borrow();
         let t = state.tabs.active();
-        let plan = match (&t.restore, t.conn.is_some() || t.broker.is_some()) {
+        let s = state.active_session();
+        let plan = match (&t.restore, s.conn.is_some() || s.broker.is_some()) {
             (Some(r), false) => Some((r.saved, r.draft.clone())),
             _ => None,
         };
@@ -87,7 +88,7 @@ pub(crate) fn write(shell: &Rc<Shell>) {
             draft: page.draft.clone(),
         }
     };
-    let snap = snapshot(&shell.state.borrow().tabs, Some(form));
+    let snap = snapshot(&shell.state.borrow(), Some(form));
     if let Err(e) = session::save(&shell.config_dir, &snap) {
         eprintln!("dbclient: could not save the session: {e}");
     }

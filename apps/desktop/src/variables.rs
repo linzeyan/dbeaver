@@ -25,8 +25,7 @@ pub(crate) fn push_menu(shell: &Shell, ui: &AppWindow) {
     let can = shell
         .state
         .borrow()
-        .tabs
-        .active()
+        .active_session()
         .conn
         .as_ref()
         .is_some_and(|c| c.driver().capabilities().reports_variables);
@@ -77,7 +76,7 @@ fn open(shell: &Rc<Shell>) {
     if !conn.driver().capabilities().reports_variables {
         return;
     }
-    let title = shell.state.borrow().tabs.active().title.clone();
+    let title = shell.state.borrow().active_session().title.clone();
     let c = &shell.variables;
     *c.conn.borrow_mut() = Some(conn.clone());
     c.all.borrow_mut().clear();

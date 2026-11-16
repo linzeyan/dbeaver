@@ -27,13 +27,13 @@ use crate::ddl::constraints::{self, ACTIONS, ConstraintOp, ConstraintSheet};
 use crate::ddl::indexes::{IndexOp, IndexSheet};
 use crate::ddl::{KeyRows, transaction_note};
 use crate::navigator;
-use crate::state::TabId;
 use crate::state::ddl::{
     ColumnDraft, Input, KIND_NAMES, NewTableForm, Plan, RelationChange, drop_current_refusal,
     transaction_refusal,
 };
 use crate::state::navigator::{NodeKind, SelectedObject};
 use crate::state::safety;
+use crate::state::{SessionId, TabId};
 
 pub struct Controller {
     plan: RefCell<Option<Plan>>,
@@ -71,7 +71,7 @@ pub(crate) fn push(shell: &Shell, ui: &AppWindow) {
     let g = ui.global::<DdlUi>();
     {
         let state = shell.state.borrow();
-        let surface = state.tabs.active().conn.as_ref().map(|c| c.surface());
+        let surface = state.active_session().conn.as_ref().map(|c| c.surface());
         g.set_can_new_table(surface.as_ref().is_some_and(|s| s.writes_statements));
         g.set_can_new_database(
             surface
@@ -105,9 +105,7 @@ pub(crate) fn push(shell: &Shell, ui: &AppWindow) {
         let open = shell
             .state
             .borrow()
-            .tabs
-            .iter()
-            .find(|t| t.id == plan.tab)
+            .session_of(plan.tab)
             .and_then(|t| t.conn.clone())
             .is_some_and(|c| c.session().state(c.driver().as_ref()).open);
         if let Some(note) = transaction_note(open) {
@@ -309,27 +307,28 @@ fn project_constraint(shell: &Shell, ui: &AppWindow, c: &ConstraintSheet, form_e
 
 struct Context {
     tab: TabId,
+    session: SessionId,
     conn: Arc<Connection>,
 }
 
 /// The active tab's connection if it may write statements at all; otherwise the sentence why not
 /// is said above the navigator.
 fn context(shell: &Rc<Shell>) -> Option<Context> {
-    let (tab, conn, verdict) = {
+    let (tab, session, conn, verdict) = {
         let state = shell.state.borrow();
-        let t = state.tabs.active();
+        let t = state.active_session();
         let conn = t.conn.clone()?;
         let verdict = if !conn.surface().writes_statements {
             Err("this connection does not write DDL".to_string())
         } else {
             safety::guard_write(t)
         };
-        (t.id, conn, verdict)
+        (state.tabs.active().id, t.id, conn, verdict)
     };
     match verdict {
-        Ok(()) => Some(Context { tab, conn }),
+        Ok(()) => Some(Context { tab, session, conn }),
         Err(message) => {
-            navigator::say(shell, tab, capitalise(&message));
+            navigator::say(shell, session, capitalise(&message));
             None
         }
     }
@@ -362,7 +361,8 @@ pub(crate) fn default_schema(shell: &Rc<Shell>) -> String {
             | SelectedObject::Routine { schema, .. }
             | SelectedObject::Sequence { schema, .. },
         ) => schema.clone(),
-        None => t
+        None => state
+            .active_session()
             .nav
             .first_visible_schema(state.show_system)
             .unwrap_or_default()
@@ -397,7 +397,7 @@ fn open_relation(
     if !cx.conn.surface().changes_relations {
         navigator::say(
             shell,
-            cx.tab,
+            cx.session,
             "This connection does not change tables.".into(),
         );
         return;
@@ -410,7 +410,7 @@ fn open_relation(
             kind,
         });
     if selected_here && let Some(message) = crate::editing::selection_refusal(shell) {
-        navigator::say(shell, cx.tab, message);
+        navigator::say(shell, cx.session, message);
         return;
     }
     let input = Input::Relation {
@@ -437,13 +437,13 @@ fn new_database(shell: &Rc<Shell>) {
     if !cx.conn.surface().changes_databases {
         navigator::say(
             shell,
-            cx.tab,
+            cx.session,
             "This connection does not create databases.".into(),
         );
         return;
     }
     if let Some(message) = tx_refusal(shell, &cx) {
-        navigator::say(shell, cx.tab, message);
+        navigator::say(shell, cx.session, message);
         return;
     }
     open_plan(
@@ -478,12 +478,12 @@ fn drop_database(shell: &Rc<Shell>, index: i32) {
         return;
     }
     if let Some(message) = tx_refusal(shell, &cx) {
-        navigator::say(shell, cx.tab, message);
+        navigator::say(shell, cx.session, message);
         return;
     }
     let connected = {
         let state = shell.state.borrow();
-        let t = state.tabs.active();
+        let t = state.active_session();
         t.nav.current_database().map(str::to_owned).or_else(|| {
             t.dial
                 .as_ref()
@@ -492,7 +492,7 @@ fn drop_database(shell: &Rc<Shell>, index: i32) {
         })
     };
     if let Some(message) = drop_current_refusal(&name, connected.as_deref()) {
-        navigator::say(shell, cx.tab, message);
+        navigator::say(shell, cx.session, message);
         return;
     }
     open_plan(shell, cx.tab, Input::DropDatabase { name });
@@ -518,11 +518,13 @@ fn target(shell: &Rc<Shell>, tab: TabId) -> Option<Target> {
     let columns = match &data.columns {
         crate::state::structure::Loaded::Ready(all) => all.iter().map(|c| c.name.clone()).collect(),
         _ => {
-            navigator::say(
-                shell,
-                tab,
-                "The columns are still loading; try again in a moment.".into(),
-            );
+            if let Some(session) = shell.state.borrow().session_id(tab) {
+                navigator::say(
+                    shell,
+                    session,
+                    "The columns are still loading; try again in a moment.".into(),
+                );
+            }
             return None;
         }
     };
@@ -547,7 +549,7 @@ fn menu_action(shell: &Rc<Shell>, action: &str) {
     if !allowed {
         navigator::say(
             shell,
-            cx.tab,
+            cx.session,
             "This connection does not make that change.".into(),
         );
         return;
@@ -557,7 +559,7 @@ fn menu_action(shell: &Rc<Shell>, action: &str) {
     };
     // Staged row edits would be pointed at a table that has changed under them.
     if let Some(message) = crate::editing::selection_refusal(shell) {
-        navigator::say(shell, cx.tab, message);
+        navigator::say(shell, cx.session, message);
         return;
     }
     let (s, r) = (t.schema.as_str(), t.relation.as_str());
@@ -614,7 +616,7 @@ fn menu_action(shell: &Rc<Shell>, action: &str) {
                 None => {
                     navigator::say(
                         shell,
-                        cx.tab,
+                        cx.session,
                         format!("{} cannot be dropped from here.", c.name),
                     );
                     return;
@@ -662,11 +664,7 @@ fn rewrite(shell: &Rc<Shell>) {
     };
     let conn = {
         let state = shell.state.borrow();
-        state
-            .tabs
-            .iter()
-            .find(|t| t.id == tab)
-            .and_then(|t| t.conn.clone())
+        state.session_of(tab).and_then(|t| t.conn.clone())
     };
     let Some(conn) = conn else { return };
     let Some(ui) = shell.ui.upgrade() else { return };
@@ -746,7 +744,7 @@ fn apply(shell: &Rc<Shell>) {
             // Apply is the answer yes, and any edit withdraws the question.
             let question = {
                 let state = shell.state.borrow();
-                state.tabs.iter().find(|t| t.id == plan.tab).and_then(|t| {
+                state.session_of(plan.tab).and_then(|t| {
                     let danger = t
                         .conn
                         .as_ref()
@@ -769,7 +767,7 @@ fn apply(shell: &Rc<Shell>) {
     let (tab, input, sql) = started;
     let refusal = {
         let state = shell.state.borrow();
-        match state.tabs.iter().find(|t| t.id == tab) {
+        match state.session_of(tab) {
             None => Some("this tab is gone".to_string()),
             Some(t) => match safety::guard_write(t) {
                 Err(e) => Some(e),
@@ -792,9 +790,7 @@ fn apply(shell: &Rc<Shell>) {
     let conn = shell
         .state
         .borrow()
-        .tabs
-        .iter()
-        .find(|t| t.id == tab)
+        .session_of(tab)
         .and_then(|t| t.conn.clone());
     let (Some(conn), Some(ui)) = (conn, shell.ui.upgrade()) else {
         return;
@@ -853,14 +849,14 @@ fn applied(
     let mut rebrowse = false;
     {
         let mut state = shell.state.borrow_mut();
-        let Some(t) = state.tabs.get_mut(tab) else {
+        let Some((t, session)) = state.tab_and_session_mut(tab) else {
             return;
         };
         match &input {
             Input::NewTable(form) => {
                 let name = form.name.trim().to_owned();
                 if !form.schema.is_empty() {
-                    t.nav.expand_schema(&form.schema);
+                    session.nav.expand_schema(&form.schema);
                     reload_schema = Some(form.schema.clone());
                 } else {
                     reload_roots = true;
@@ -922,18 +918,19 @@ fn applied(
     if let Some(conn) = shell
         .state
         .borrow()
-        .tabs
-        .iter()
-        .find(|t| t.id == tab)
+        .session_of(tab)
         .and_then(|t| t.conn.clone())
     {
         // Completion keeps its own copy of the names; a table made or dropped changes them.
         dbengine::runtime().spawn(async move { conn.names().forget().await });
     }
-    if reload_roots {
-        navigator::load_roots(shell, tab, true);
-    } else if let Some(schema) = reload_schema {
-        navigator::load_schema(shell, tab, &schema);
+    let session = shell.state.borrow().session_id(tab);
+    if let Some(session) = session {
+        if reload_roots {
+            navigator::load_roots(shell, session, true);
+        } else if let Some(schema) = reload_schema {
+            navigator::load_schema(shell, session, &schema);
+        }
     }
     if rebrowse {
         crate::content::rebrowse(shell, tab);
@@ -959,9 +956,7 @@ fn structure_applied(shell: &Rc<Shell>, tab: TabId, schema: &str, relation: &str
     let conn = shell
         .state
         .borrow()
-        .tabs
-        .iter()
-        .find(|t| t.id == tab)
+        .session_of(tab)
         .and_then(|t| t.conn.clone());
     let Some(conn) = conn else { return };
     {

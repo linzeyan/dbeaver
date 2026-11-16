@@ -101,7 +101,7 @@ impl Shell {
     pub(crate) fn active_conn(&self) -> Option<(TabId, std::sync::Arc<dbengine::Connection>)> {
         let state = self.state.borrow();
         let t = state.tabs.active();
-        Some((t.id, t.conn.clone()?))
+        Some((t.id, state.session_of(t.id)?.conn.clone()?))
     }
 
     /// Pushes the state into the window. Called after every change.
@@ -113,23 +113,25 @@ impl Shell {
             state
                 .tabs
                 .iter()
-                .map(|t| TabItem {
-                    id: t.id.0 as i32,
-                    title: SharedString::from(t.title.as_str()),
-                    active: t.id == active,
-                    color_index: t.color as i32,
-                    status: crate::health::dot(t.link, &t.health),
-                    read_only: t.safety.read_only,
-                    production: t.safety.production,
+                .filter_map(|t| {
+                    let s = state.sessions.get(t.session)?;
+                    Some(TabItem {
+                        id: t.id.0 as i32,
+                        title: SharedString::from(s.title.as_str()),
+                        active: t.id == active,
+                        color_index: s.color as i32,
+                        status: crate::health::dot(s.link, &s.health),
+                        read_only: s.safety.read_only,
+                        production: s.safety.production,
+                    })
                 })
                 .collect::<Vec<_>>(),
         );
         ui.set_active_view(view_index(state.tabs.active().view));
-        ui.set_status_left(SharedString::from(state.tabs.active().title.as_str()));
+        let session = state.active_session();
+        ui.set_status_left(SharedString::from(session.title.as_str()));
         ui.set_can_close_tab(state.can_close_tab());
-        ui.set_show_connections(
-            state.tabs.active().conn.is_none() && state.tabs.active().broker.is_none(),
-        );
+        ui.set_show_connections(session.conn.is_none() && session.broker.is_none());
         drop(state);
         crate::session_ui::show_restored_form(self);
         crate::health::sync(self);
@@ -306,7 +308,7 @@ pub fn start_with_vault(
         let shell = shell.clone();
         move || {
             shell.update(|s| {
-                s.tabs.add();
+                s.add_tab();
             })
         }
     });

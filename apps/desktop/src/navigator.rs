@@ -4,8 +4,8 @@
 //! `state::navigator` and are unit tested there. This file only starts the loads, applies
 //! their answers on the UI thread, and projects the result into `NavState`.
 //!
-//! A result is applied only if its ticket is still the latest for what it loads, and only if
-//! its tab still exists: a newer expand, a Refresh, a database switch or a closed tab each
+//! The tree belongs to the connection, so loads are keyed by `SessionId`. A result is applied
+//! only if its ticket is still the latest for what it loads, and only if its session still exists: a newer expand, a Refresh, a database switch or a closed tab each
 //! make an older answer find nothing to apply to.
 
 use std::rc::Rc;
@@ -19,8 +19,9 @@ use slint::{ComponentHandle, SharedString};
 use crate::app::{AppWindow, NavRow, NavState, Shell};
 use crate::bridge;
 use crate::connect_ui::{self, Action, with_shell};
+use crate::state::SessionId;
 use crate::state::navigator::{Loaded, Node, NodeKind, Ticket, container_noun, load_failed};
-use crate::state::tabs::{Dial, Link, Notice, TabId};
+use crate::state::sessions::{Dial, Link, Notice};
 use crate::store::connections as store;
 use crate::store::paths;
 use dbconn::RelationKind;
@@ -65,16 +66,17 @@ fn count_text(count: usize) -> String {
 pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
     let state = shell.state.borrow();
     let tab = state.tabs.active();
+    let session = state.active_session();
     let g = ui.global::<NavState>();
     // The menu item names the level this connection calls it.
-    let noun = tab
+    let noun = session
         .conn
         .as_ref()
         .map(|c| container_noun(&c.driver().capabilities(), true))
         .unwrap_or("schemas");
     ui.set_system_label(format!("Show System {}", capitalised(noun)).into());
     ui.set_show_system(state.show_system);
-    let Some(conn) = &tab.conn else {
+    let Some(conn) = &session.conn else {
         shell.nav_nodes.borrow_mut().clear();
         shell.nav_rows.set_vec(Vec::<NavRow>::new());
         g.set_message(SharedString::new());
@@ -102,11 +104,11 @@ pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
             ),
     );
     let show = state.show_system;
-    let nodes = tab.nav.rows(
-        &tab.nav.filter,
+    let nodes = session.nav.rows(
+        &session.nav.filter,
         show,
         &caps,
-        tab.conn.as_ref().is_some_and(|c| c.dialect().is_some()),
+        session.conn.as_ref().is_some_and(|c| c.dialect().is_some()),
     );
     let rows: Vec<NavRow> = nodes
         .iter()
@@ -121,16 +123,17 @@ pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
         })
         .collect();
     g.set_message(
-        tab.nav
-            .empty_message(&tab.nav.filter, show, &caps, nodes.len())
+        session
+            .nav
+            .empty_message(&session.nav.filter, show, &caps, nodes.len())
             .unwrap_or_default()
             .into(),
     );
-    g.set_error(tab.nav.error.clone().unwrap_or_default().into());
-    g.set_count_text(count_text(tab.nav.object_count(show)).into());
-    g.set_busy(tab.nav.busy());
-    if g.get_filter().as_str() != tab.nav.filter {
-        g.set_filter(tab.nav.filter.as_str().into());
+    g.set_error(session.nav.error.clone().unwrap_or_default().into());
+    g.set_count_text(count_text(session.nav.object_count(show)).into());
+    g.set_busy(session.nav.busy());
+    if g.get_filter().as_str() != session.nav.filter {
+        g.set_filter(session.nav.filter.as_str().into());
     }
     *shell.nav_nodes.borrow_mut() = nodes;
     shell.nav_rows.set_vec(rows);
@@ -148,12 +151,12 @@ async fn fetch_roots(conn: Arc<Connection>, forget: bool) -> Result<Roots, Strin
     Ok((dbs, schemas))
 }
 
-/// Loads the database and schema lists of `tab`, then reloads whatever schemas were open.
+/// Loads the database and schema lists of `session`, then reloads whatever schemas were open.
 /// `forget` also clears the completion cache (Refresh).
-pub(crate) fn load_roots(shell: &Rc<Shell>, tab: TabId, forget: bool) {
+pub(crate) fn load_roots(shell: &Rc<Shell>, session: SessionId, forget: bool) {
     let started = {
         let mut state = shell.state.borrow_mut();
-        state.tabs.get_mut(tab).and_then(|t| {
+        state.sessions.get_mut(session).and_then(|t| {
             let conn = t.conn.clone()?;
             Some((conn, t.nav.begin_roots()))
         })
@@ -167,16 +170,21 @@ pub(crate) fn load_roots(shell: &Rc<Shell>, tab: TabId, forget: bool) {
         &ui.as_weak(),
         fetch_roots(conn, forget),
         move |_ui, result: Result<Roots, String>| {
-            with_shell(|shell| roots_arrived(shell, tab, ticket, result));
+            with_shell(|shell| roots_arrived(shell, session, ticket, result));
         },
     );
 }
 
-fn roots_arrived(shell: &Rc<Shell>, tab: TabId, ticket: Ticket, result: Result<Roots, String>) {
+fn roots_arrived(
+    shell: &Rc<Shell>,
+    session: SessionId,
+    ticket: Ticket,
+    result: Result<Roots, String>,
+) {
     let reload = {
         let mut state = shell.state.borrow_mut();
-        // A closed tab finds nothing: the answer is dropped.
-        let Some(t) = state.tabs.get_mut(tab) else {
+        // A closed tab's session is gone: the answer is dropped.
+        let Some(t) = state.sessions.get_mut(session) else {
             return;
         };
         match result {
@@ -193,7 +201,7 @@ fn roots_arrived(shell: &Rc<Shell>, tab: TabId, ticket: Ticket, result: Result<R
         }
     };
     for schema in &reload {
-        load_schema(shell, tab, schema);
+        load_schema(shell, session, schema);
     }
     shell.render();
 }
@@ -226,11 +234,11 @@ async fn fetch_children(conn: Arc<Connection>, schema: String, caps: Capabilitie
     }
 }
 
-/// Loads `schema`'s children for `tab`. A newer call for the same schema supersedes this one.
-pub(crate) fn load_schema(shell: &Rc<Shell>, tab: TabId, schema: &str) {
+/// Loads `schema`'s children for `session`. A newer call for the same schema supersedes this one.
+pub(crate) fn load_schema(shell: &Rc<Shell>, session: SessionId, schema: &str) {
     let started = {
         let mut state = shell.state.borrow_mut();
-        state.tabs.get_mut(tab).and_then(|t| {
+        state.sessions.get_mut(session).and_then(|t| {
             let conn = t.conn.clone()?;
             Some((conn, t.nav.begin_load(schema)))
         })
@@ -246,14 +254,14 @@ pub(crate) fn load_schema(shell: &Rc<Shell>, tab: TabId, schema: &str) {
         &ui.as_weak(),
         fetch_children(conn, name.clone(), caps),
         move |_ui, fetched: Fetched| {
-            with_shell(|shell| children_arrived(shell, tab, ticket, &name, caps, fetched));
+            with_shell(|shell| children_arrived(shell, session, ticket, &name, caps, fetched));
         },
     );
 }
 
 fn children_arrived(
     shell: &Rc<Shell>,
-    tab: TabId,
+    session: SessionId,
     ticket: Ticket,
     schema: &str,
     caps: Capabilities,
@@ -261,7 +269,7 @@ fn children_arrived(
 ) {
     {
         let mut state = shell.state.borrow_mut();
-        let Some(t) = state.tabs.get_mut(tab) else {
+        let Some(t) = state.sessions.get_mut(session) else {
             return;
         };
         let Fetched {
@@ -298,26 +306,29 @@ fn children_arrived(
     shell.render();
 }
 
-/// Called when a tab has just got a connection: starts it with an empty tree and loads it.
-pub(crate) fn connected(shell: &Rc<Shell>, tab: TabId) {
+/// Called when a session has just got a connection: starts it with an empty tree and loads it.
+pub(crate) fn connected(shell: &Rc<Shell>, session: SessionId) {
     let conn = {
         let mut state = shell.state.borrow_mut();
         let show = state.show_system;
-        let Some(t) = state.tabs.get_mut(tab) else {
+        let Some(s) = state.sessions.get_mut(session) else {
             return;
         };
-        t.nav.reset();
+        s.nav.reset();
+        // A connection that is new has not been asked anything yet.
+        s.health = crate::state::sessions::Health::Unknown;
+        let conn = s.conn.clone().map(|c| (c, show));
         // A restored tab gets back the object it had selected; nothing else is restored.
-        t.selected = t.restore.take().and_then(|r| r.selected);
-        // A connection that is new to its tab has not been asked anything yet.
-        t.health = crate::state::tabs::Health::Unknown;
-        t.conn.clone().map(|c| (c, show))
+        for t in state.tabs.iter_mut().filter(|t| t.session == session) {
+            t.selected = t.restore.take().and_then(|r| r.selected);
+        }
+        conn
     };
     if let Some((conn, true)) = conn {
         // The completion cache starts out hiding system schemas; this tab's is told otherwise.
         dbengine::runtime().spawn(async move { conn.names().set_include_system(true).await });
     }
-    load_roots(shell, tab, false);
+    load_roots(shell, session, false);
 }
 
 // ---- events ---------------------------------------------------------------------------------
@@ -331,15 +342,15 @@ pub(crate) fn node_at(shell: &Shell, index: i32) -> Option<Node> {
 }
 
 fn toggle_node(shell: &Rc<Shell>, node: &Node) {
-    let (tab, load) = {
+    let (session, load) = {
         let mut state = shell.state.borrow_mut();
-        let t = state.tabs.active_mut();
+        let t = state.active_session_mut();
         let opened = t.nav.toggle(&node.path);
         let load = opened && node.kind == NodeKind::Schema && !t.nav.is_loaded(&node.name);
         (t.id, load)
     };
     if load {
-        load_schema(shell, tab, &node.name);
+        load_schema(shell, session, &node.name);
     } else {
         shell.render();
     }
@@ -395,9 +406,9 @@ pub(crate) fn dial_request(dial: &Dial, database: &str) -> Result<ConnectRequest
     })
 }
 
-pub(crate) fn say(shell: &Rc<Shell>, tab: TabId, message: String) {
+pub(crate) fn say(shell: &Rc<Shell>, session: SessionId, message: String) {
     shell.update(|s| {
-        if let Some(t) = s.tabs.get_mut(tab) {
+        if let Some(t) = s.sessions.get_mut(session) {
             t.nav.error = Some(message);
         }
     });
@@ -412,13 +423,13 @@ fn switch_to(shell: &Rc<Shell>, node: &Node) {
     let database = node.name.clone();
     let prepared = {
         let state = shell.state.borrow();
-        let t = state.tabs.active();
+        let t = state.active_session();
         t.conn.clone().zip(t.dial.clone()).map(|(c, d)| {
             let caps = c.driver().capabilities();
-            (t.id, c, d, caps, t.can_redial())
+            (t.id, c, d, caps, state.can_redial(state.tabs.active().id))
         })
     };
-    let Some((tab, conn, dial, caps, can_redial)) = prepared else {
+    let Some((session, conn, dial, caps, can_redial)) = prepared else {
         return;
     };
     let Some(ui) = shell.ui.upgrade() else { return };
@@ -426,7 +437,7 @@ fn switch_to(shell: &Rc<Shell>, node: &Node) {
     if caps.switches_database {
         let number = {
             let mut state = shell.state.borrow_mut();
-            let Some(t) = state.tabs.get_mut(tab) else {
+            let Some(t) = state.sessions.get_mut(session) else {
                 return;
             };
             t.nav.begin_redial()
@@ -441,23 +452,23 @@ fn switch_to(shell: &Rc<Shell>, node: &Node) {
                     .map_err(|e| e.to_string())
             },
             move |_ui, result: Result<(), String>| {
-                with_shell(|shell| moved(shell, tab, number, &database, result))
+                with_shell(|shell| moved(shell, session, number, &database, result))
             },
         );
         return;
     }
 
     if let Err(message) = can_redial {
-        say(shell, tab, message);
+        say(shell, session, message);
         return;
     }
     let request = match dial_request(&dial, &database) {
         Ok(request) => request,
-        Err(message) => return say(shell, tab, message),
+        Err(message) => return say(shell, session, message),
     };
     let number = {
         let mut state = shell.state.borrow_mut();
-        let Some(t) = state.tabs.get_mut(tab) else {
+        let Some(t) = state.sessions.get_mut(session) else {
             return;
         };
         t.nav.error = None;
@@ -468,7 +479,7 @@ fn switch_to(shell: &Rc<Shell>, node: &Node) {
         &ui.as_weak(),
         open(request),
         move |_ui, result: Result<Arc<Connection>, String>| {
-            with_shell(|shell| redialed(shell, tab, number, dial, &database, result))
+            with_shell(|shell| redialed(shell, session, number, dial, &database, result))
         },
     );
 }
@@ -481,10 +492,16 @@ pub(crate) async fn open(request: ConnectRequest) -> Result<Arc<Connection>, Str
 }
 
 /// `use_database` answered: the session is on the new database, the tree starts over.
-fn moved(shell: &Rc<Shell>, tab: TabId, number: u64, database: &str, result: Result<(), String>) {
+fn moved(
+    shell: &Rc<Shell>,
+    session: SessionId,
+    number: u64,
+    database: &str,
+    result: Result<(), String>,
+) {
     {
         let mut state = shell.state.borrow_mut();
-        let Some(t) = state.tabs.get_mut(tab) else {
+        let Some(t) = state.sessions.get_mut(session) else {
             return;
         };
         if !t.nav.redial_is_current(number) {
@@ -497,18 +514,25 @@ fn moved(shell: &Rc<Shell>, tab: TabId, number: u64, database: &str, result: Res
                     dial.settings.database = database.to_owned();
                 }
                 t.nav.reset();
-                t.selected = None;
+                clear_selection(&mut state, session);
             }
         }
     }
     shell.render();
-    load_roots(shell, tab, true);
+    load_roots(shell, session, true);
 }
 
-/// The new connection is open: it replaces the tab's, and the old one is dropped with it.
+/// The tree starts over, so what was selected in it is no longer there.
+fn clear_selection(state: &mut crate::state::AppState, session: SessionId) {
+    for t in state.tabs.iter_mut().filter(|t| t.session == session) {
+        t.selected = None;
+    }
+}
+
+/// The new connection is open: it replaces the session's, and the old one is dropped with it.
 fn redialed(
     shell: &Rc<Shell>,
-    tab: TabId,
+    session: SessionId,
     number: u64,
     mut dial: Dial,
     database: &str,
@@ -517,7 +541,7 @@ fn redialed(
     {
         let mut state = shell.state.borrow_mut();
         let show = state.show_system;
-        let Some(t) = state.tabs.get_mut(tab) else {
+        let Some(t) = state.sessions.get_mut(session) else {
             return;
         };
         if !t.nav.redial_is_current(number) {
@@ -534,14 +558,14 @@ fn redialed(
                 dial.settings.database = database.to_owned();
                 t.dial = Some(dial);
                 t.conn = Some(conn);
-                t.health = crate::state::tabs::Health::Unknown;
+                t.health = crate::state::sessions::Health::Unknown;
                 t.nav.reset();
-                t.selected = None;
+                clear_selection(&mut state, session);
             }
         }
     }
     shell.render();
-    load_roots(shell, tab, false);
+    load_roots(shell, session, false);
 }
 
 /// "Open in New Tab": the same settings on `node`'s database, in a tab of its own.
@@ -552,7 +576,7 @@ fn open_in_new_tab(shell: &Rc<Shell>, node: &Node) {
     let database = node.name.clone();
     let source = {
         let state = shell.state.borrow();
-        let t = state.tabs.active();
+        let t = state.active_session();
         t.dial
             .clone()
             .map(|d| (d, t.title.clone(), t.color, t.safety, t.saved))
@@ -562,21 +586,23 @@ fn open_in_new_tab(shell: &Rc<Shell>, node: &Node) {
     };
     let request = match dial_request(&dial, &database) {
         Ok(request) => request,
-        Err(message) => return say(shell, shell.state.borrow().tabs.active().id, message),
+        Err(message) => return say(shell, shell.state.borrow().active_session().id, message),
     };
     let Some(ui) = shell.ui.upgrade() else { return };
-    let tab = {
+    let session = {
         let mut state = shell.state.borrow_mut();
-        let id = state.tabs.add();
-        if let Some(t) = state.tabs.get_mut(id) {
+        let id = state.add_tab();
+        if let Some(t) = state.session_of_mut(id) {
             t.busy = true;
             t.title = title;
             t.color = color;
             t.safety = safety;
             t.saved = saved;
             t.notice = Notice::Progress("Connecting…".into());
+            t.id
+        } else {
+            return;
         }
-        id
     };
     shell.render();
     let mut dial = dial;
@@ -586,10 +612,10 @@ fn open_in_new_tab(shell: &Rc<Shell>, node: &Node) {
         open(request),
         move |_ui, result: Result<Arc<Connection>, String>| {
             with_shell(|shell| match result {
-                Err(message) => connect_ui::fail(shell, tab, Action::Connect, message),
+                Err(message) => connect_ui::fail(shell, session, Action::Connect, message),
                 Ok(conn) => {
                     shell.update(|s| {
-                        if let Some(t) = s.tabs.get_mut(tab) {
+                        if let Some(t) = s.sessions.get_mut(session) {
                             t.busy = false;
                             t.conn = Some(conn);
                             t.dial = Some(dial);
@@ -597,7 +623,7 @@ fn open_in_new_tab(shell: &Rc<Shell>, node: &Node) {
                             t.notice = Notice::None;
                         }
                     });
-                    connected(shell, tab);
+                    connected(shell, session);
                 }
             })
         },
@@ -648,13 +674,13 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     });
     g.on_filter_edited({
         let shell = shell.clone();
-        move |text| shell.update(|s| s.tabs.active_mut().nav.filter = text.to_string())
+        move |text| shell.update(|s| s.active_session_mut().nav.filter = text.to_string())
     });
     g.on_refresh({
         let shell = shell.clone();
         move || {
-            let tab = shell.state.borrow().tabs.active().id;
-            load_roots(&shell, tab, true);
+            let session = shell.state.borrow().active_session().id;
+            load_roots(&shell, session, true);
         }
     });
     ui.on_toggle_show_system({

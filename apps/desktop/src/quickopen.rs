@@ -31,9 +31,9 @@ fn collect(shell: &Shell) -> Vec<Item> {
     let show_system = state.show_system;
     let front = state.tabs.active();
     let mut out = Vec::new();
-    for tab in state.tabs.iter() {
+    for (tab, session) in state.tabs_with_sessions() {
         let is_front = tab.id == front.id;
-        let scheme = tab
+        let scheme = session
             .conn
             .as_ref()
             .map(|c| c.scheme().to_owned())
@@ -42,9 +42,9 @@ fn collect(shell: &Shell) -> Vec<Item> {
         let connection = if is_front {
             String::new()
         } else {
-            tab.title.clone()
+            session.title.clone()
         };
-        for r in tab.nav.loaded_relations(show_system) {
+        for r in session.nav.loaded_relations(show_system) {
             out.push(Item {
                 kind: ItemKind::Relation,
                 tab: Some(tab.id.0),
@@ -63,16 +63,16 @@ fn collect(shell: &Shell) -> Vec<Item> {
                 kind: ItemKind::Connection,
                 tab: Some(tab.id.0),
                 schema: String::new(),
-                name: tab.title.clone(),
+                name: session.title.clone(),
                 sql: String::new(),
                 id: String::new(),
-                connection: tab.title.clone(),
+                connection: session.title.clone(),
                 scheme: scheme.clone(),
                 relation_kind: None,
             });
         }
     }
-    if let Some(conn) = &front.conn {
+    if let Some(conn) = &state.active_session().conn {
         for f in shell.favorites.borrow().for_scheme(conn.scheme()) {
             out.push(Item {
                 kind: ItemKind::Favorite,

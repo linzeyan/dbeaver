@@ -204,7 +204,7 @@ pub(crate) fn sync(shell: &Rc<Shell>) {
         (
             state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
             tab.id,
-            tab.conn.clone(),
+            state.active_session().conn.clone(),
             tab.view,
             tab.selected.clone(),
         )
@@ -325,7 +325,11 @@ pub(crate) fn push(shell: &Rc<Shell>) {
     let (tab, has_conn, selected) = {
         let state = shell.state.borrow();
         let t = state.tabs.active();
-        (t.id, t.conn.is_some(), t.selected.is_some())
+        (
+            t.id,
+            state.active_session().conn.is_some(),
+            t.selected.is_some(),
+        )
     };
     let ts = shell.structure.get(tab);
     let key = (tab, ts.as_ref().map_or(0, |t| t.revision.get()), selected);

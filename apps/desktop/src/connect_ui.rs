@@ -17,7 +17,8 @@ use uuid::Uuid;
 use crate::app::{AppWindow, ConnForm, ConnRow, ConnectionsState, KindInfo, Shell};
 use crate::bridge;
 use crate::page::{Page, RowData, Selection, Target};
-use crate::state::tabs::{Dial, Link, Notice, Safety, TabId};
+use crate::state::sessions::{Dial, Link, Notice, Safety};
+use crate::state::{SessionId, TabId};
 use crate::store::connections::{self as store, COLORS, SSL_MODES, SavedConnection};
 use crate::store::paths;
 
@@ -35,8 +36,8 @@ pub enum Dialog {
     Delete,
     /// Leaving a form with unsaved edits for this row.
     Unsaved(Target),
-    /// A password nothing could supply, before this tab's Test or Connect.
-    Password(TabId, Action),
+    /// A password nothing could supply, before this connection's Test or Connect.
+    Password(SessionId, Action),
 }
 
 thread_local! {
@@ -177,7 +178,7 @@ pub fn push_form(ui: &AppWindow, page: &Page) {
 pub fn render_page(shell: &Shell, ui: &AppWindow) {
     let page = shell.page.borrow();
     let state = shell.state.borrow();
-    let tab = state.tabs.active();
+    let tab = state.active_session();
     shell
         .rows
         .set_vec(page.rows().into_iter().map(to_row).collect::<Vec<_>>());
@@ -202,10 +203,7 @@ pub fn render_page(shell: &Shell, ui: &AppWindow) {
 
 fn set_notice(shell: &Rc<Shell>, notice: Notice) {
     shell.update(|s| {
-        let id = s.tabs.active().id;
-        if let Some(tab) = s.tabs.get_mut(id) {
-            tab.notice = notice;
-        }
+        s.active_session_mut().notice = notice;
     });
 }
 
@@ -250,10 +248,8 @@ fn show_dialog(shell: &Shell, dialog: Dialog) {
 fn go(shell: &Rc<Shell>, target: Target) {
     shell.page.borrow_mut().go(target);
     shell.update(|s| {
-        let id = s.tabs.active().id;
-        if let Some(tab) = s.tabs.get_mut(id)
-            && !tab.busy
-        {
+        let tab = s.active_session_mut();
+        if !tab.busy {
             tab.notice = Notice::None;
         }
     });
@@ -304,8 +300,8 @@ enum Outcome {
 
 /// Test or Connect for the active tab: asks for a password first when nothing has one.
 fn begin(shell: &Rc<Shell>, action: Action) {
-    let tab = shell.state.borrow().tabs.active().id;
-    if shell.state.borrow().tabs.active().busy {
+    let tab = shell.state.borrow().active_session().id;
+    if shell.state.borrow().active_session().busy {
         return;
     }
     let password = shell.page.borrow().resolve_password();
@@ -315,7 +311,7 @@ fn begin(shell: &Rc<Shell>, action: Action) {
     }
 }
 
-fn run(shell: &Rc<Shell>, tab: TabId, action: Action, password: String) {
+fn run(shell: &Rc<Shell>, tab: SessionId, action: Action, password: String) {
     let (conn, ssh_secret) = {
         let page = shell.page.borrow();
         (page.draft.clone(), page.resolve_ssh_secret())
@@ -346,7 +342,7 @@ fn run(shell: &Rc<Shell>, tab: TabId, action: Action, password: String) {
         .map(Duration::from_secs);
 
     shell.update(|s| {
-        if let Some(t) = s.tabs.get_mut(tab) {
+        if let Some(t) = s.sessions.get_mut(tab) {
             t.busy = true;
             t.notice = Notice::Progress(
                 match action {
@@ -451,9 +447,9 @@ async fn open_and_probe(request: ConnectRequest, action: Action) -> Result<Outco
     }
 }
 
-pub(crate) fn fail(shell: &Rc<Shell>, tab: TabId, action: Action, message: String) {
+pub(crate) fn fail(shell: &Rc<Shell>, tab: SessionId, action: Action, message: String) {
     shell.update(|s| {
-        if let Some(t) = s.tabs.get_mut(tab) {
+        if let Some(t) = s.sessions.get_mut(tab) {
             t.busy = false;
             t.link = Link::Failed;
             t.notice = Notice::Error(match action {
@@ -467,7 +463,7 @@ pub(crate) fn fail(shell: &Rc<Shell>, tab: TabId, action: Action, message: Strin
 #[allow(clippy::too_many_arguments)]
 fn finish(
     shell: &Rc<Shell>,
-    tab: TabId,
+    tab: SessionId,
     action: Action,
     result: Result<Outcome, String>,
     title: String,
@@ -479,7 +475,7 @@ fn finish(
     match result {
         Err(message) => fail(shell, tab, action, message),
         Ok(Outcome::Tested(info)) => shell.update(|s| {
-            if let Some(t) = s.tabs.get_mut(tab) {
+            if let Some(t) = s.sessions.get_mut(tab) {
                 t.busy = false;
                 if t.link == Link::Failed {
                     t.link = Link::Unasked;
@@ -491,7 +487,7 @@ fn finish(
             shell.update(|s| {
                 // A tab closed while connecting finds nothing here, and the connection is
                 // dropped with `connection`.
-                if let Some(t) = s.tabs.get_mut(tab) {
+                if let Some(t) = s.sessions.get_mut(tab) {
                     t.busy = false;
                     t.conn = Some(connection);
                     t.saved = saved;
@@ -507,11 +503,10 @@ fn finish(
         }
         Ok(Outcome::OpenedBroker(broker)) => {
             shell.update(|s| {
-                if let Some(t) = s.tabs.get_mut(tab) {
+                if let Some(t) = s.sessions.get_mut(tab) {
                     t.busy = false;
                     t.conn = None;
                     t.broker = Some(broker);
-                    t.restore = None;
                     t.saved = saved;
                     t.safety = safety;
                     t.title = title;
@@ -520,8 +515,22 @@ fn finish(
                     t.link = Link::Connected;
                     t.notice = Notice::None;
                 }
+                for t in s.tabs.iter_mut().filter(|t| t.session == tab) {
+                    t.restore = None;
+                }
             });
-            crate::broker_ui::connected(shell, tab);
+            // The broker pane is the tab's: each tab on the session gets its own state.
+            let tabs: Vec<TabId> = shell
+                .state
+                .borrow()
+                .tabs
+                .iter()
+                .filter(|t| t.session == tab)
+                .map(|t| t.id)
+                .collect();
+            for id in tabs {
+                crate::broker_ui::connected(shell, id);
+            }
         }
     }
 }

@@ -1,7 +1,8 @@
 //! The connection tab strip as plain data. No Slint types: the UI is a view of this.
 
-use super::navigator::{NavigatorState, SelectedObject};
+use super::navigator::SelectedObject;
 use super::query::QueryState;
+use super::sessions::SessionId;
 use crate::store::connections::SavedConnection;
 
 /// Stable identity of a tab. Never reused within a run, so a stale id from a
@@ -18,52 +19,6 @@ pub enum ViewTab {
     Query,
 }
 
-/// What a connection tab knows about its link, for the status dot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Link {
-    /// Nothing has been asked of a server yet.
-    #[default]
-    Unasked,
-    Connected,
-    /// The last Connect or Test failed.
-    Failed,
-}
-
-/// Whether the connection a tab holds still answers. Written by `health.rs`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Health {
-    /// Nothing has asked yet (just connected, or not connected).
-    #[default]
-    Unknown,
-    Up,
-    /// The last ping or statement failed; the text is the driver's own sentence.
-    Down(String),
-}
-
-/// What one ping found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PingResult {
-    Answered,
-    Failed(String),
-    /// A statement holds the lane. A busy connection is alive, so this says nothing new.
-    Skipped,
-}
-
-impl Health {
-    /// The state after `result`: a skipped tick changes nothing.
-    pub fn after(&self, result: &PingResult) -> Health {
-        match result {
-            PingResult::Answered => Health::Up,
-            PingResult::Failed(message) => Health::Down(message.clone()),
-            PingResult::Skipped => self.clone(),
-        }
-    }
-
-    pub fn is_down(&self) -> bool {
-        matches!(self, Health::Down(_))
-    }
-}
-
 /// What a restored tab still has to put back once it is shown or connected. Built from the
 /// session file; nothing here has touched a server.
 #[derive(Debug, Clone, Default)]
@@ -75,111 +30,21 @@ pub struct Restore {
     pub selected: Option<SelectedObject>,
 }
 
-/// What the connection page says under the form for this tab.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Notice {
-    #[default]
-    None,
-    Progress(String),
-    /// Neutral news that is not progress: a restored tab saying what it is.
-    Note(String),
-    Success(String),
-    Error(String),
-}
-
-/// The two flags that change what a tab lets you do. Copied from the saved connection
-/// when the tab connects, so editing the connection afterwards does not loosen an open tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Safety {
-    pub read_only: bool,
-    pub production: bool,
-}
-
-/// What it takes to open this tab's connection again on another database: the settings it
-/// was opened with and the two secrets typed or fetched for it. Held for the life of the tab
-/// and never printed ([`TabState`]'s `Debug` leaves it out).
-#[derive(Clone)]
-pub struct Dial {
-    pub settings: SavedConnection,
-    pub password: String,
-    pub ssh_secret: String,
-}
-
+#[derive(Debug)]
 pub struct TabState {
     pub id: TabId,
-    pub title: String,
+    /// The connection this tab works on. In L2a each tab has its own.
+    pub session: SessionId,
     pub view: ViewTab,
-    /// The open connection; `None` while the tab shows the connection page.
-    pub conn: Option<std::sync::Arc<dbengine::Connection>>,
-    /// The saved connection this tab was opened from, if it was saved.
-    pub saved: Option<uuid::Uuid>,
-    pub safety: Safety,
-    /// Index into the connection colours (0 = none).
-    pub color: usize,
-    pub link: Link,
-    /// A Test or Connect is in flight for this tab.
-    pub busy: bool,
-    pub notice: Notice,
-    /// How to open the connection again; `Some` exactly while `conn` is.
-    pub dial: Option<Dial>,
-    /// The sidebar tree of this connection.
-    pub nav: NavigatorState,
     /// The one object selected in the tree. Phase 08 shows a relation's rows.
     pub selected: Option<SelectedObject>,
     /// The Query view's buffers. In memory only until Phase 18.
     pub query: QueryState,
-    /// The open broker, when this tab is connected to one instead of a database. Exactly one
-    /// of `conn` and `broker` is set while connected; a broker tab shows the broker pane.
-    pub broker: Option<std::sync::Arc<dbengine::BrokerConnection>>,
     /// How many staged row changes the Content tab holds. Written by `editing::push_edit`;
-    /// read by [`TabState::can_redial`] and by the quit/close questions.
+    /// read by `AppState::can_redial` and by the quit/close questions.
     pub staged_edits: usize,
-    /// Whether the connection answers (Phase 18).
-    pub health: Health,
     /// Set on a tab rebuilt from the session file, until it has been shown and connected.
     pub restore: Option<Restore>,
-}
-
-impl TabState {
-    /// Whether this tab may drop its session for a new one on another database.
-    ///
-    /// Refuses while the tab has unsaved edits or an open transaction, because swapping the
-    /// connection would lose both.
-    pub fn can_redial(&self) -> Result<(), String> {
-        let tx_open = self
-            .conn
-            .as_ref()
-            .is_some_and(|c| c.session().state(c.driver().as_ref()).open);
-        redial_refusal(self.staged_edits, tx_open)
-    }
-}
-
-/// The sentence for a refused redial, or `Ok` when nothing would be lost.
-pub fn redial_refusal(staged_edits: usize, tx_open: bool) -> Result<(), String> {
-    let what = match (staged_edits > 0, tx_open) {
-        (false, false) => return Ok(()),
-        (true, false) => "unsaved edits",
-        (false, true) => "an open transaction",
-        (true, true) => "unsaved edits and an open transaction",
-    };
-    Err(format!(
-        "This tab has {what}, which switching connection would lose. Save or discard them, or use \"Open in New Tab\"."
-    ))
-}
-
-impl std::fmt::Debug for TabState {
-    // `Connection` has no `Debug` (it holds a live driver), so say whether there is one.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TabState")
-            .field("id", &self.id)
-            .field("title", &self.title)
-            .field("view", &self.view)
-            .field("connected", &(self.conn.is_some() || self.broker.is_some()))
-            .field("saved", &self.saved)
-            .field("safety", &self.safety)
-            .field("link", &self.link)
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug)]
@@ -190,57 +55,40 @@ pub struct Tabs {
     next_id: u64,
 }
 
-impl Default for Tabs {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Tabs {
-    /// One "New Connection" tab, active.
-    pub fn new() -> Self {
+    /// One tab on `session`, active.
+    pub fn new(session: SessionId) -> Self {
         let mut tabs = Tabs {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
         };
-        tabs.add();
+        tabs.add(session);
         tabs
     }
 
-    /// Appends a "New Connection" tab and activates it.
-    pub fn add(&mut self) -> TabId {
+    /// Appends a tab on `session` and activates it.
+    pub fn add(&mut self, session: SessionId) -> TabId {
         let id = TabId(self.next_id);
         self.next_id += 1;
         self.tabs.push(TabState {
             id,
-            title: "New Connection".to_string(),
+            session,
             view: ViewTab::default(),
-            conn: None,
-            saved: None,
-            safety: Safety::default(),
-            color: 0,
-            link: Link::Unasked,
-            busy: false,
-            notice: Notice::None,
-            dial: None,
-            nav: NavigatorState::default(),
             selected: None,
             query: QueryState::new(),
-            broker: None,
             staged_edits: 0,
-            health: Health::Unknown,
             restore: None,
         });
         self.active = self.tabs.len() - 1;
         id
     }
 
-    /// Session restore: replaces the tabs by `count` fresh ones (at least one) and makes
-    /// `active` the active one (clamped). Returns their ids in order.
-    pub fn reset_to(&mut self, count: usize, active: usize) -> Vec<TabId> {
+    /// Session restore: replaces the tabs by one fresh tab per session in `sessions` (the caller
+    /// passes at least one) and makes `active` the active one (clamped). Returns their ids in order.
+    pub fn reset_to(&mut self, sessions: &[SessionId], active: usize) -> Vec<TabId> {
         self.tabs.clear();
-        let ids: Vec<TabId> = (0..count.max(1)).map(|_| self.add()).collect();
+        let ids: Vec<TabId> = sessions.iter().map(|s| self.add(*s)).collect();
         self.active = active.min(ids.len() - 1);
         ids
     }
@@ -319,6 +167,14 @@ impl Tabs {
         self.tabs.iter()
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut TabState> {
+        self.tabs.iter_mut()
+    }
+
+    pub fn get(&self, id: TabId) -> Option<&TabState> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
     fn index_of(&self, id: TabId) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }
@@ -327,6 +183,18 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn new_tabs() -> Tabs {
+        Tabs::new(SessionId(1))
+    }
+
+    fn add(tabs: &mut Tabs) -> TabId {
+        tabs.add(SessionId(tabs.len() as u64 + 100))
+    }
+
+    fn sessions(n: u64) -> Vec<SessionId> {
+        (0..n).map(SessionId).collect()
+    }
 
     fn ids(tabs: &Tabs) -> Vec<u64> {
         tabs.iter().map(|t| t.id.0).collect()
@@ -338,7 +206,7 @@ mod tests {
             schema: "s".into(),
             id: "f".into(),
         };
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         tabs.set_view(ViewTab::Content);
         tabs.select(routine());
         assert_eq!(tabs.active().view, ViewTab::Structure);
@@ -355,43 +223,27 @@ mod tests {
     }
 
     #[test]
-    fn health_follows_the_pings_and_a_skipped_tick_changes_nothing() {
-        let h = Health::Unknown;
-        let h = h.after(&PingResult::Skipped);
-        assert_eq!(h, Health::Unknown, "a busy connection says nothing yet");
-        let h = h.after(&PingResult::Answered);
-        assert_eq!(h, Health::Up);
-        let h = h.after(&PingResult::Failed("connection reset".into()));
-        assert_eq!(h, Health::Down("connection reset".into()));
-        assert!(h.is_down());
-        let h = h.after(&PingResult::Skipped);
-        assert!(h.is_down(), "a skipped tick does not heal a down tab");
-        assert_eq!(h.after(&PingResult::Answered), Health::Up);
-    }
-
-    #[test]
     fn reset_to_builds_the_restored_strip() {
-        let mut tabs = Tabs::new();
-        let ids = tabs.reset_to(3, 1);
+        let mut tabs = new_tabs();
+        let ids = tabs.reset_to(&sessions(3), 1);
         assert_eq!(ids.len(), 3);
         assert_eq!(tabs.len(), 3);
         assert_eq!(tabs.active().id, ids[1]);
-        let ids = tabs.reset_to(2, 9);
+        let ids = tabs.reset_to(&sessions(2), 9);
         assert_eq!(tabs.active().id, ids[1], "an index past the end is clamped");
-        assert_eq!(tabs.reset_to(0, 0).len(), 1, "never zero tabs");
+        assert_eq!(tabs.reset_to(&sessions(1), 0).len(), 1);
     }
 
     #[test]
     fn starts_with_one_new_connection_tab() {
-        let tabs = Tabs::new();
+        let tabs = new_tabs();
         assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs.active().title, "New Connection");
         assert_eq!(tabs.active().view, ViewTab::Structure);
     }
 
     #[test]
     fn last_tab_refuses_to_close() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let only = tabs.active().id;
         assert!(!tabs.close(only));
         assert_eq!(tabs.len(), 1);
@@ -400,17 +252,17 @@ mod tests {
 
     #[test]
     fn closing_an_unknown_id_is_refused() {
-        let mut tabs = Tabs::new();
-        tabs.add();
+        let mut tabs = new_tabs();
+        add(&mut tabs);
         assert!(!tabs.close(TabId(999)));
         assert_eq!(tabs.len(), 2);
     }
 
     #[test]
     fn add_appends_and_activates() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let first = tabs.active().id;
-        let second = tabs.add();
+        let second = add(&mut tabs);
         assert_ne!(first, second);
         assert_eq!(tabs.active().id, second);
         assert_eq!(ids(&tabs), vec![first.0, second.0]);
@@ -418,19 +270,19 @@ mod tests {
 
     #[test]
     fn ids_are_not_reused_after_close() {
-        let mut tabs = Tabs::new();
-        let b = tabs.add();
+        let mut tabs = new_tabs();
+        let b = add(&mut tabs);
         assert!(tabs.close(b));
-        let c = tabs.add();
+        let c = add(&mut tabs);
         assert_ne!(b, c);
     }
 
     #[test]
     fn next_and_previous_wrap() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let a = tabs.active().id;
-        let b = tabs.add();
-        let c = tabs.add();
+        let b = add(&mut tabs);
+        let c = add(&mut tabs);
         assert_eq!(tabs.active().id, c);
         tabs.next();
         assert_eq!(tabs.active().id, a, "next wraps from last to first");
@@ -442,7 +294,7 @@ mod tests {
 
     #[test]
     fn next_and_previous_with_one_tab_stay_put() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let a = tabs.active().id;
         tabs.next();
         assert_eq!(tabs.active().id, a);
@@ -452,10 +304,10 @@ mod tests {
 
     #[test]
     fn closing_active_tab_activates_right_neighbour() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let a = tabs.active().id;
-        let b = tabs.add();
-        let c = tabs.add();
+        let b = add(&mut tabs);
+        let c = add(&mut tabs);
         tabs.activate(b);
         assert!(tabs.close(b));
         assert_eq!(tabs.active().id, c);
@@ -464,9 +316,9 @@ mod tests {
 
     #[test]
     fn closing_active_first_tab_activates_right_neighbour() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let a = tabs.active().id;
-        let b = tabs.add();
+        let b = add(&mut tabs);
         tabs.activate(a);
         assert!(tabs.close(a));
         assert_eq!(tabs.active().id, b);
@@ -474,10 +326,10 @@ mod tests {
 
     #[test]
     fn closing_active_last_tab_activates_left_neighbour() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let _a = tabs.active().id;
-        let b = tabs.add();
-        let c = tabs.add();
+        let b = add(&mut tabs);
+        let c = add(&mut tabs);
         assert_eq!(tabs.active().id, c);
         assert!(tabs.close(c));
         assert_eq!(tabs.active().id, b);
@@ -485,10 +337,10 @@ mod tests {
 
     #[test]
     fn closing_an_inactive_tab_keeps_the_active_one() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let a = tabs.active().id;
-        let b = tabs.add();
-        let c = tabs.add();
+        let b = add(&mut tabs);
+        let c = add(&mut tabs);
         // Active is c; close one to its left, then (after re-activating) one to its right.
         assert!(tabs.close(a));
         assert_eq!(tabs.active().id, c);
@@ -499,40 +351,21 @@ mod tests {
 
     #[test]
     fn activate_unknown_id_changes_nothing() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let a = tabs.active().id;
-        tabs.add();
+        add(&mut tabs);
         tabs.activate(TabId(999));
         assert_ne!(tabs.active().id, a);
     }
 
     #[test]
     fn view_is_per_tab() {
-        let mut tabs = Tabs::new();
+        let mut tabs = new_tabs();
         let a = tabs.active().id;
         tabs.set_view(ViewTab::Query);
-        tabs.add();
+        add(&mut tabs);
         assert_eq!(tabs.active().view, ViewTab::Structure);
         tabs.activate(a);
         assert_eq!(tabs.active().view, ViewTab::Query);
-    }
-
-    #[test]
-    fn redial_is_refused_for_staged_edits_or_an_open_transaction() {
-        assert!(redial_refusal(0, false).is_ok());
-        let m = redial_refusal(2, false).unwrap_err();
-        assert!(
-            m.contains("unsaved edits") && m.contains("Open in New Tab"),
-            "{m}"
-        );
-        assert!(
-            redial_refusal(0, true)
-                .unwrap_err()
-                .contains("open transaction")
-        );
-        let mut tabs = Tabs::new();
-        assert!(tabs.active().can_redial().is_ok());
-        tabs.active_mut().staged_edits = 1;
-        assert!(tabs.active().can_redial().is_err());
     }
 }

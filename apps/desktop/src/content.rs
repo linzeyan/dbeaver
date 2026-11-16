@@ -662,7 +662,7 @@ pub(crate) fn sync(shell: &Rc<Shell>) {
         (
             state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
             tab.id,
-            tab.conn.clone(),
+            state.active_session().conn.clone(),
             tab.view,
             desired,
             keep,
@@ -1005,7 +1005,10 @@ fn opened(shell: &Rc<Shell>, tab: TabId, number: u64, result: Open) {
                 st.error = Some(message);
                 st.stopped = true;
             }
-            crate::health::statement_failed(shell, tab);
+            let session = shell.state.borrow().session_id(tab);
+            if let Some(session) = session {
+                crate::health::statement_failed(shell, session);
+            }
             // Columns stay so that the filter bar can still be corrected.
             tc.model.reset(tc.model.schema());
             push(shell);
@@ -1162,7 +1165,10 @@ fn fetched(shell: &Rc<Shell>, tab: TabId, number: u64, page: Page) {
     crate::editing::restore_scroll(shell, tab, &tc);
     push(shell);
     if failed {
-        crate::health::statement_failed(shell, tab);
+        let session = shell.state.borrow().session_id(tab);
+        if let Some(session) = session {
+            crate::health::statement_failed(shell, session);
+        }
     } else {
         prefetch_after_page(shell, tab, &tc);
     }
@@ -1370,13 +1376,14 @@ fn push_content(shell: &Rc<Shell>) {
     let (tab, title, view, has_conn, dialect, scheme, not_a_table) = {
         let state = shell.state.borrow();
         let t = state.tabs.active();
+        let s = state.active_session();
         (
             t.id,
-            t.title.clone(),
+            s.title.clone(),
             t.view,
-            t.conn.is_some(),
-            t.conn.as_ref().and_then(|c| c.dialect()),
-            t.conn.as_ref().map(|c| c.scheme().to_string()),
+            s.conn.is_some(),
+            s.conn.as_ref().and_then(|c| c.dialect()),
+            s.conn.as_ref().map(|c| c.scheme().to_string()),
             matches!(
                 t.selected,
                 Some(SelectedObject::Routine { .. } | SelectedObject::Sequence { .. })
@@ -1584,8 +1591,7 @@ fn kind_of(
         shell
             .state
             .borrow()
-            .tabs
-            .active()
+            .active_session()
             .nav
             .relation_kind(schema, name)
     })

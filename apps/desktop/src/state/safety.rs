@@ -2,11 +2,11 @@
 
 use dbsql::Danger;
 
-use super::tabs::{Safety, TabState};
+use super::sessions::{Safety, Session};
 
 /// Every write path of this client asks this first. A read-only connection refuses all of them.
-pub fn guard_write(tab: &TabState) -> Result<(), String> {
-    guard_safety(&tab.safety)
+pub fn guard_write(session: &Session) -> Result<(), String> {
+    guard_safety(&session.safety)
 }
 
 pub fn guard_safety(safety: &Safety) -> Result<(), String> {

@@ -149,10 +149,9 @@ pub(crate) fn connected(shell: &Rc<Shell>, tab: TabId) {
 fn ask_topics(shell: &Rc<Shell>, tab: TabId) {
     let Some(conn) = shell
         .state
-        .borrow_mut()
-        .tabs
-        .get_mut(tab)
-        .and_then(|t| t.broker.clone())
+        .borrow()
+        .session_of(tab)
+        .and_then(|s| s.broker.clone())
     else {
         return;
     };
@@ -180,12 +179,11 @@ pub(crate) fn push(shell: &Shell, ui: &AppWindow) {
         let t = state.tabs.active();
         (
             t.id,
-            t.broker.clone(),
+            state.active_session().broker.clone(),
             state
-                .tabs
-                .iter()
-                .filter(|t| t.broker.is_some())
-                .map(|t| t.id)
+                .tabs_with_sessions()
+                .filter(|(_, s)| s.broker.is_some())
+                .map(|(t, _)| t.id)
                 .collect(),
         )
     };
@@ -418,7 +416,7 @@ fn with_tab<R>(shell: &Rc<Shell>, f: impl FnOnce(&mut BrokerTab) -> R) -> Option
 fn subscribe(shell: &Rc<Shell>, pattern: &str, qos: i32) {
     let pattern = pattern.trim().to_owned();
     let id = active_id(shell);
-    let Some(conn) = shell.state.borrow().tabs.active().broker.clone() else {
+    let Some(conn) = shell.state.borrow().active_session().broker.clone() else {
         return;
     };
     let caps = conn.broker().capabilities();
@@ -542,8 +540,8 @@ fn publish(shell: &Rc<Shell>, args: PublishArgs) {
     let id = active_id(shell);
     let (conn, read_only) = {
         let state = shell.state.borrow();
-        let t = state.tabs.active();
-        (t.broker.clone(), t.safety.read_only)
+        let s = state.active_session();
+        (s.broker.clone(), s.safety.read_only)
     };
     let Some(conn) = conn else { return };
     if let Err(sentence) = guard_write(read_only) {

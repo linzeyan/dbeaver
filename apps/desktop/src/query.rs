@@ -248,7 +248,11 @@ impl Controller {
 pub(crate) fn active(shell: &Rc<Shell>) -> (Key, Option<Arc<Connection>>, ViewTab) {
     let state = shell.state.borrow();
     let tab = state.tabs.active();
-    ((tab.id, tab.query.active().id), tab.conn.clone(), tab.view)
+    (
+        (tab.id, tab.query.active().id),
+        state.active_session().conn.clone(),
+        tab.view,
+    )
 }
 
 /// The rows of the active Query buffer's grid, for copy, find and the value pane.
@@ -346,7 +350,7 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
     }
 
     // A read-only connection runs nothing that writes: the same refusal the grid's edits give.
-    let safety = shell.state.borrow().tabs.active().safety;
+    let safety = shell.state.borrow().active_session().safety;
     if safety.read_only && explain.is_none() {
         let worst = statements
             .iter()
@@ -375,7 +379,7 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
     }
 
     // A production tab asks before a statement that changes what a relation is.
-    let production = shell.state.borrow().tabs.active().safety.production;
+    let production = shell.state.borrow().active_session().safety.production;
     let redis = conn.scheme() == "redis";
     if production && !confirmed && explain.is_none() && (splits || redis) {
         let worst = statements
@@ -485,12 +489,14 @@ pub(crate) fn explain(shell: &Rc<Shell>) {
     let Some(dialect) = conn.dialect() else {
         return;
     };
-    let tab = key.0;
-    if let Some(product) = shell.editor.cached_product(tab, &conn) {
+    let Some(session) = shell.state.borrow().session_id(key.0) else {
+        return;
+    };
+    if let Some(product) = shell.editor.cached_product(session, &conn) {
         explain_with(shell, dialect.explain_prefix, &product);
         return;
     }
-    // Asked once per connection, then kept on the tab.
+    // Asked once per connection, then kept on its session.
     let asked = conn.clone();
     crate::bridge::spawn(
         &shell.ui,
@@ -504,7 +510,7 @@ pub(crate) fn explain(shell: &Rc<Shell>) {
                 let product = product.unwrap_or_default();
                 shell
                     .editor
-                    .cache_product(tab, conn.clone(), product.clone());
+                    .cache_product(session, conn.clone(), product.clone());
                 explain_with(shell, dialect.explain_prefix, &product);
             })
         },
@@ -738,7 +744,10 @@ fn apply(shell: &Rc<Shell>, key: Key, number: u64, event: Event) {
     crate::editing::push(shell);
     if failed_statement {
         // One immediate ping: a statement that failed because the connection is gone says so now.
-        crate::health::statement_failed(shell, key.0);
+        let session = shell.state.borrow().session_id(key.0);
+        if let Some(session) = session {
+            crate::health::statement_failed(shell, session);
+        }
     }
     if let Some((byte, snapshot)) = caret {
         place_caret(shell, key, byte, &snapshot);
@@ -1058,7 +1067,7 @@ fn push_query(shell: &Rc<Shell>) {
         (
             (tab.id, q.active().id),
             tab.view,
-            tab.conn.is_some(),
+            state.active_session().conn.is_some(),
             q.buffers
                 .iter()
                 .enumerate()
@@ -1324,9 +1333,8 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
             let blank = text.trim().is_empty();
             let has_conn = {
                 let mut state = shell.state.borrow_mut();
-                let tab = state.tabs.active_mut();
-                tab.query.active_mut().text = text.to_string();
-                tab.conn.is_some()
+                state.tabs.active_mut().query.active_mut().text = text.to_string();
+                state.active_session().conn.is_some()
             };
             if let Some(ui) = shell.ui.upgrade() {
                 ui.global::<QueryUi>().set_can_run(has_conn && !blank);

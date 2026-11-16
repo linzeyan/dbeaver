@@ -27,7 +27,7 @@ pub(crate) struct Controller {
 }
 
 pub(crate) fn push_menu(shell: &Shell, ui: &AppWindow) {
-    let can = shell.state.borrow().tabs.active().conn.is_some();
+    let can = shell.state.borrow().active_session().conn.is_some();
     ui.global::<DiffUi>().set_can_open(can);
 }
 
@@ -82,7 +82,7 @@ fn open(shell: &Rc<Shell>) {
     let show_system = shell.state.borrow().show_system;
     let (left, right, left_pick, right_pick, left_names, right_names) = {
         let state = shell.state.borrow();
-        let active = state.tabs.active();
+        let active = state.active_session();
         let Some(conn) = active.conn.clone() else {
             return;
         };
@@ -97,7 +97,7 @@ fn open(shell: &Rc<Shell>) {
         }
         let mut right = Vec::new();
         let mut right_names = Vec::new();
-        for t in state.tabs.iter() {
+        for (_, t) in state.tabs_with_sessions() {
             let Some(c) = t.conn.clone() else { continue };
             for s in t.nav.visible_schema_names(show_system) {
                 right_names.push(format!("{} · {}", t.title, s));
@@ -109,7 +109,7 @@ fn open(shell: &Rc<Shell>) {
         }
         // Left: the schema this tab has selected. Right: the first schema that is not that same
         // one, so the first Compare is not a comparison of a schema with itself.
-        let left_pick = match &active.selected {
+        let left_pick = match &state.tabs.active().selected {
             Some(crate::state::navigator::SelectedObject::Relation { schema, .. })
             | Some(crate::state::navigator::SelectedObject::Routine { schema, .. })
             | Some(crate::state::navigator::SelectedObject::Sequence { schema, .. }) => {

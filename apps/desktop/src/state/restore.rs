@@ -4,9 +4,11 @@
 
 use uuid::Uuid;
 
+use super::AppState;
 use super::navigator::SelectedObject;
 use super::query::QueryState;
-use super::tabs::{Notice, Restore, Tabs, ViewTab};
+use super::sessions::Notice;
+use super::tabs::{Restore, ViewTab};
 use crate::store::connections::{SavedConnection, color_index};
 use crate::store::session::{BufferRecord, ObjectRecord, Session, TabRecord, plan_tab};
 use dbconn::RelationKind;
@@ -102,15 +104,20 @@ pub struct ActiveForm {
 
 /// The session as it stands. `form` describes the connection page for the active tab when it is
 /// not connected.
-pub fn snapshot(tabs: &Tabs, form: Option<ActiveForm>) -> Session {
+pub fn snapshot(state: &AppState, form: Option<ActiveForm>) -> Session {
+    let tabs = &state.tabs;
     let active_id = tabs.active().id;
     let mut form = form;
     let records: Vec<TabRecord> = tabs
         .iter()
         .map(|t| {
-            let connected = t.dial.is_some() && (t.conn.is_some() || t.broker.is_some());
+            let s = state
+                .sessions
+                .get(t.session)
+                .expect("every tab has a session");
+            let connected = s.dial.is_some() && (s.conn.is_some() || s.broker.is_some());
             let (saved, draft) = if connected {
-                (t.saved, t.dial.as_ref().map(|d| d.settings.clone()))
+                (s.saved, s.dial.as_ref().map(|d| d.settings.clone()))
             } else if t.id == active_id && form.is_some() {
                 // What is on the connection page now, edits and all.
                 match form.take() {
@@ -131,7 +138,7 @@ pub fn snapshot(tabs: &Tabs, form: Option<ActiveForm>) -> Session {
                     .map(object_record)
             };
             TabRecord::new(
-                t.title.clone(),
+                s.title.clone(),
                 saved,
                 draft.as_ref(),
                 view_word(t.view),
@@ -155,14 +162,16 @@ pub fn snapshot(tabs: &Tabs, form: Option<ActiveForm>) -> Session {
 /// Replaces the strip by the session's tabs, none of them connected. `saved_title` answers what
 /// the saved connection with an id is called now (`None` when it no longer exists).
 pub fn rebuild(
-    tabs: &mut Tabs,
+    state: &mut AppState,
     session: &Session,
     saved_title: impl Fn(&Uuid) -> Option<(String, usize)>,
 ) {
-    let ids = tabs.reset_to(session.tabs.len(), session.active);
+    let ids = state.reset_tabs(session.tabs.len(), session.active);
     for (id, record) in ids.into_iter().zip(&session.tabs) {
         let plan = plan_tab(record, |u| saved_title(u).is_some());
-        let Some(t) = tabs.get_mut(id) else { continue };
+        let Some((t, s)) = state.tab_and_session_mut(id) else {
+            continue;
+        };
         let (title, color) = match plan.saved.and_then(|u| saved_title(&u)) {
             Some((title, color)) => (title, color),
             None => (
@@ -170,10 +179,10 @@ pub fn rebuild(
                 plan.draft.as_ref().map_or(0, |d| color_index(&d.color)),
             ),
         };
-        t.title = title;
-        t.color = color;
+        s.title = title;
+        s.color = color;
         t.view = view_from(&record.view);
-        t.saved = plan.saved;
+        s.saved = plan.saved;
         t.query = QueryState::from_buffers(
             record
                 .buffers
@@ -182,7 +191,7 @@ pub fn rebuild(
                 .collect(),
             record.active_buffer,
         );
-        t.notice = Notice::Note(plan.note.clone().unwrap_or_else(|| {
+        s.notice = Notice::Note(plan.note.clone().unwrap_or_else(|| {
             "Restored from your last session. Press Connect to reopen it.".to_owned()
         }));
         t.restore = Some(Restore {
@@ -196,7 +205,7 @@ pub fn rebuild(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::tabs::Dial;
+    use crate::state::sessions::Dial;
 
     fn titled<'a>(known: &'a [(Uuid, &'a str)]) -> impl Fn(&Uuid) -> Option<(String, usize)> + 'a {
         move |u| {
@@ -210,12 +219,12 @@ mod tests {
     #[test]
     fn a_strip_survives_snapshot_and_rebuild_without_connecting() {
         let saved = Uuid::new_v4();
-        let mut tabs = Tabs::new();
+        let mut state = AppState::new();
         {
-            let t = tabs.active_mut();
-            t.title = "Prod".into();
-            t.saved = Some(saved);
-            t.dial = Some(Dial {
+            let s = state.active_session_mut();
+            s.title = "Prod".into();
+            s.saved = Some(saved);
+            s.dial = Some(Dial {
                 settings: SavedConnection {
                     id: saved,
                     scheme: "postgres".into(),
@@ -225,6 +234,7 @@ mod tests {
                 password: "hunter2-secret".into(),
                 ssh_secret: "ssh-secret".into(),
             });
+            let t = state.tabs.active_mut();
             t.view = ViewTab::Query;
             t.query = QueryState::from_buffers(
                 vec![
@@ -234,8 +244,8 @@ mod tests {
                 1,
             );
         }
-        tabs.add();
-        let session = snapshot(&tabs, None);
+        state.add_tab();
+        let session = snapshot(&state, None);
         // A tab with a dial but no live connection is not "connected": nothing to record but
         // what the strip says. Give it a restore plan instead, as a restored tab would have.
         let json = serde_json::to_string(&session).unwrap();
@@ -244,16 +254,18 @@ mod tests {
             "{json}"
         );
 
-        let mut back = Tabs::new();
+        let mut back = AppState::new();
         rebuild(&mut back, &session, titled(&[(saved, "Prod renamed")]));
+        let sessions = &back.sessions;
+        let back = &back.tabs;
         assert_eq!(back.len(), 2);
         assert_eq!(back.iter().next().unwrap().view, ViewTab::Query);
         assert_eq!(back.iter().next().unwrap().query.buffers.len(), 2);
         assert_eq!(back.iter().next().unwrap().query.active, 1);
-        assert!(
-            back.iter()
-                .all(|t| t.conn.is_none() && t.broker.is_none() && t.dial.is_none())
-        );
+        assert!(back.iter().all(|t| {
+            let s = sessions.get(t.session).unwrap();
+            s.conn.is_none() && s.broker.is_none() && s.dial.is_none()
+        }));
         assert!(
             back.iter().all(|t| t.restore.is_some()),
             "each tab remembers what to show"
@@ -283,14 +295,15 @@ mod tests {
                 0,
             )],
         );
-        let mut tabs = Tabs::new();
-        rebuild(&mut tabs, &session, titled(&[]));
-        let t = tabs.active();
-        assert_eq!(t.saved, None);
-        assert_eq!(t.title, "Old prod");
+        let mut state = AppState::new();
+        rebuild(&mut state, &session, titled(&[]));
+        let t = state.tabs.active();
+        let s = state.active_session();
+        assert_eq!(s.saved, None);
+        assert_eq!(s.title, "Old prod");
         let r = t.restore.as_ref().unwrap();
         assert!(r.saved.is_none() && r.draft.is_some(), "a draft tab");
-        match &t.notice {
+        match &s.notice {
             Notice::Note(n) => assert!(n.contains("no longer exists"), "{n}"),
             other => panic!("expected a note, got {other:?}"),
         }
@@ -304,9 +317,9 @@ mod tests {
     #[test]
     fn the_active_unconnected_tab_records_the_connection_page() {
         let id = Uuid::new_v4();
-        let mut tabs = Tabs::new();
+        let mut state = AppState::new();
         let s = snapshot(
-            &tabs,
+            &state,
             Some(ActiveForm {
                 saved: Some(id),
                 draft: SavedConnection::default(),
@@ -320,9 +333,9 @@ mod tests {
             s.tabs[0].draft.is_none(),
             "a saved row is recorded by id only"
         );
-        tabs.add();
+        state.add_tab();
         let s = snapshot(
-            &tabs,
+            &state,
             Some(ActiveForm {
                 saved: None,
                 draft: SavedConnection {

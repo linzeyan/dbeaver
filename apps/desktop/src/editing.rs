@@ -119,7 +119,7 @@ pub(crate) fn say(shell: &Rc<Shell>, message: impl Into<String>, error: bool) {
 fn context(shell: &Rc<Shell>, tab: TabId) -> Option<(Arc<Connection>, Rc<TabContent>)> {
     let conn = {
         let state = shell.state.borrow();
-        state.tabs.iter().find(|t| t.id == tab)?.conn.clone()?
+        state.session_of(tab)?.conn.clone()?
     };
     Some((conn, shell.content.get(tab)?))
 }
@@ -132,11 +132,11 @@ fn is_table(kind: RelationKind) -> bool {
 pub(crate) fn edit_refusal(shell: &Rc<Shell>, tab: TabId) -> Result<(), String> {
     let (conn, selected, view) = {
         let state = shell.state.borrow();
-        let Some(t) = state.tabs.iter().find(|t| t.id == tab) else {
+        let (Some(t), Some(session)) = (state.tabs.get(tab), state.session_of(tab)) else {
             return Err("this tab is gone".into());
         };
-        safety::guard_write(t)?;
-        (t.conn.clone(), t.selected.clone(), t.view)
+        safety::guard_write(session)?;
+        (session.conn.clone(), t.selected.clone(), t.view)
     };
     if view != ViewTab::Content {
         return Err(
@@ -730,7 +730,7 @@ fn save_now(shell: &Rc<Shell>, tab: TabId, then: Option<Then>) {
 
 fn safety_check(shell: &Rc<Shell>, tab: TabId) -> Result<(), String> {
     let state = shell.state.borrow();
-    match state.tabs.iter().find(|t| t.id == tab) {
+    match state.session_of(tab) {
         Some(t) => safety::guard_write(t),
         None => Err("this tab is gone".into()),
     }
@@ -756,9 +756,7 @@ fn generated_for_save(
     let production = shell
         .state
         .borrow()
-        .tabs
-        .iter()
-        .find(|t| t.id == tab)
+        .session_of(tab)
         .map(|t| t.safety)
         .unwrap_or_default();
     let danger = danger_of(&conn, &statements);
@@ -857,7 +855,10 @@ fn saved(shell: &Rc<Shell>, tab: TabId, then: Option<Then>, total: usize, ran: R
                 format!("{ran_note}stopped at: {statement} — {message} ({kept})"),
                 true,
             );
-            crate::health::statement_failed(shell, tab);
+            let session = shell.state.borrow().session_id(tab);
+            if let Some(session) = session {
+                crate::health::statement_failed(shell, session);
+            }
             if done > 0 {
                 rebrowse_keeping_place(shell, tab);
             }
@@ -897,7 +898,7 @@ fn preview(shell: &Rc<Shell>) {
 // ---- transactions -----------------------------------------------------------------------------
 
 fn set_manual(shell: &Rc<Shell>, manual: bool) {
-    let conn = shell.state.borrow().tabs.active().conn.clone();
+    let conn = shell.state.borrow().active_session().conn.clone();
     let Some(conn) = conn else { return };
     match conn
         .session()
@@ -922,11 +923,7 @@ async fn end_transaction(conn: Arc<Connection>, commit: bool) -> Result<(), Stri
 fn end_tx(shell: &Rc<Shell>, tab: TabId, commit: bool, then: Option<Then>) {
     let conn = {
         let state = shell.state.borrow();
-        state
-            .tabs
-            .iter()
-            .find(|t| t.id == tab)
-            .and_then(|t| t.conn.clone())
+        state.session_of(tab).and_then(|t| t.conn.clone())
     };
     let Some(conn) = conn else { return };
     bridge::spawn(
@@ -954,9 +951,7 @@ fn end_tx(shell: &Rc<Shell>, tab: TabId, commit: bool, then: Option<Then>) {
 fn tx_open(shell: &Rc<Shell>, tab: TabId) -> bool {
     let state = shell.state.borrow();
     state
-        .tabs
-        .iter()
-        .find(|t| t.id == tab)
+        .session_of(tab)
         .and_then(|t| t.conn.as_ref())
         .is_some_and(|c| c.session().state(c.driver().as_ref()).open)
 }
@@ -987,7 +982,7 @@ fn continue_close(shell: &Rc<Shell>, tab: TabId, then: Then) {
     } else {
         match then {
             Then::CloseTab => shell.update(|s| {
-                s.tabs.close(tab);
+                s.close_tab(tab);
             }),
         }
     }
@@ -1022,9 +1017,8 @@ pub(crate) fn request_quit(shell: &Rc<Shell>) -> bool {
         let ids: Vec<(TabId, String)> = shell
             .state
             .borrow()
-            .tabs
-            .iter()
-            .map(|t| (t.id, t.title.clone()))
+            .tabs_with_sessions()
+            .map(|(t, s)| (t.id, s.title.clone()))
             .collect();
         ids.into_iter()
             .map(|(id, title)| (title, staged_in(shell, id), tx_open(shell, id)))
@@ -1104,8 +1098,7 @@ pub(crate) fn push(shell: &Rc<Shell>) {
     let tx = {
         let state = shell.state.borrow();
         state
-            .tabs
-            .active()
+            .active_session()
             .conn
             .as_ref()
             .map(|c| c.session().state(c.driver().as_ref()))
@@ -1172,9 +1165,7 @@ fn describe(shell: &Rc<Shell>, ask: &Ask) -> (String, String, String, Option<Str
         shell
             .state
             .borrow()
-            .tabs
-            .iter()
-            .find(|t| t.id == tab)
+            .session_of(tab)
             .map(|t| t.title.clone())
             .unwrap_or_default()
     };
@@ -1182,7 +1173,7 @@ fn describe(shell: &Rc<Shell>, ask: &Ask) -> (String, String, String, Option<Str
         Ask::ProductionSave { tab, statements, .. } => {
             let (production, conn) = {
                 let state = shell.state.borrow();
-                let t = state.tabs.iter().find(|t| t.id == *tab);
+                let t = state.session_of(*tab);
                 (
                     t.map(|t| t.safety).unwrap_or_default(),
                     t.and_then(|t| t.conn.clone()),

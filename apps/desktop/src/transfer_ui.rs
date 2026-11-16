@@ -151,7 +151,7 @@ fn source(shell: &Rc<Shell>) -> Option<Source> {
     let (tab, conn, view) = {
         let state = shell.state.borrow();
         let t = state.tabs.active();
-        (t.id, t.conn.clone()?, t.view)
+        (t.id, state.active_session().conn.clone()?, t.view)
     };
     match view {
         ViewTab::Content => {
@@ -189,10 +189,9 @@ fn other_connected_tabs(shell: &Rc<Shell>, this: TabId) -> Vec<(TabId, String)> 
     shell
         .state
         .borrow()
-        .tabs
-        .iter()
-        .filter(|t| t.id != this && t.conn.is_some())
-        .map(|t| (t.id, t.title.clone()))
+        .tabs_with_sessions()
+        .filter(|(t, s)| t.id != this && s.conn.is_some())
+        .map(|(t, s)| (t.id, s.title.clone()))
         .collect()
 }
 
@@ -505,11 +504,7 @@ fn open_dialog(title: &str) -> Option<PathBuf> {
 /// The refusals every write shares: a dialect to write in, and the tab's own write guard.
 fn write_context(shell: &Rc<Shell>, tab: TabId) -> Result<Arc<Connection>, String> {
     let state = shell.state.borrow();
-    let t = state
-        .tabs
-        .iter()
-        .find(|t| t.id == tab)
-        .ok_or("This tab is gone.")?;
+    let t = state.session_of(tab).ok_or("This tab is gone.")?;
     let conn = t.conn.clone().ok_or("This tab has no connection.")?;
     if conn.dialect().is_none() || !conn.surface().writes_statements {
         return Err("This connection has no SQL dialect to write INSERT statements in.".into());
@@ -752,9 +747,7 @@ fn rewrite(shell: &Rc<Shell>, sheet: &mut CreateSheet) {
     let conn = shell
         .state
         .borrow()
-        .tabs
-        .iter()
-        .find(|t| t.id == sheet.tab)
+        .session_of(sheet.tab)
         .and_then(|t| t.conn.clone());
     let (Some(conn), false) = (conn, sheet.input.name.trim().is_empty()) else {
         sheet.written = None;
@@ -837,9 +830,9 @@ fn created(shell: &Rc<Shell>, tab: TabId, input: CreateInput, path: PathBuf, _fo
     *shell.transfer.sheet.borrow_mut() = None;
     let (schema, name) = (input.schema.trim().to_owned(), input.name.trim().to_owned());
     shell.update(|s| {
-        if let Some(t) = s.tabs.get_mut(tab) {
+        if let Some((t, session)) = s.tab_and_session_mut(tab) {
             if !schema.is_empty() {
-                t.nav.expand_schema(&schema);
+                session.nav.expand_schema(&schema);
             }
             t.selected = Some(SelectedObject::Relation {
                 schema: schema.clone(),
@@ -848,10 +841,13 @@ fn created(shell: &Rc<Shell>, tab: TabId, input: CreateInput, path: PathBuf, _fo
             });
         }
     });
-    if !schema.is_empty() {
-        crate::navigator::load_schema(shell, tab, &schema);
-    } else {
-        crate::navigator::load_roots(shell, tab, true);
+    let session = shell.state.borrow().session_id(tab);
+    if let Some(session) = session {
+        if !schema.is_empty() {
+            crate::navigator::load_schema(shell, session, &schema);
+        } else {
+            crate::navigator::load_roots(shell, session, true);
+        }
     }
     open_import(shell, tab, path, schema, name);
 }
@@ -890,9 +886,7 @@ fn start_transfer(shell: &Rc<Shell>, sheet: TransferSheet) {
     let Some(src_conn) = shell
         .state
         .borrow()
-        .tabs
-        .iter()
-        .find(|t| t.id == sheet.tab)
+        .session_of(sheet.tab)
         .and_then(|t| t.conn.clone())
     else {
         return;
@@ -1141,9 +1135,9 @@ pub(crate) fn push(shell: &Rc<Shell>) {
     let g = ui.global::<TransferUi>();
     let (tab, has_conn, dialect, writes) = {
         let state = shell.state.borrow();
-        let t = state.tabs.active();
+        let t = state.active_session();
         (
-            t.id,
+            state.tabs.active().id,
             t.conn.is_some(),
             t.conn.as_ref().and_then(|c| c.dialect()),
             t.conn

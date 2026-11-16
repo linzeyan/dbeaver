@@ -281,9 +281,10 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
     let tab = {
         let mut state = started.shell.state.borrow_mut();
         state.tabs.set_view(ViewTab::Content);
+        let session = state.active_session_mut();
+        session.title = "bench".into();
+        session.conn = Some(conn);
         let t = state.tabs.active_mut();
-        t.title = "bench".into();
-        t.conn = Some(conn);
         t.selected = Some(SelectedObject::Relation {
             schema: schema.clone(),
             name: relation.clone(),

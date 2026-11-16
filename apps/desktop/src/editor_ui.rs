@@ -26,7 +26,7 @@ use crate::editor::{EditorHandle, UiEditor};
 use crate::query::{Key, active};
 use crate::state::plan::PlanLine;
 use crate::state::query::{quote_statement, slice_chars, statement_to_run};
-use crate::state::{TabId, ViewTab};
+use crate::state::{SessionId, TabId, ViewTab};
 use crate::store::{favorites, history};
 
 /// How long typing must pause before the catalog is asked.
@@ -56,8 +56,8 @@ pub struct Controller {
     hist_filter: RefCell<String>,
     /// What "Save as Favorite…" will save, fixed when the name field opens.
     fav_pending: RefCell<String>,
-    /// The server product per tab, asked once per connection (`ServerInfo.product`).
-    products: RefCell<HashMap<TabId, (Arc<Connection>, String)>>,
+    /// The server product per session, asked once per connection (`ServerInfo.product`).
+    products: RefCell<HashMap<SessionId, (Arc<Connection>, String)>>,
     plans: RefCell<HashMap<Key, Vec<PlanLine>>>,
 }
 
@@ -70,16 +70,20 @@ impl Controller {
         self.plans.borrow_mut().remove(&key);
     }
 
-    pub(crate) fn cached_product(&self, tab: TabId, conn: &Arc<Connection>) -> Option<String> {
+    pub(crate) fn cached_product(
+        &self,
+        session: SessionId,
+        conn: &Arc<Connection>,
+    ) -> Option<String> {
         self.products
             .borrow()
-            .get(&tab)
+            .get(&session)
             .filter(|(c, _)| Arc::ptr_eq(c, conn))
             .map(|(_, p)| p.clone())
     }
 
-    pub(crate) fn cache_product(&self, tab: TabId, conn: Arc<Connection>, product: String) {
-        self.products.borrow_mut().insert(tab, (conn, product));
+    pub(crate) fn cache_product(&self, session: SessionId, conn: Arc<Connection>, product: String) {
+        self.products.borrow_mut().insert(session, (conn, product));
     }
 }
 
@@ -277,7 +281,7 @@ pub(crate) fn record(
 ) {
     let (scheme, label) = {
         let state = shell.state.borrow();
-        match state.tabs.iter().find(|t| t.id == tab) {
+        match state.session_of(tab) {
             Some(t) => (
                 t.conn
                     .as_ref()

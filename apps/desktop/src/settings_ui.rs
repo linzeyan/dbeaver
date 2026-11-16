@@ -94,7 +94,11 @@ pub(crate) fn apply_show_system(shell: &Rc<Shell>) {
     let (show, conns): (bool, Vec<Arc<Connection>>) = {
         let mut state = shell.state.borrow_mut();
         state.show_system = shell.settings.borrow().show_system_schemas;
-        let conns = state.tabs.iter().filter_map(|t| t.conn.clone()).collect();
+        let conns = state
+            .sessions
+            .iter()
+            .filter_map(|s| s.conn.clone())
+            .collect();
         (state.show_system, conns)
     };
     for conn in conns {

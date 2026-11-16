@@ -224,8 +224,7 @@ fn drain(shell: &Rc<Shell>) {
 pub(crate) fn start(shell: &Rc<Shell>, schema_relation: Option<(String, String)>, filter: String) {
     let (id, conn) = {
         let state = shell.state.borrow();
-        let t = state.tabs.active();
-        (t.id, t.conn.clone())
+        (state.tabs.active().id, state.active_session().conn.clone())
     };
     let (Some(conn), Some((_, relation))) = (conn, schema_relation) else {
         return;

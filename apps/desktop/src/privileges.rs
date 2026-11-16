@@ -19,7 +19,7 @@ pub(crate) struct Controller {
 }
 
 pub(crate) fn push_menu(shell: &Shell, ui: &AppWindow) {
-    let can = shell.state.borrow().tabs.active().conn.is_some();
+    let can = shell.state.borrow().active_session().conn.is_some();
     ui.global::<PrivilegesUi>().set_can_open(can);
 }
 
@@ -27,7 +27,7 @@ fn open(shell: &Rc<Shell>) {
     let Some((_, conn)) = shell.active_conn() else {
         return;
     };
-    let title = shell.state.borrow().tabs.active().title.clone();
+    let title = shell.state.borrow().active_session().title.clone();
     *shell.privileges.conn.borrow_mut() = Some(conn.clone());
     shell.privileges.busy.set(true);
     let Some(ui) = shell.ui.upgrade() else { return };
