@@ -598,7 +598,10 @@ desktop-shot: ## Render the Slint window off-screen to $(SHOT) (PNG)
 # Every `--screenshot-scenario` (apps/desktop/src/scenarios.rs `NAMES`) in light and dark, as
 # `<scenario>-<light|dark>.png` in $(SHOTS). One process per image: Slint's platform is installed once.
 SHOTS ?= target/shots
-SHOT_SCENARIOS := empty-state two-connections connections navigator-grid filter edits save-preview query query-picker query-error plan structure value-pane history history-object settings-general settings-connections settings-grid settings-editor settings-sidebar settings-mcp about
+SHOT_SCENARIOS := empty-state two-connections connections navigator-grid filter edits save-preview query query-picker query-error plan structure value-pane history history-object create-table import-preview schema-diff quickopen quit-question readonly settings-general settings-connections settings-grid settings-editor settings-sidebar settings-mcp about
+# Each of these reads where its server is from an environment variable (SHOT_MONGO=127.0.0.1:57017) and
+# is skipped, with the reason printed, when that is unset.
+SHOT_SERVER_SCENARIOS := mongo-documents redis-keys elastic-documents broker-mqtt etcd-watch processes routine
 .PHONY: desktop-shots
 desktop-shots: ## Render every screenshot scenario, light and dark, into $(SHOTS)
 	cargo build -q -p dbclient-desktop
@@ -607,6 +610,14 @@ desktop-shots: ## Render every screenshot scenario, light and dark, into $(SHOTS
 	  target/debug/dbclient --screenshot "$(SHOTS)/$$s-$$a.png" --screenshot-scenario $$s --appearance $$a; \
 	done; done
 	@echo "desktop-shots: $$(ls $(SHOTS)/*.png | wc -l | tr -d ' ') images in $(SHOTS)"
+
+.PHONY: desktop-shots-servers
+desktop-shots-servers: ## Screenshot the server scenarios; set SHOT_MONGO SHOT_REDIS SHOT_ELASTIC SHOT_MQTT SHOT_ETCD SHOT_PG (or SHOT_MYSQL) to host:port, unset ones are skipped
+	cargo build -q -p dbclient-desktop
+	@mkdir -p "$(SHOTS)"
+	@set -e; for s in $(SHOT_SERVER_SCENARIOS); do for a in light dark; do \
+	  target/debug/dbclient --screenshot "$(SHOTS)/$$s-$$a.png" --screenshot-scenario $$s --appearance $$a; \
+	done; done
 
 ##@ Quality
 

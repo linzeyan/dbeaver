@@ -41,7 +41,10 @@ export global ProcessesUi {
 
 component Cell {
     in property <string> text;
+    // Bound to the cell, or a long statement keeps its own width and runs over the columns beside it.
     Text {
+        width: parent.width;
+        height: parent.height;
         text: root.text;
         color: Theme.text-primary;
         font-size: 12px;
@@ -63,7 +66,7 @@ export component ProcessesSheet inherits ToolFrame {
         padding-left: Theme.space-s;
         spacing: Theme.space-s;
         for h[i] in ["PID", "User", "Database", "State", "Time", "Statement"]: Text {
-            width: i == 0 ? 56px : (i == 1 ? 80px : (i == 2 ? 80px : (i == 3 ? 100px : (i == 4 ? 70px : 0px))));
+            width: i == 0 ? 56px : (i == 1 ? 80px : (i == 2 ? 80px : (i == 3 ? 100px : (i == 4 ? 70px : self.preferred-width))));
             horizontal-stretch: i == 5 ? 1 : 0;
             text: h;
             color: Theme.text-tertiary;

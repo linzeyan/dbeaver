@@ -147,7 +147,13 @@ fn draw(
 pub fn run(args: &Args, out: &Path, size: (u32, u32)) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = size;
     let scenario_dir = match &args.scenario {
-        Some(_) => Some(crate::scenarios::prepare()?),
+        Some(name) => {
+            if let Some(why) = crate::scenarios::skip_reason(name) {
+                println!("dbclient scenario {name}: skipped, {why}");
+                return Ok(());
+            }
+            Some(crate::scenarios::prepare(Some(name))?)
+        }
         None => None,
     };
 

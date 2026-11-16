@@ -89,7 +89,8 @@ fn open(shell: &Rc<Shell>) {
         let mut left = Vec::new();
         let mut left_names = Vec::new();
         for s in active.nav.visible_schema_names(show_system) {
-            left_names.push(s.clone());
+            // Named like the right side, so two connections that both have a `main` are told apart.
+            left_names.push(format!("{} · {}", active.title, s));
             left.push(Side {
                 conn: conn.clone(),
                 schema: s,
