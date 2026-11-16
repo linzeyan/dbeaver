@@ -544,6 +544,13 @@ impl MySqlSource {
         out
     }
 
+    pub async fn login_info(&self) -> Result<Vec<InfoField>, MySqlError> {
+        let mut spare = self.acquire().await?;
+        let out = metadata::login_info(&mut spare.conn).await;
+        self.release(spare, &out);
+        out
+    }
+
     pub async fn routines(&self, schema: &str) -> Result<Vec<RoutineInfo>, MySqlError> {
         let mut spare = self.acquire().await?;
         let out = metadata::routines(&mut spare.conn, schema).await;

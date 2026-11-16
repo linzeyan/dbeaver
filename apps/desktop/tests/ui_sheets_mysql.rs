@@ -49,19 +49,33 @@ fn processes_variables_and_privileges_sheets() {
     pump_until_with(&|| format!("privileges; {:?}", labels(ui)), || {
         p.get_open() && !p.get_busy() && (p.get_rows().row_count() > 0 || !p.get_empty().is_empty())
     });
-    // Only the PostgreSQL driver implements `login_info` (the trait default is empty, see
-    // crates/conn/src/lib.rs): on MySQL the sheet opens and says so in a sentence, not an error.
+    // The driver's `login_info` answers with the account and its `SHOW GRANTS`; the sheet draws them.
     assert!(p.get_failure().is_empty(), "{:?}", p.get_failure());
-    assert_eq!(p.get_rows().row_count(), 0);
     assert!(
-        p.get_empty()
-            .starts_with("This database has no accounts to report"),
-        "{:?}",
+        p.get_empty().is_empty(),
+        "MySQL has accounts to report: {:?}",
         p.get_empty()
     );
+    let rows: Vec<(String, String)> = p
+        .get_rows()
+        .iter()
+        .map(|r| (r.label.to_string(), r.value.to_string()))
+        .collect();
+    eprintln!("privileges rows: {rows:?}");
+    assert_eq!(rows[0].0, "Connected as", "{rows:?}");
+    assert!(rows[0].1.starts_with("root@"), "{rows:?}");
     assert!(
-        find(ui, &p.get_empty()).is_some(),
-        "the sentence is on screen"
+        rows.iter().any(|(l, v)| l == "Database" && v == "test"),
+        "{rows:?}"
+    );
+    let grant = rows
+        .iter()
+        .find(|(l, v)| l == "Grant" && v.starts_with("GRANT "))
+        .unwrap_or_else(|| panic!("root's grants are listed: {rows:?}"));
+    assert!(
+        find(ui, &grant.1).is_some(),
+        "a grant is on screen: {:?}",
+        grant.1
     );
     click(ui, "Close");
     pump_until("privileges closed", || !p.get_open());

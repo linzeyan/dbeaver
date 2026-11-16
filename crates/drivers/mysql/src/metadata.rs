@@ -373,6 +373,95 @@ pub async fn table_info(
     Ok(out)
 }
 
+/// Who this connection is, and what the server granted that account.
+///
+/// Three questions, ordered by how widely the servers speaking this protocol
+/// answer them. `CURRENT_USER()` and `SHOW GRANTS` are asked of every login by
+/// definition, so they carry the answer. The role list and the
+/// `mysql.user` plugin are extras: `CURRENT_ROLE()` does not exist before
+/// MySQL 8 / MariaDB 10.0.5, and `mysql.user` is itself a privilege most
+/// application logins do not hold. A failure in either leaves what was already
+/// read standing, which is the same rule the PostgreSQL driver follows.
+///
+/// A failing `SHOW GRANTS` is reported as a row rather than swallowed: an empty
+/// grants section would read as "this account may do nothing", which is a
+/// finding, and not being able to ask is not.
+///
+/// `CURRENT_USER()` is the account whose privileges apply (`app@%`), `USER()`
+/// is what the client presented (`app@172.17.0.1`). The second is shown only
+/// when the user part differs, i.e. an anonymous or proxy match; the host part
+/// differs on nearly every login and would be a row of noise.
+pub async fn login_info(conn: &mut Conn) -> Result<Vec<InfoField>, MySqlError> {
+    let rows: Vec<(String, String, Option<String>)> = conn
+        .query("SELECT CURRENT_USER(), USER(), DATABASE()")
+        .await?;
+    let Some((current, presented, database)) = rows.into_iter().next() else {
+        return Ok(Vec::new());
+    };
+
+    // Split at the last '@': a user name may contain one, a host name may not.
+    let (account_user, account_host) = current.rsplit_once('@').unwrap_or((&current, ""));
+    let presented_user = presented.rsplit_once('@').map_or(&*presented, |(u, _)| u);
+
+    let mut out = vec![InfoField {
+        label: "Connected as".to_string(),
+        value: current.clone(),
+    }];
+    if presented_user != account_user {
+        out.push(InfoField {
+            label: "Logged in as".to_string(),
+            value: presented.clone(),
+        });
+    }
+    if let Some(database) = database {
+        out.push(InfoField {
+            label: "Database".to_string(),
+            value: database,
+        });
+    }
+
+    if let Ok(roles) = conn
+        .query::<Option<String>, _>("SELECT CURRENT_ROLE()")
+        .await
+        && let Some(roles) = roles
+            .into_iter()
+            .next()
+            .flatten()
+            .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("NONE"))
+    {
+        out.push(InfoField {
+            label: "Active roles".to_string(),
+            value: roles,
+        });
+    }
+
+    if let Ok(plugins) = conn
+        .exec::<String, _, _>(
+            "SELECT plugin FROM mysql.user WHERE User = ? AND Host = ?",
+            (account_user, account_host),
+        )
+        .await
+        && let Some(plugin) = plugins.into_iter().next().filter(|p| !p.is_empty())
+    {
+        out.push(InfoField {
+            label: "Authentication".to_string(),
+            value: plugin,
+        });
+    }
+
+    match conn.query::<String, _>("SHOW GRANTS").await {
+        Ok(grants) => out.extend(grants.into_iter().map(|grant| InfoField {
+            label: "Grant".to_string(),
+            value: grant,
+        })),
+        Err(e) => out.push(InfoField {
+            label: "Grants".to_string(),
+            value: format!("not readable by this login: {e}"),
+        }),
+    }
+    Ok(out)
+}
+
 /// Bytes as somebody reads them.
 ///
 /// Powers of 1024 with the units the server's own documentation uses, and one
