@@ -168,3 +168,16 @@ There is also a `panic!` inside a `#[cfg(test)]` assertion in
 There is nothing to upgrade to today. If there ever is: copy the new version in
 the same way, then re-apply the list above. `git log -- third_party/tiberius`
 is the history of this patch.
+
+---
+
+## Lucide icons
+
+| | |
+|---|---|
+| Upstream | <https://github.com/lucide-icons/lucide> (`icons/<name>.svg`) |
+| Copied to | `apps/desktop/ui/icons/`, only the icons the UI loads, unchanged |
+| Licence | ISC (`apps/desktop/ui/icons/LICENSE`), compatible with Apache-2.0 |
+
+Loaded with `@image-url` and tinted with `colorize` from `Theme`, so the SVGs' `currentColor`
+stroke never shows.

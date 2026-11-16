@@ -155,7 +155,7 @@ pub fn column_row(c: &ColumnInfo) -> Vec<String> {
         None => {}
     }
     vec![
-        if c.is_primary_key { "🔑" } else { "" }.to_string(),
+        if c.is_primary_key { "PK" } else { "" }.to_string(),
         c.name.clone(),
         c.data_type.clone(),
         if c.nullable { "yes" } else { "no" }.to_string(),
@@ -623,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_key_columns_carry_the_key_glyph() {
+    fn primary_key_columns_carry_the_pk_badge() {
         let c = ColumnInfo {
             name: "id".into(),
             data_type: "integer".into(),
@@ -634,7 +634,7 @@ mod tests {
             computed: None,
         };
         let row = column_row(&c);
-        assert_eq!(row[0], "🔑");
+        assert_eq!(row[0], "PK");
         assert_eq!(row[3], "no");
     }
 

@@ -15,6 +15,13 @@ export struct OutcomeRow {
     millis: string,
     failed: bool,
     selected: bool,
+    // "ok", "error", "running" or "stopped": the Summary's status chip.
+    status: string,
+    // The Summary's counts, or "–" where the statement has none of that kind.
+    returned: string,
+    affected: string,
+    // Result columns came back: the statement has a Result tab.
+    has-rows: bool,
 }
 
 // A run of text on one editor line and its colour class (see `editor::highlight::Class`).
@@ -66,6 +73,9 @@ export global QueryUi {
     in property <bool> running;
     in property <bool> can-run;
     in property <[OutcomeRow]> outcomes;
+    // The results area: the Summary table instead of a result, and hidden to give the editor the height.
+    in-out property <bool> showing-summary;
+    in-out property <bool> results-collapsed;
     in property <bool> has-result;
     // Shown in place of the grid.
     in property <string> message;
@@ -143,6 +153,8 @@ export global QueryUi {
     callback rename-commit(int, string) -> bool;
     callback outcome-selected(int);
     callback text-edited(string);
+    // "1\n2\n3…" for the text: one number per line, for the editor's gutter.
+    pure callback line-numbers(string) -> string;
     // The user typed (as opposed to Rust replacing text), and the caret moved.
     callback typed();
     callback caret-moved();

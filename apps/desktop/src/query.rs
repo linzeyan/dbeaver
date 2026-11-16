@@ -337,6 +337,13 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
         .iter()
         .map(|s| slice_chars(&text, s).to_owned())
         .collect();
+    // A script opens on its Summary (one line per statement, errors included); a single
+    // statement on its result.
+    if let Some(ui) = shell.ui.upgrade() {
+        let g = ui.global::<QueryUi>();
+        g.set_showing_summary(script);
+        g.set_results_collapsed(false);
+    }
 
     // A read-only connection runs nothing that writes: the same refusal the grid's edits give.
     let safety = shell.state.borrow().tabs.active().safety;
@@ -1117,11 +1124,26 @@ fn push_query(shell: &Rc<Shell>) {
     g.set_outcomes(ModelRc::from(ctl.outcomes.clone()));
     sync_vec(
         &ctl.outcomes,
-        if st.is_script {
-            st.outcomes
-                .iter()
-                .enumerate()
-                .map(|(i, o)| OutcomeRow {
+        st.outcomes
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let (returned, affected, has_rows) = match &o.ending {
+                    Ending::Done {
+                        columns: true,
+                        rows,
+                        ..
+                    } => (crate::content::group_digits(*rows), "–".to_owned(), true),
+                    Ending::Done { affected, .. } => (
+                        "–".to_owned(),
+                        affected.map_or("–".to_owned(), |n| {
+                            crate::content::group_digits(n as usize)
+                        }),
+                        false,
+                    ),
+                    _ => ("–".to_owned(), "–".to_owned(), false),
+                };
+                OutcomeRow {
                     index: i as i32,
                     text: o.text.as_str().into(),
                     result: ending_text(&o.ending).as_str().into(),
@@ -1133,11 +1155,19 @@ fn push_query(shell: &Rc<Shell>) {
                         .into(),
                     failed: matches!(o.ending, Ending::Failed(_)),
                     selected: selected == Some(i),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        },
+                    status: match o.ending {
+                        Ending::Failed(_) => "error",
+                        Ending::Running => "running",
+                        Ending::Stopped => "stopped",
+                        Ending::Done { .. } => "ok",
+                    }
+                    .into(),
+                    returned: returned.as_str().into(),
+                    affected: affected.as_str().into(),
+                    has_rows,
+                }
+            })
+            .collect(),
     );
     let showing_rows = st.held.is_some()
         && (!st.is_script || selected == st.held)
@@ -1287,6 +1317,7 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
             ok
         }
     });
+    g.on_line_numbers(|text| line_numbers(&text).into());
     g.on_text_edited({
         let shell = shell.clone();
         move |text| {
@@ -1314,8 +1345,27 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     });
 }
 
+/// One number per line of `text` (a trailing newline starts another, empty, line), joined by
+/// newlines: the editor's gutter, which sits beside an input that does not wrap.
+pub(crate) fn line_numbers(text: &str) -> String {
+    let n = text.split('\n').count();
+    (1..=n)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_gutter_has_one_number_per_line_and_one_more_after_a_trailing_newline() {
+        assert_eq!(line_numbers(""), "1");
+        assert_eq!(line_numbers("a\nb\nc"), "1\n2\n3");
+        assert_eq!(line_numbers("a\n"), "1\n2");
+        // CJK text is still one line each.
+        assert_eq!(line_numbers("你好，世界\n東京"), "1\n2");
+    }
+
     use super::*;
     use dbengine::ConnectRequest;
 

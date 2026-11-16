@@ -708,6 +708,8 @@ async fn columns_report_their_declaration_key_and_default() {
     // end showing both would call the same column first and zeroth depending on
     // which database it came from.
     assert_eq!(id.position, 1);
+    // `INTEGER PRIMARY KEY` is the rowid: PRAGMA says nullable, but it never reads back as NULL.
+    assert!(!id.nullable, "an INTEGER PRIMARY KEY cannot be NULL");
 
     assert!(!columns[1].nullable, "name is declared NOT NULL");
     assert!(columns[2].nullable);

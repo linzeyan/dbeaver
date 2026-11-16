@@ -3,10 +3,14 @@ import { Theme } from "theme.slint";
 import { ContentState, GridColumn, GridRowData } from "content-state.slint";
 import { EditUi, ContentSel } from "editbar.slint";
 import { ViewUi } from "inspector.slint";
+import { IconButton } from "iconbutton.slint";
 
 export global GridMetrics {
     out property <length> row-height: 24px;
     out property <length> header-height: 40px;
+    // The row-number column at the left: numbers the rows, is not data (no selection, never
+    // exported or copied).
+    out property <length> gutter-width: 48px;
     // Rows within this many viewport heights of the end ask for the next page.
     out property <float> prefetch-screens: 2;
 }
@@ -42,7 +46,7 @@ component HeaderCell {
 
         HorizontalLayout {
             padding-left: Theme.space-s;
-            padding-right: 12px;
+            padding-right: 10px;
             spacing: Theme.space-xs;
 
             VerticalLayout {
@@ -65,11 +69,15 @@ component HeaderCell {
                 }
             }
 
-            Text {
-                text: root.column.sort == 1 ? "▲" : (root.column.sort == 2 ? "▼" : "");
-                color: Theme.accent-selection;
-                font-size: 10px;
-                vertical-alignment: center;
+            // The sort button's face: both arrows, muted, until this column sorts; then its direction.
+            if root.sortable: Image {
+                source: root.column.sort == 1 ? @image-url("icons/arrow-up.svg") : (root.column.sort == 2 ? @image-url("icons/arrow-down.svg") : @image-url("icons/arrow-up-down.svg"));
+                colorize: root.column.sort == 0 ? Theme.text-data-faint : Theme.accent-selection;
+                accessible-role: image;
+                accessible-label: root.column.sort == 1 ? "Sorted ascending" : (root.column.sort == 2 ? "Sorted descending" : "");
+                width: 13px;
+                height: 13px;
+                y: (parent.height - self.height) / 2;
             }
         }
 
@@ -111,8 +119,38 @@ component GridRow {
     height: GridMetrics.row-height;
     width: root.total-width;
 
+    Rectangle {
+        x: 0px;
+        width: GridMetrics.gutter-width;
+        height: parent.height;
+        background: Theme.surface-raised;
+
+        Text {
+            x: 0px;
+            width: parent.width - Theme.space-s;
+            height: parent.height;
+            text: root.row-index + 1;
+            color: Theme.text-data-faint;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
+            background: Theme.border-hairline;
+        }
+    }
+
     for text[c] in root.data.cells: cell := Rectangle {
-        x: ContentState.offsets[c];
+        x: GridMetrics.gutter-width + ContentState.offsets[c];
         width: ContentState.widths[c];
         height: parent.height;
         // Selected cell: the accent border. No row striping.
@@ -137,6 +175,13 @@ component GridRow {
         Rectangle {
             y: parent.height - 1px;
             height: 1px;
+            background: Theme.border-hairline;
+        }
+
+        // The thin vertical column line.
+        Rectangle {
+            x: parent.width - 1px;
+            width: 1px;
             background: Theme.border-hairline;
         }
 
@@ -301,7 +346,7 @@ component GridRow {
 }
 
 export component ResultGrid {
-    private property <length> total-width: ContentState.offsets.length > 0 ? ContentState.offsets[ContentState.offsets.length - 1] : 0px;
+    private property <length> total-width: GridMetrics.gutter-width + (ContentState.offsets.length > 0 ? ContentState.offsets[ContentState.offsets.length - 1] : 0px);
     private property <int> row-count: ContentState.rows.length;
     function move-selection(dr: int, dc: int) {
         if root.row-count == 0 || ContentState.columns.length == 0 {
@@ -383,8 +428,31 @@ export component ResultGrid {
                 width: max(root.total-width, parent.width);
                 height: parent.height;
 
+                Rectangle {
+                    x: 0px;
+                    width: GridMetrics.gutter-width;
+                    height: parent.height;
+                    background: Theme.surface-raised;
+
+                    Text {
+                        width: parent.width - Theme.space-s;
+                        height: parent.height;
+                        text: "#";
+                        color: Theme.text-data-faint;
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        x: parent.width - 1px;
+                        width: 1px;
+                        background: Theme.border-hairline;
+                    }
+                }
+
                 for col[i] in ContentState.columns: HeaderCell {
-                    x: ContentState.offsets[i];
+                    x: GridMetrics.gutter-width + ContentState.offsets[i];
                     column: col;
                     index: i;
                     cell-width: ContentState.widths[i];

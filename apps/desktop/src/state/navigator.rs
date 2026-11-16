@@ -21,12 +21,20 @@ pub const MAX_LABEL_CHARS: usize = 34;
 /// Control characters, so no real object can be called either.
 const ROUTINES_GROUP: &str = "\u{1}routines";
 const SEQUENCES_GROUP: &str = "\u{1}sequences";
+const TABLES_GROUP: &str = "\u{1}tables";
+const VIEWS_GROUP: &str = "\u{1}views";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
-    Database { current: bool },
+    Database {
+        current: bool,
+    },
     Schema,
     Relation(RelationKind),
+    /// Tables (and anything that is not a view): open unless the user closed it.
+    TableGroup,
+    /// Views and materialized views: closed until opened.
+    ViewGroup,
     RoutineGroup,
     Routine,
     SequenceGroup,
@@ -72,6 +80,8 @@ impl NodePath {
             (_, Some(s), None) => Some(ExpandKey::Schema(s.clone())),
             (_, Some(s), Some(n)) if n == ROUTINES_GROUP => Some(ExpandKey::Routines(s.clone())),
             (_, Some(s), Some(n)) if n == SEQUENCES_GROUP => Some(ExpandKey::Sequences(s.clone())),
+            (_, Some(s), Some(n)) if n == TABLES_GROUP => Some(ExpandKey::TablesClosed(s.clone())),
+            (_, Some(s), Some(n)) if n == VIEWS_GROUP => Some(ExpandKey::Views(s.clone())),
             (Some(d), None, None) => Some(ExpandKey::Database(d.clone())),
             _ => None,
         }
@@ -84,6 +94,9 @@ enum ExpandKey {
     Schema(String),
     Routines(String),
     Sequences(String),
+    /// Present when the user closed the Tables group (it is open by default).
+    TablesClosed(String),
+    Views(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +109,8 @@ pub struct Node {
     pub depth: u8,
     pub expanded: bool,
     pub path: NodePath,
+    /// How many objects a kind group holds (0 on every other row).
+    pub count: usize,
 }
 
 impl Node {
@@ -106,6 +121,8 @@ impl Node {
             self.kind,
             NodeKind::Database { current: true }
                 | NodeKind::Schema
+                | NodeKind::TableGroup
+                | NodeKind::ViewGroup
                 | NodeKind::RoutineGroup
                 | NodeKind::SequenceGroup
         )
@@ -317,9 +334,11 @@ impl NavigatorState {
             .retain(|name, _| known.contains(name.as_str()));
         self.expanded.retain(|key| match key {
             ExpandKey::Database(_) => true,
-            ExpandKey::Schema(s) | ExpandKey::Routines(s) | ExpandKey::Sequences(s) => {
-                known.contains(s.as_str())
-            }
+            ExpandKey::Schema(s)
+            | ExpandKey::Routines(s)
+            | ExpandKey::Sequences(s)
+            | ExpandKey::TablesClosed(s)
+            | ExpandKey::Views(s) => known.contains(s.as_str()),
         });
     }
 
@@ -382,11 +401,13 @@ impl NavigatorState {
         {
             return false;
         }
+        // The Tables group is open by default, so there its key means "closed".
+        let inverted = matches!(key, ExpandKey::TablesClosed(_));
         if self.expanded.remove(&key) {
-            false
+            inverted
         } else {
             self.expanded.insert(key);
-            true
+            !inverted
         }
     }
 
@@ -452,14 +473,20 @@ impl NavigatorState {
     /// database is kept when its name matches or something under it does. While a filter is
     /// active the rows that lead to a match (database, schema, routine group) are drawn open;
     /// that is done here, per call, and never written to the expansion set.
-    pub fn rows(&self, filter: &str, show_system: bool, caps: &Capabilities) -> Vec<Node> {
+    pub fn rows(
+        &self,
+        filter: &str,
+        show_system: bool,
+        caps: &Capabilities,
+        grouped: bool,
+    ) -> Vec<Node> {
         let needle = filter.trim().to_lowercase();
         let filtering = !needle.is_empty();
         let matches = |text: &str| text.to_lowercase().contains(&needle);
         let mut out = Vec::new();
 
         let Some(databases) = &self.databases else {
-            self.schema_rows(&needle, show_system, caps, None, 0, &mut out);
+            self.schema_rows(&needle, show_system, caps, grouped, None, 0, &mut out);
             return out;
         };
         for db in databases {
@@ -472,12 +499,21 @@ impl NavigatorState {
                         depth: 0,
                         expanded: false,
                         path: NodePath::database(&db.name),
+                        count: 0,
                     });
                 }
                 continue;
             }
             let mut below = Vec::new();
-            self.schema_rows(&needle, show_system, caps, Some(&db.name), 1, &mut below);
+            self.schema_rows(
+                &needle,
+                show_system,
+                caps,
+                grouped,
+                Some(&db.name),
+                1,
+                &mut below,
+            );
             if filtering && !matches(&db.name) && below.is_empty() {
                 continue;
             }
@@ -492,6 +528,7 @@ impl NavigatorState {
                 depth: 0,
                 expanded,
                 path: NodePath::database(&db.name),
+                count: 0,
             });
             if expanded {
                 out.extend(below);
@@ -500,11 +537,14 @@ impl NavigatorState {
         out
     }
 
+    // One walk with the view's settings spelt out: a struct for them would be used once.
+    #[allow(clippy::too_many_arguments)]
     fn schema_rows(
         &self,
         needle: &str,
         show_system: bool,
         caps: &Capabilities,
+        grouped: bool,
         database: Option<&str>,
         depth: u8,
         out: &mut Vec<Node>,
@@ -520,6 +560,7 @@ impl NavigatorState {
                 depth,
                 expanded,
                 path: NodePath::schema(database, name),
+                count: 0,
             };
             // Under a filter a schema with a match is shown open, so the match is visible;
             // the expansion the user chose is untouched.
@@ -557,15 +598,57 @@ impl NavigatorState {
             if !schema_open {
                 continue;
             }
-            for r in relations {
-                out.push(Node {
-                    kind: NodeKind::Relation(r.kind),
-                    name: r.name.clone(),
-                    label: r.name.clone(),
-                    depth: depth + 1,
-                    expanded: false,
-                    path: NodePath::object(database, name, &r.name),
-                });
+            let relation_node = |r: &RelationInfo, depth: u8| Node {
+                kind: NodeKind::Relation(r.kind),
+                name: r.name.clone(),
+                label: r.name.clone(),
+                depth,
+                expanded: false,
+                path: NodePath::object(database, name, &r.name),
+                count: 0,
+            };
+            if grouped {
+                let (views, tables): (Vec<&RelationInfo>, Vec<&RelationInfo>) =
+                    relations.iter().partition(|r| {
+                        matches!(r.kind, RelationKind::View | RelationKind::MaterializedView)
+                    });
+                for (kind, label, marker, items, open) in [
+                    (
+                        NodeKind::TableGroup,
+                        "Tables",
+                        TABLES_GROUP,
+                        tables,
+                        filtering
+                            || !self
+                                .expanded
+                                .contains(&ExpandKey::TablesClosed(name.to_owned())),
+                    ),
+                    (
+                        NodeKind::ViewGroup,
+                        "Views",
+                        VIEWS_GROUP,
+                        views,
+                        filtering || self.expanded.contains(&ExpandKey::Views(name.to_owned())),
+                    ),
+                ] {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    out.push(Node {
+                        kind,
+                        name: label.into(),
+                        label: label.into(),
+                        depth: depth + 1,
+                        expanded: open,
+                        path: NodePath::object(database, name, marker),
+                        count: items.len(),
+                    });
+                    if open {
+                        out.extend(items.into_iter().map(|r| relation_node(r, depth + 2)));
+                    }
+                }
+            } else {
+                out.extend(relations.into_iter().map(|r| relation_node(r, depth + 1)));
             }
             if caps.reports_routines && !routines.is_empty() {
                 let open = filtering
@@ -579,6 +662,7 @@ impl NavigatorState {
                     depth: depth + 1,
                     expanded: open,
                     path: NodePath::object(database, name, ROUTINES_GROUP),
+                    count: 0,
                 });
                 if open {
                     for r in routines {
@@ -589,6 +673,7 @@ impl NavigatorState {
                             depth: depth + 2,
                             expanded: false,
                             path: NodePath::object(database, name, &r.id),
+                            count: 0,
                         });
                     }
                 }
@@ -604,6 +689,7 @@ impl NavigatorState {
                     depth: depth + 1,
                     expanded: open,
                     path: NodePath::object(database, name, SEQUENCES_GROUP),
+                    count: 0,
                 });
                 if open {
                     for s in sequences {
@@ -614,6 +700,7 @@ impl NavigatorState {
                             depth: depth + 2,
                             expanded: false,
                             path: NodePath::object(database, name, &s.name),
+                            count: 0,
                         });
                     }
                 }
@@ -783,7 +870,7 @@ mod tests {
     #[test]
     fn current_database_starts_open_and_the_other_has_no_triangle() {
         let nav = loaded();
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         assert_eq!(
             labels(&rows),
             [
@@ -803,14 +890,14 @@ mod tests {
         // Toggling a non-current database does nothing.
         let mut nav = loaded();
         assert!(!nav.toggle(&other.path));
-        assert_eq!(nav.rows("", false, &caps()), rows);
+        assert_eq!(nav.rows("", false, &caps(), false), rows);
     }
 
     #[test]
     fn no_database_level_when_the_backend_has_none() {
         let mut nav = loaded();
         nav.set_databases(None);
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         assert_eq!(rows[0].kind, NodeKind::Schema);
         assert_eq!(rows[0].depth, 0);
         assert_eq!(rows[0].path.database, None);
@@ -820,13 +907,13 @@ mod tests {
     #[test]
     fn system_schemas_are_hidden_by_default_and_counted_consistently() {
         let nav = loaded();
-        let hidden = nav.rows("", false, &caps());
+        let hidden = nav.rows("", false, &caps(), false);
         assert!(!labels(&hidden).contains(&"pg_catalog"));
         // users, orders, one routine, one sequence.
         assert_eq!(nav.object_count(false), 4);
         assert_eq!(nav.visible_schema_count(false), 1);
 
-        let shown = nav.rows("", true, &caps());
+        let shown = nav.rows("", true, &caps(), false);
         assert!(labels(&shown).contains(&"pg_catalog"));
         assert_eq!(nav.object_count(true), 5);
         assert_eq!(nav.visible_schema_count(true), 2);
@@ -837,14 +924,14 @@ mod tests {
     #[test]
     fn the_filter_ignores_system_schemas_unless_shown() {
         let nav = loaded();
-        assert!(nav.rows("pg_class", false, &caps()).is_empty());
-        assert!(!nav.rows("pg_class", true, &caps()).is_empty());
+        assert!(nav.rows("pg_class", false, &caps(), false).is_empty());
+        assert!(!nav.rows("pg_class", true, &caps(), false).is_empty());
     }
 
     #[test]
     fn filter_keeps_the_current_database_when_a_child_matches() {
         let nav = loaded();
-        let rows = nav.rows("ORD", false, &caps());
+        let rows = nav.rows("ORD", false, &caps(), false);
         assert_eq!(labels(&rows), ["bench", "public", "orders"]);
         // `other` does not match and is not current: gone.
         assert!(!labels(&rows).contains(&"other"));
@@ -853,14 +940,14 @@ mod tests {
     #[test]
     fn filter_keeps_a_database_row_whose_own_name_matches() {
         let nav = loaded();
-        let rows = nav.rows("oth", false, &caps());
+        let rows = nav.rows("oth", false, &caps(), false);
         assert_eq!(labels(&rows), ["other"]);
     }
 
     #[test]
     fn an_empty_result_says_no_matches() {
         let nav = loaded();
-        let rows = nav.rows("zzz", false, &caps());
+        let rows = nav.rows("zzz", false, &caps(), false);
         assert!(rows.is_empty());
         assert_eq!(
             nav.empty_message("zzz", false, &caps(), rows.len())
@@ -875,7 +962,7 @@ mod tests {
         let nav = loaded();
         let before = nav.expanded.clone();
 
-        let plain = nav.rows("", false, &caps());
+        let plain = nav.rows("", false, &caps(), false);
         let group = plain
             .iter()
             .find(|n| n.kind == NodeKind::RoutineGroup)
@@ -883,7 +970,7 @@ mod tests {
         assert!(!group.expanded, "collapsed by default");
         assert!(!plain.iter().any(|n| n.kind == NodeKind::Routine));
 
-        let filtered = nav.rows("add_", false, &caps());
+        let filtered = nav.rows("add_", false, &caps(), false);
         assert_eq!(
             labels(&filtered),
             [
@@ -904,7 +991,7 @@ mod tests {
         );
 
         // Clear the filter: the group is collapsed again.
-        let again = nav.rows("", false, &caps());
+        let again = nav.rows("", false, &caps(), false);
         assert!(!again.iter().any(|n| n.kind == NodeKind::Routine));
     }
 
@@ -912,7 +999,7 @@ mod tests {
     fn a_filter_match_in_a_collapsed_schema_is_still_shown() {
         let mut nav = loaded();
         assert!(!nav.toggle(&path_of("public")));
-        let rows = nav.rows("users", false, &caps());
+        let rows = nav.rows("users", false, &caps(), false);
         assert_eq!(labels(&rows), ["bench", "public", "users"]);
         assert!(!nav.expanded.contains(&ExpandKey::Schema("public".into())));
     }
@@ -921,8 +1008,83 @@ mod tests {
     fn empty_groups_are_not_drawn() {
         let mut nav = loaded();
         nav.set_children("public", vec![table("public", "users")], vec![], vec![]);
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         assert_eq!(labels(&rows), ["bench", "public", "users", "other"]);
+    }
+
+    fn with_a_view() -> NavigatorState {
+        let mut nav = loaded();
+        let mut v = table("public", "recent_orders");
+        v.kind = RelationKind::View;
+        nav.set_children(
+            "public",
+            vec![table("public", "users"), table("public", "orders"), v],
+            vec![],
+            vec![],
+        );
+        nav
+    }
+
+    #[test]
+    fn relations_sit_under_tables_and_views_groups_with_counts() {
+        let mut nav = with_a_view();
+        let rows = nav.rows("", false, &caps(), true);
+        assert_eq!(
+            labels(&rows),
+            [
+                "bench", "public", "Tables", "users", "orders", "Views", "other"
+            ]
+        );
+        let counts: Vec<usize> = rows.iter().map(|n| n.count).collect();
+        assert_eq!(counts, [0, 0, 2, 0, 0, 1, 0]);
+        // Views is closed until opened; closing Tables hides its rows and keeps the group.
+        let views = rows.iter().find(|n| n.kind == NodeKind::ViewGroup).unwrap();
+        assert!(nav.toggle(&views.path));
+        let tables = rows
+            .iter()
+            .find(|n| n.kind == NodeKind::TableGroup)
+            .unwrap();
+        assert!(
+            !nav.toggle(&tables.path),
+            "Tables was open, so a toggle closes it"
+        );
+        assert_eq!(
+            labels(&nav.rows("", false, &caps(), true)),
+            [
+                "bench",
+                "public",
+                "Tables",
+                "Views",
+                "recent_orders",
+                "other"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filter_opens_the_group_that_holds_a_match_without_remembering_it() {
+        let mut nav = with_a_view();
+        let rows = nav.rows("recent", false, &caps(), true);
+        assert_eq!(labels(&rows), ["bench", "public", "Views", "recent_orders"]);
+        // Nothing was written to the expansion set: cleared, Views is closed again.
+        let rows = nav.rows("", false, &caps(), true);
+        assert!(!labels(&rows).contains(&"recent_orders"));
+        // A closed Tables group is also opened by a match inside it.
+        let tables = rows
+            .iter()
+            .find(|n| n.kind == NodeKind::TableGroup)
+            .unwrap();
+        nav.toggle(&tables.path);
+        assert!(labels(&nav.rows("users", false, &caps(), true)).contains(&"users"));
+    }
+
+    #[test]
+    fn an_empty_group_is_not_drawn_and_non_sql_trees_stay_flat() {
+        let nav = loaded();
+        let rows = nav.rows("", false, &caps(), true);
+        assert!(!labels(&rows).contains(&"Views"));
+        let flat = nav.rows("", false, &caps(), false);
+        assert!(!labels(&flat).contains(&"Tables"));
     }
 
     #[test]
@@ -931,7 +1093,7 @@ mod tests {
         let mut c = caps();
         c.reports_routines = false;
         c.reports_sequences = false;
-        let rows = nav.rows("", false, &c);
+        let rows = nav.rows("", false, &c, false);
         assert_eq!(
             labels(&rows),
             ["bench", "public", "users", "orders", "other"]
@@ -941,7 +1103,7 @@ mod tests {
     #[test]
     fn groups_are_collapsed_by_default_and_toggle_independently() {
         let mut nav = loaded();
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         let routines = rows
             .iter()
             .find(|n| n.kind == NodeKind::RoutineGroup)
@@ -949,7 +1111,7 @@ mod tests {
             .path
             .clone();
         assert!(nav.toggle(&routines));
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         assert!(labels(&rows).contains(&"Add_Items(a integer, b integer)"));
         assert!(!labels(&rows).contains(&"users_id_seq"));
         assert_eq!(
@@ -1018,7 +1180,7 @@ mod tests {
     #[test]
     fn selection_names_only_objects() {
         let nav = loaded();
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         let users = rows.iter().find(|n| n.label == "users").unwrap();
         assert_eq!(
             users.object(),
@@ -1049,7 +1211,7 @@ mod tests {
             ],
             vec![],
         );
-        let filtered = nav.rows("f", false, &caps());
+        let filtered = nav.rows("f", false, &caps(), false);
         let ids: Vec<_> = filtered
             .iter()
             .filter_map(|n| match n.object() {
@@ -1076,7 +1238,7 @@ mod tests {
             "public",
             (vec![table("public", "old")], vec![], vec![])
         ));
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         assert!(labels(&rows).contains(&"new"));
         assert!(!labels(&rows).contains(&"old"));
         assert!(!nav.busy());
@@ -1165,7 +1327,7 @@ mod tests {
         let bench = NodePath::database("bench");
         assert!(!nav.toggle(&bench));
         nav.set_databases(Some(vec![db("bench", true), db("other", false)]));
-        let rows = nav.rows("", false, &caps());
+        let rows = nav.rows("", false, &caps(), false);
         assert_eq!(labels(&rows), ["bench", "other"]);
         assert!(nav.toggle(&bench));
     }

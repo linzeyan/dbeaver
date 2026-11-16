@@ -55,6 +55,44 @@ export component GridArea {
     }
 }
 
+// Under the grid: the counts, and the SQL that produced the page (one line, cut in the middle).
+// There is no page size or pager: the grid pages by scrolling.
+component GridFooter inherits Rectangle {
+    height: 26px;
+    background: Theme.surface-canvas;
+
+    Rectangle {
+        height: 1px;
+        background: Theme.border-hairline;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        spacing: Theme.space-m;
+
+        Text {
+            text: ContentState.footer-counts;
+            color: Theme.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            accessible-role: text;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: ContentState.footer-sql;
+            color: Theme.text-data-faint;
+            font-size: 11px;
+            font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+        }
+    }
+}
+
 // The Content tab: filter bar above the grid, the grid below.
 export component ContentPane {
     VerticalLayout {
@@ -130,6 +168,8 @@ export component ContentPane {
                 }
             }
         }
+
+        if ContentState.has-result && ContentState.footer-counts != "": GridFooter { }
 
         if EditUi.has-staged: EditBar { }
 

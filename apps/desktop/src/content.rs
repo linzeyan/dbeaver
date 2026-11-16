@@ -96,6 +96,22 @@ pub fn order_by(dialect: &Dialect, sort: &Sort) -> String {
     )
 }
 
+/// The ORDER BY field as the query takes it: trimmed, and without a leading `ORDER BY` the user
+/// may have typed out of habit.
+pub fn clean_order(text: &str) -> String {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(r) = lower.strip_prefix("order")
+        && r.starts_with(char::is_whitespace)
+        && let Some(r) = r.trim_start().strip_prefix("by")
+        && r.starts_with(char::is_whitespace)
+    {
+        // `to_ascii_lowercase` keeps byte lengths, so the tail of `t` is the same text.
+        return t[t.len() - r.len()..].trim().to_owned();
+    }
+    t.to_owned()
+}
+
 /// 0 none, 1 ascending, 2 descending: what the header draws for column `name`.
 pub fn sort_code(sort: Option<&Sort>, name: &str) -> i32 {
     match sort {
@@ -169,21 +185,8 @@ pub fn group_digits(n: usize) -> String {
     out
 }
 
-/// The text of a WHERE clause for the status bar, cut to a length that leaves room for the rest.
-pub fn where_for_status(text: &str) -> String {
-    let one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() > 60 {
-        let cut: String = one_line.chars().take(59).collect();
-        format!("{cut}…")
-    } else {
-        one_line
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct StatusInfo {
-    pub connection: String,
-    pub where_text: String,
     pub rows: usize,
     pub exhausted: bool,
     pub capped: bool,
@@ -192,18 +195,11 @@ pub struct StatusInfo {
     pub stopped: bool,
 }
 
-/// `<connection> │ WHERE … · 12,345 rows · 87 ms` and the trailing notes.
-pub fn status_line(s: &StatusInfo) -> String {
-    let mut out = s.connection.clone();
-    out.push_str(" │ ");
-    if !s.where_text.trim().is_empty() {
-        out.push_str("WHERE ");
-        out.push_str(&where_for_status(&s.where_text));
-        out.push_str(" · ");
-    }
+/// The grid footer's first part: `12,345 rows · 87 ms` and the trailing notes.
+pub fn counts_line(s: &StatusInfo) -> String {
     // `+` while the cursor has more: the number is what has been fetched, not a total.
     let plus = if s.exhausted || s.capped { "" } else { "+" };
-    out.push_str(&format!("{}{plus} rows", group_digits(s.rows)));
+    let mut out = format!("{}{plus} rows", group_digits(s.rows));
     if s.capped {
         out.push_str(&format!(" · first {} rows", group_digits(MAX_ROWS)));
     }
@@ -217,6 +213,13 @@ pub fn status_line(s: &StatusInfo) -> String {
         out.push_str(" · stopped");
     }
     out
+}
+
+/// The statement that produced the page, on one line and cut in the middle (its head says what it
+/// reads, its tail says how it is ordered and limited).
+pub fn footer_sql(statement: &str) -> String {
+    let one_line = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::state::navigator::middle_truncate(&one_line, 110)
 }
 
 // ---- filter rows ------------------------------------------------------------------------------
@@ -379,6 +382,10 @@ struct State {
     conn: Option<Arc<Connection>>,
     target: Option<Target>,
     sort: Option<Sort>,
+    /// The ORDER BY field's text (without the keywords): the one truth for the order. A header
+    /// click writes its column into it; typing in it forgets the header arrow, which would no
+    /// longer say what the text does.
+    order: String,
     filter: FilterState,
     columns: Option<Vec<FilterColumn>>,
     phase: Phase,
@@ -403,6 +410,7 @@ impl State {
             conn: None,
             target: None,
             sort: None,
+            order: String::new(),
             filter: FilterState::default(),
             columns: None,
             phase: Phase::Idle,
@@ -917,8 +925,8 @@ fn begin_load(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>) {
         let (Some(conn), Some(target)) = (st.conn.clone(), st.target.clone()) else {
             return;
         };
-        let order = match (&st.sort, conn.dialect()) {
-            (Some(sort), Some(dialect)) => Some(order_by(dialect, sort)),
+        let order = match (clean_order(&st.order), conn.dialect()) {
+            (text, Some(_)) if !text.is_empty() => Some(text),
             _ => None,
         };
         let filter = if st.filter.rows.is_empty() && !st.filter.named.is_empty() {
@@ -1228,7 +1236,7 @@ fn sort_clicked(shell: &Rc<Shell>, column: i32) {
         let Some(dialect) = st.conn.as_ref().and_then(|c| c.dialect()) else {
             return;
         };
-        let _ = dialect;
+        let dialect = *dialect;
         let schema = tc.model.schema();
         let Some(field) = usize::try_from(column)
             .ok()
@@ -1237,6 +1245,11 @@ fn sort_clicked(shell: &Rc<Shell>, column: i32) {
             return;
         };
         st.sort = next_sort(st.sort.as_ref(), field.name());
+        st.order = st
+            .sort
+            .as_ref()
+            .map(|s| order_by(&dialect, s))
+            .unwrap_or_default();
     }
     invalidate_inflight(&tc);
     begin_load(shell, tab, &tc);
@@ -1450,6 +1463,9 @@ fn push_content(shell: &Rc<Shell>) {
     g.set_filter_columns(ModelRc::from(Rc::new(VecModel::from(names))));
     g.set_filter_ops(ModelRc::from(Rc::new(VecModel::from(ops))));
     g.set_custom_only(dialect.is_none());
+    if g.get_order_by().as_str() != st.order {
+        g.set_order_by(st.order.as_str().into());
+    }
     g.set_watch_available(matches!(scheme.as_deref(), Some("etcd" | "etcds")));
     g.set_custom_hint(custom_hint(scheme.as_deref().unwrap_or("")).into());
     let has_rows = !st.filter.rows.is_empty();
@@ -1465,10 +1481,12 @@ fn push_content(shell: &Rc<Shell>) {
 
     // The status bar says what the result is while Content is showing it.
     if view == ViewTab::Content && loaded {
-        ui.set_status_left(
-            status_line(&StatusInfo {
-                connection: title,
-                where_text: st.where_text.clone(),
+        // The status bar keeps the connection; the counts and the statement are the grid's footer.
+        ui.set_status_left(title.into());
+    }
+    g.set_footer_counts(
+        if loaded && !not_a_table && st.error.is_none() {
+            counts_line(&StatusInfo {
                 rows: tc.model.rows(),
                 exhausted: st.exhausted,
                 capped: st.capped,
@@ -1476,9 +1494,12 @@ fn push_content(shell: &Rc<Shell>) {
                 loading_more: st.phase == Phase::Fetching && tc.model.rows() > 0,
                 stopped: st.stopped && st.error.is_none(),
             })
-            .into(),
-        );
-    }
+        } else {
+            String::new()
+        }
+        .into(),
+    );
+    g.set_footer_sql(footer_sql(&st.statement).into());
     ui.set_status_busy(st.phase != Phase::Idle);
 }
 
@@ -1525,6 +1546,16 @@ fn capture(tc: &TabContent, selected: Option<(usize, usize)>) -> ViewState {
 
 /// Puts a history entry's filter, order and cell into the state, to be used by the next load.
 fn apply_view(st: &mut State, v: &ViewState) {
+    st.order = match (&v.sort, st.conn.as_ref().and_then(|c| c.dialect())) {
+        (Some((column, desc)), Some(dialect)) => order_by(
+            dialect,
+            &Sort {
+                column: column.clone(),
+                dir: if *desc { SortDir::Desc } else { SortDir::Asc },
+            },
+        ),
+        _ => String::new(),
+    };
     st.sort = v.sort.as_ref().map(|(column, desc)| Sort {
         column: column.clone(),
         dir: if *desc { SortDir::Desc } else { SortDir::Asc },
@@ -1939,6 +1970,16 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
             })
         }
     });
+    g.on_order_edited({
+        let shell = shell.clone();
+        move |text| {
+            with_active(&shell, |tc| {
+                let mut st = tc.st.borrow_mut();
+                st.order = text.to_string();
+                st.sort = None;
+            })
+        }
+    });
     g.on_custom_edited({
         let shell = shell.clone();
         move |text| {
@@ -2124,45 +2165,52 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_reads_as_the_brief_says() {
+    fn the_counts_line_reads_as_the_brief_says() {
         let mut s = StatusInfo {
-            connection: "bench".into(),
-            where_text: "amount > 5".into(),
             rows: 12345,
             exhausted: true,
             millis: Some(87),
             ..StatusInfo::default()
         };
-        assert_eq!(
-            status_line(&s),
-            "bench │ WHERE amount > 5 · 12,345 rows · 87 ms"
-        );
-        s.where_text.clear();
+        assert_eq!(counts_line(&s), "12,345 rows · 87 ms");
         s.exhausted = false;
         s.loading_more = true;
-        assert_eq!(
-            status_line(&s),
-            "bench │ 12,345+ rows · 87 ms · loading more…"
-        );
+        assert_eq!(counts_line(&s), "12,345+ rows · 87 ms · loading more…");
         s.loading_more = false;
         s.stopped = true;
-        assert!(status_line(&s).ends_with(" · stopped"));
+        assert!(counts_line(&s).ends_with(" · stopped"));
         s.stopped = false;
         s.rows = MAX_ROWS;
         s.capped = true;
         assert_eq!(
-            status_line(&s),
-            "bench │ 1,000,000 rows · first 1,000,000 rows · 87 ms"
+            counts_line(&s),
+            "1,000,000 rows · first 1,000,000 rows · 87 ms"
         );
     }
 
     #[test]
-    fn a_long_where_is_cut_for_the_status_bar() {
-        let long = format!("a = '{}'", "x".repeat(200));
-        let cut = where_for_status(&long);
-        assert_eq!(cut.chars().count(), 60);
-        assert!(cut.ends_with('…'));
-        assert_eq!(where_for_status("a\n  =   1"), "a = 1");
+    fn the_footer_statement_is_one_line_cut_in_the_middle() {
+        assert_eq!(
+            footer_sql("SELECT *\n  FROM t\n ORDER BY id"),
+            "SELECT * FROM t ORDER BY id"
+        );
+        let long = format!("SELECT {} FROM t ORDER BY id LIMIT 1000", "a, ".repeat(100));
+        let cut = footer_sql(&long);
+        assert!(cut.chars().count() <= 110, "{cut}");
+        assert!(
+            cut.starts_with("SELECT a,") && cut.ends_with("LIMIT 1000"),
+            "{cut}"
+        );
+        assert!(cut.contains('…'));
+    }
+
+    #[test]
+    fn the_order_by_text_loses_a_typed_keyword() {
+        assert_eq!(clean_order("  name DESC "), "name DESC");
+        assert_eq!(clean_order("ORDER BY name, id"), "name, id");
+        assert_eq!(clean_order("order   by x"), "x");
+        assert_eq!(clean_order("ordering"), "ordering");
+        assert_eq!(clean_order(""), "");
     }
 
     fn columns() -> Vec<FilterColumn> {

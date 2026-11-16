@@ -4,6 +4,7 @@ import { GridArea } from "contentpane.slint";
 import { QueryUi, BufferItem, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow } from "query-state.slint";
 import { SqlEditor } from "editor.slint";
 import { HistoryPanel } from "history-panel.slint";
+import { IconButton } from "iconbutton.slint";
 
 component BufferTab {
     in property <BufferItem> item;
@@ -108,10 +109,12 @@ component BufferTab {
     }
 }
 
-component OutcomeLine {
+// One row of the Summary: # · status chip · statement (and the server's message when it failed)
+// · rows returned · rows affected · time. Clicking opens that statement's result.
+component SummaryRow {
     in property <OutcomeRow> line;
 
-    height: 22px;
+    height: 26px;
 
     Rectangle {
         background: root.line.selected ? Theme.surface-overlay : (area.has-hover ? Theme.surface-raised : transparent);
@@ -119,51 +122,274 @@ component OutcomeLine {
         area := TouchArea {
             clicked => {
                 QueryUi.outcome-selected(root.line.index);
+                QueryUi.showing-summary = false;
             }
             accessible-role: button;
             accessible-label: "Statement " + (root.line.index + 1) + ": " + root.line.result;
+            accessible-action-default => {
+                QueryUi.outcome-selected(root.line.index);
+                QueryUi.showing-summary = false;
+            }
+        }
+
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.border-hairline;
         }
 
         HorizontalLayout {
-            padding-left: Theme.space-s;
-            padding-right: Theme.space-s;
+            padding-left: Theme.space-m;
+            padding-right: Theme.space-m;
             spacing: Theme.space-m;
 
             Text {
-                width: 24px;
+                width: 28px;
                 text: "" + (root.line.index + 1);
                 color: Theme.text-tertiary;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: 64px;
+
+                Rectangle {
+                    height: 18px;
+                    width: min(parent.width, chip.preferred-width + 14px);
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: root.line.status == "error" ? Theme.semantic-danger.with-alpha(0.14) : (root.line.status == "ok" ? Theme.accent-execute.with-alpha(0.14) : Theme.surface-overlay);
+
+                    chip := Text {
+                        text: root.line.status;
+                        color: root.line.status == "error" ? Theme.semantic-danger-text : (root.line.status == "ok" ? Theme.accent-execute : Theme.text-secondary);
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: Theme.space-m;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.line.text;
+                    color: Theme.text-primary;
+                    font-size: 11px;
+                    font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.line.failed: Text {
+                    horizontal-stretch: 1;
+                    text: root.line.result;
+                    color: Theme.semantic-danger-text;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            Text {
+                width: 72px;
+                text: root.line.returned;
+                color: Theme.text-secondary;
                 font-size: 11px;
                 vertical-alignment: center;
                 horizontal-alignment: right;
             }
 
             Text {
-                horizontal-stretch: 1;
-                text: root.line.text;
-                color: Theme.text-primary;
+                width: 72px;
+                text: root.line.affected;
+                color: Theme.text-secondary;
                 font-size: 11px;
-                font-family: Platform.os == OperatingSystemType.macos ? "Menlo" : (Platform.os == OperatingSystemType.windows ? "Consolas" : "monospace");
                 vertical-alignment: center;
-                overflow: elide;
+                horizontal-alignment: right;
             }
 
             Text {
-                width: 220px;
-                text: root.line.result;
-                color: root.line.failed ? Theme.semantic-danger-text : Theme.text-secondary;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-
-            Text {
-                width: 64px;
+                width: 72px;
                 text: root.line.millis;
                 color: Theme.text-tertiary;
                 font-size: 11px;
                 vertical-alignment: center;
                 horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+component SummaryHeadCell {
+    in property <string> text;
+    in property <TextHorizontalAlignment> align: left;
+    Text {
+        width: parent.width;
+        text: root.text;
+        color: Theme.text-tertiary;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: root.align;
+        vertical-alignment: center;
+    }
+}
+
+component SummaryTable inherits Rectangle {
+    background: Theme.surface-canvas;
+
+    VerticalLayout {
+        Rectangle {
+            height: 26px;
+            background: Theme.surface-raised;
+
+            HorizontalLayout {
+                padding-left: Theme.space-m;
+                padding-right: Theme.space-m;
+                spacing: Theme.space-m;
+                SummaryHeadCell {
+                    width: 28px;
+                    text: "#";
+                }
+
+                SummaryHeadCell {
+                    width: 64px;
+                    text: "Status";
+                }
+
+                SummaryHeadCell {
+                    horizontal-stretch: 1;
+                    text: "Statement";
+                }
+
+                SummaryHeadCell {
+                    width: 72px;
+                    text: "Returned";
+                    align: right;
+                }
+
+                SummaryHeadCell {
+                    width: 72px;
+                    text: "Affected";
+                    align: right;
+                }
+
+                SummaryHeadCell {
+                    width: 72px;
+                    text: "Time";
+                    align: right;
+                }
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for entry in QueryUi.outcomes: SummaryRow {
+                line: entry;
+            }
+        }
+    }
+}
+
+component ResultTab {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+
+    preferred-width: lbl.preferred-width + 20px;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        y: 3px;
+        height: parent.height - 6px;
+        border-radius: 5px;
+        background: root.active ? Theme.surface-canvas : (ta.has-hover ? Theme.surface-overlay : transparent);
+        border-width: root.active ? 1px : 0px;
+        border-color: Theme.border-hairline;
+
+        lbl := Text {
+            text: root.text;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+        accessible-role: tab;
+        accessible-label: root.text;
+        accessible-checkable: true;
+        accessible-checked: root.active;
+        accessible-action-default => {
+            root.clicked();
+        }
+    }
+}
+
+// Result tabs (one per statement that returned rows), Summary, and the Collapse button.
+component ResultsStrip inherits Rectangle {
+    height: 28px;
+    background: Theme.surface-raised;
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border-hairline;
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Theme.border-hairline;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-xs;
+        padding-right: Theme.space-xs;
+        spacing: 2px;
+
+        for entry in QueryUi.outcomes: ResultTab {
+            visible: entry.has-rows;
+            width: entry.has-rows ? self.preferred-width : 0px;
+            text: "Result " + (entry.index + 1);
+            active: !QueryUi.showing-summary && entry.selected && !QueryUi.results-collapsed;
+            clicked => {
+                QueryUi.outcome-selected(entry.index);
+                QueryUi.showing-summary = false;
+                QueryUi.results-collapsed = false;
+            }
+        }
+
+        ResultTab {
+            text: "Summary";
+            visible: QueryUi.outcomes.length > 0;
+            width: QueryUi.outcomes.length > 0 ? self.preferred-width : 0px;
+            active: QueryUi.showing-summary && !QueryUi.results-collapsed;
+            clicked => {
+                QueryUi.showing-summary = true;
+                QueryUi.results-collapsed = false;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        IconButton {
+            icon: QueryUi.results-collapsed ? @image-url("icons/chevron-up.svg") : @image-url("icons/chevron-down.svg");
+            text: QueryUi.results-collapsed ? "Expand" : "Collapse";
+            label: QueryUi.results-collapsed ? "Expand results" : "Collapse results";
+            clicked => {
+                QueryUi.results-collapsed = !QueryUi.results-collapsed;
             }
         }
     }
@@ -257,16 +483,16 @@ export component QueryPane {
             }
         }
 
-        // Toolbar: Run and Stop share one slot.
+        // Toolbar, dbx order: Run (Stop takes its slot while running), Run Script, Explain, Format,
+        // then History at the right. Icons from ui/icons, labels stay the accessible names.
         HorizontalLayout {
             padding: Theme.space-s;
-            spacing: Theme.space-s;
-            Button {
-                width: 76px;
+            spacing: Theme.space-xs;
+            IconButton {
+                icon: QueryUi.running ? @image-url("icons/square.svg") : @image-url("icons/play.svg");
+                tint: QueryUi.running ? Theme.semantic-danger : Theme.accent-execute;
                 text: QueryUi.running ? "Stop" : "Run";
-                primary: !QueryUi.running;
                 enabled: QueryUi.running || QueryUi.can-run;
-                accessible-label: QueryUi.running ? "Stop" : "Run";
                 clicked => {
                     if QueryUi.running {
                         QueryUi.stop();
@@ -276,30 +502,30 @@ export component QueryPane {
                 }
             }
 
-            Button {
+            IconButton {
+                icon: @image-url("icons/list-video.svg");
                 text: "Run Script";
                 enabled: QueryUi.can-run;
-                accessible-label: "Run Script";
                 clicked => {
                     QueryUi.run-script();
                 }
             }
 
-            Button {
-                text: "Format";
-                enabled: QueryUi.can-run && QueryUi.can-format;
-                accessible-label: "Format";
+            IconButton {
+                icon: @image-url("icons/git-branch.svg");
+                text: "Explain";
+                enabled: QueryUi.can-run && QueryUi.can-explain && !QueryUi.running;
                 clicked => {
-                    QueryUi.format();
+                    QueryUi.explain();
                 }
             }
 
-            Button {
-                text: "Explain";
-                enabled: QueryUi.can-run && QueryUi.can-explain && !QueryUi.running;
-                accessible-label: "Explain";
+            IconButton {
+                icon: @image-url("icons/text-align-start.svg");
+                text: "Format";
+                enabled: QueryUi.can-run && QueryUi.can-format;
                 clicked => {
-                    QueryUi.explain();
+                    QueryUi.format();
                 }
             }
 
@@ -307,16 +533,19 @@ export component QueryPane {
                 horizontal-stretch: 1;
             }
 
-            Button {
+            IconButton {
+                icon: @image-url("icons/clock-fading.svg");
                 text: "History";
-                accessible-label: "History and Favorites";
+                label: "History and Favorites";
+                active: QueryUi.history-open;
                 clicked => {
                     QueryUi.history-open = !QueryUi.history-open;
                     QueryUi.panel-toggled();
                 }
             }
 
-            if QueryUi.has-plan: Button {
+            if QueryUi.has-plan: IconButton {
+                icon: @image-url("icons/git-branch.svg");
                 text: QueryUi.showing-plan ? "Show Result" : "Show Plan";
                 clicked => {
                     QueryUi.showing-plan = !QueryUi.showing-plan;
@@ -340,41 +569,28 @@ export component QueryPane {
             background: Theme.border-hairline;
         }
 
-        // Run Script: one line per statement.
-        if QueryUi.outcomes.length > 0: Rectangle {
-            height: min(QueryUi.outcomes.length * 22px, 132px) + 1px;
-            background: Theme.surface-canvas;
+        ResultsStrip { }
 
-            ListView {
-                width: parent.width;
-                height: parent.height - 1px;
-                for entry in QueryUi.outcomes: OutcomeLine {
-                    line: entry;
-                }
-            }
-
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                background: Theme.border-hairline;
-            }
-        }
-
-        Rectangle {
+        if !QueryUi.results-collapsed: Rectangle {
             vertical-stretch: 2;
             min-height: 80px;
 
-            if QueryUi.showing-plan && QueryUi.has-plan: PlanView {
+            if QueryUi.showing-summary && QueryUi.outcomes.length > 0: SummaryTable {
                 width: parent.width;
                 height: parent.height;
             }
 
-            if !(QueryUi.showing-plan && QueryUi.has-plan) && QueryUi.has-result: GridArea {
+            if !QueryUi.showing-summary && QueryUi.showing-plan && QueryUi.has-plan: PlanView {
                 width: parent.width;
                 height: parent.height;
             }
 
-            if !(QueryUi.showing-plan && QueryUi.has-plan) && !QueryUi.has-result && QueryUi.message != "": Text {
+            if !QueryUi.showing-summary && !(QueryUi.showing-plan && QueryUi.has-plan) && QueryUi.has-result: GridArea {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            if !QueryUi.showing-summary && !(QueryUi.showing-plan && QueryUi.has-plan) && !QueryUi.has-result && QueryUi.message != "": Text {
                 text: QueryUi.message;
                 color: QueryUi.message-is-error ? Theme.semantic-danger-text : Theme.text-data-faint;
                 font-size: 13px;

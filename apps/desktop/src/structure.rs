@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(rows("referenced_by"), 0);
         // The primary-key column carries the badge.
         let columns = v.sections.iter().find(|s| s.id == "columns").unwrap();
-        assert_eq!(columns.rows[0][0], "🔑");
+        assert_eq!(columns.rows[0][0], "PK");
         assert!(v.sections.iter().any(|s| s.id == "ddl" && s.text.is_some()));
 
         // The parent sees the child's key pointing at it.

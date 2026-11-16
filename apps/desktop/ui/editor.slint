@@ -37,10 +37,40 @@ export component SqlEditor inherits Rectangle {
     private property <length> line-height: input.font-metrics.ascent - input.font-metrics.descent;
     private property <length> popup-x: scroll.x + input.cursor-x + scroll.content-x;
     private property <length> popup-y: scroll.y + input.cursor-y + scroll.content-y;
-    scroll := ScrollView {
-        x: Theme.space-s;
+    // Line numbers and the current line's tint. The numbers are one Text set in the editor's own
+    // font, so they line up with the input's lines as long as no line is taller than the font
+    // (a CJK line is checked by the `query` screenshot scenario). No wrapping: one number per line.
+    private property <length> gutter-width: 40px;
+    Rectangle {
+        x: root.gutter-width + Theme.space-xs;
+        y: Theme.space-xs + input.cursor-y + scroll.content-y;
+        width: parent.width - self.x;
+        height: root.line-height;
+        background: Theme.accent-selection.with-alpha(0.07);
+    }
+
+    Rectangle {
+        x: 0px;
         y: Theme.space-xs;
-        width: parent.width - 2 * Theme.space-s;
+        width: root.gutter-width;
+        height: parent.height - 2 * Theme.space-xs;
+        clip: true;
+
+        Text {
+            y: scroll.content-y;
+            width: parent.width - Theme.space-s;
+            text: QueryUi.line-numbers(input.text);
+            color: Theme.text-data-faint;
+            font-size: QueryUi.editor-font-size;
+            font-family: root.font-family;
+            horizontal-alignment: right;
+        }
+    }
+
+    scroll := ScrollView {
+        x: root.gutter-width + Theme.space-xs + Theme.space-xs;
+        y: Theme.space-xs;
+        width: parent.width - self.x - Theme.space-s;
         height: parent.height - 2 * Theme.space-xs;
         content-width: max(self.visible-width, input.preferred-width);
         content-height: max(self.visible-height, input.preferred-height);

@@ -1,10 +1,11 @@
 import { LineEdit, ListView, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { DdlUi } from "sheet.slint";
+import { IconButton } from "iconbutton.slint";
 
 // One line of the tree. `kind`: 0 current database, 1 other database, 2 schema, 3 table
 // (and other relations), 4 view, 5 materialized view, 6 routines group, 7 routine,
-// 8 sequences group, 9 sequence.
+// 8 sequences group, 9 sequence, 10 tables group, 11 views group.
 export struct NavRow {
     label: string,
     depth: int,
@@ -12,6 +13,8 @@ export struct NavRow {
     expanded: bool,
     expandable: bool,
     selected: bool,
+    // How many objects a kind group holds; 0 on every other row.
+    count: int,
 }
 
 // What the sidebar shows and does. Rust owns the tree; these are a projection of it.
@@ -45,23 +48,27 @@ export global NavState {
     callback drop-database(int);
     callback drop-selected();
 
-    public pure function glyph(kind: int) -> string {
-        if kind == 0 || kind == 1 || kind == 2 {
-            return "⛁";
+    // The Lucide icon for a row kind (ui/icons).
+    public pure function icon(kind: int) -> image {
+        if kind == 0 || kind == 1 {
+            return @image-url("icons/database.svg");
         }
-        if kind == 3 {
-            return "▤";
+        if kind == 2 {
+            return @image-url("icons/folder.svg");
         }
-        if kind == 4 {
-            return "◉";
+        if kind == 4 || kind == 11 {
+            return @image-url("icons/eye.svg");
         }
         if kind == 5 {
-            return "◎";
+            return @image-url("icons/layers.svg");
         }
         if kind == 6 || kind == 7 {
-            return "ƒ";
+            return @image-url("icons/square-function.svg");
         }
-        return "#";
+        if kind == 8 || kind == 9 {
+            return @image-url("icons/list-ordered.svg");
+        }
+        return @image-url("icons/table-2.svg");
     }
 }
 
@@ -82,12 +89,13 @@ component Row {
             // Disclosure. Rows that cannot expand keep the width so labels line up.
             Rectangle {
                 width: 14px;
-                if root.entry.expandable: Text {
-                    text: root.entry.expanded ? "▾" : "▸";
-                    color: Theme.text-secondary;
-                    font-size: 11px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                if root.entry.expandable: Image {
+                    source: root.entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    colorize: Theme.text-secondary;
+                    width: 12px;
+                    height: 12px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
                 }
                 disclosure := TouchArea {
                     enabled: root.entry.expandable;
@@ -97,13 +105,15 @@ component Row {
                 }
             }
 
-            Text {
+            Rectangle {
                 width: 14px;
-                text: NavState.glyph(root.entry.kind);
-                color: root.entry.kind == 1 ? Theme.text-tertiary : Theme.text-secondary;
-                font-size: 12px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+                Image {
+                    source: NavState.icon(root.entry.kind);
+                    colorize: root.entry.kind == 1 ? Theme.text-tertiary : (root.entry.kind == 4 || root.entry.kind == 5 || root.entry.kind == 11 ? Theme.accent-selection : Theme.text-secondary);
+                    width: 14px;
+                    height: 14px;
+                    y: (parent.height - self.height) / 2;
+                }
             }
 
             Text {
@@ -113,7 +123,14 @@ component Row {
                 overflow: elide;
                 color: root.entry.kind == 1 ? Theme.text-secondary : Theme.text-primary;
                 font-size: 12px;
-                font-weight: (root.entry.kind == 0 || root.entry.kind == 6 || root.entry.kind == 8) ? 600 : 400;
+                font-weight: (root.entry.kind == 0 || root.entry.kind == 6 || root.entry.kind == 8 || root.entry.kind == 10 || root.entry.kind == 11) ? 600 : 400;
+                vertical-alignment: center;
+            }
+
+            if root.entry.count > 0: Text {
+                text: root.entry.count;
+                color: Theme.text-tertiary;
+                font-size: 11px;
                 vertical-alignment: center;
             }
         }
@@ -213,12 +230,62 @@ export component Navigator inherits Rectangle {
     }
 
     VerticalLayout {
-        padding-top: Theme.space-s;
+        // Header, dbx style: what the tree holds on the left, its actions as icons on the right.
+        HorizontalLayout {
+            height: 34px;
+            padding-left: Theme.space-m;
+            padding-right: Theme.space-xs;
+            spacing: 2px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: NavState.busy ? "Loading…" : NavState.count-text;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+                accessible-role: text;
+            }
+
+            if NavState.can-write: IconButton {
+                icon: @image-url("icons/plus.svg");
+                label: "New Table";
+                clicked => {
+                    DdlUi.new-table();
+                }
+            }
+
+            if NavState.can-write: IconButton {
+                icon: @image-url("icons/minus.svg");
+                label: "Drop selected";
+                enabled: NavState.can-drop-selected;
+                clicked => {
+                    NavState.drop-selected();
+                }
+            }
+
+            IconButton {
+                icon: @image-url("icons/refresh-cw.svg");
+                label: "Refresh";
+                clicked => {
+                    NavState.refresh();
+                }
+            }
+        }
 
         HorizontalLayout {
             padding-left: Theme.space-s;
             padding-right: Theme.space-s;
             padding-bottom: Theme.space-s;
+            spacing: Theme.space-xs;
+
+            Image {
+                source: @image-url("icons/search.svg");
+                colorize: Theme.text-tertiary;
+                width: 14px;
+                height: 14px;
+                y: (parent.height - self.height) / 2 - 2px;
+            }
 
             LineEdit {
                 placeholder-text: "Filter";
@@ -262,54 +329,6 @@ export component Navigator inherits Rectangle {
             for entry[index] in NavState.rows: Row {
                 entry: entry;
                 index: index;
-            }
-        }
-
-        Rectangle {
-            height: 1px;
-            background: Theme.border-hairline;
-        }
-
-        HorizontalLayout {
-            height: 32px;
-            padding-left: Theme.space-m;
-            padding-right: Theme.space-s;
-            spacing: Theme.space-xs;
-
-            Text {
-                horizontal-stretch: 1;
-                text: NavState.busy ? "Loading…" : NavState.count-text;
-                color: Theme.text-secondary;
-                font-size: 11px;
-                vertical-alignment: center;
-                accessible-role: text;
-            }
-
-            if NavState.can-write: Button {
-                text: "+";
-                width: 28px;
-                accessible-label: "New Table";
-                clicked => {
-                    DdlUi.new-table();
-                }
-            }
-
-            if NavState.can-write: Button {
-                text: "−";
-                width: 28px;
-                enabled: NavState.can-drop-selected;
-                accessible-label: "Drop selected";
-                clicked => {
-                    NavState.drop-selected();
-                }
-            }
-
-            Button {
-                text: "Refresh";
-                accessible-label: "Refresh";
-                clicked => {
-                    NavState.refresh();
-                }
             }
         }
     }

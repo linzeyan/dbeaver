@@ -1,6 +1,8 @@
 import { LineEdit, ComboBox, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ContentState } from "content-state.slint";
+import { EditUi } from "editbar.slint";
+import { IconButton } from "iconbutton.slint";
 
 component Label {
     in property <string> text;
@@ -105,8 +107,9 @@ export component FilterBar {
             first: i == 0;
         }
 
-        // The Custom field: the database's own language, sent as typed. While condition rows
-        // exist it shows what they compose and is read-only.
+        // One row, dbx style: WHERE, ORDER BY, then the actions. The Custom field is the database's
+        // own language, sent as typed; while condition rows exist it shows what they compose and
+        // is read-only. ORDER BY is free text too (header clicks write into it).
         HorizontalLayout {
             spacing: Theme.space-xs;
 
@@ -115,7 +118,8 @@ export component FilterBar {
             }
 
             LineEdit {
-                horizontal-stretch: 1;
+                horizontal-stretch: 3;
+                min-width: 120px;
                 text: ContentState.custom;
                 enabled: !ContentState.custom-read-only;
                 read-only: ContentState.custom-read-only;
@@ -129,11 +133,70 @@ export component FilterBar {
                 }
             }
 
-            if ContentState.filter-rows.length == 0 && !ContentState.custom-only: Button {
-                text: "+";
-                accessible-label: "Add a condition";
+            if ContentState.filter-rows.length == 0 && !ContentState.custom-only: IconButton {
+                icon: @image-url("icons/plus.svg");
+                label: "Add a condition";
                 clicked => {
                     ContentState.filter-add();
+                }
+            }
+
+            if !ContentState.custom-only: Label {
+                text: "ORDER BY";
+                width: 62px;
+            }
+
+            if !ContentState.custom-only: LineEdit {
+                horizontal-stretch: 2;
+                min-width: 100px;
+                text: ContentState.order-by;
+                accessible-label: "ORDER BY";
+                placeholder-text: "e.g. name DESC, id";
+                edited(text) => {
+                    ContentState.order-edited(text);
+                }
+                accepted => {
+                    ContentState.filter-apply();
+                }
+            }
+
+            IconButton {
+                icon: @image-url("icons/refresh-cw.svg");
+                text: "Refresh";
+                label: "Reload rows";
+                clicked => {
+                    ContentState.filter-apply();
+                }
+            }
+
+            IconButton {
+                icon: @image-url("icons/plus.svg");
+                text: "Add Row";
+                label: "Add a row";
+                enabled: EditUi.editable;
+                clicked => {
+                    EditUi.add-row();
+                }
+            }
+
+            IconButton {
+                icon: @image-url("icons/check.svg");
+                text: "Save";
+                label: "Commit edits";
+                enabled: EditUi.has-staged;
+                tint: EditUi.has-staged ? Theme.accent-execute : Theme.text-secondary;
+                clicked => {
+                    EditUi.save();
+                }
+            }
+
+            IconButton {
+                icon: @image-url("icons/rotate-ccw.svg");
+                text: "Discard";
+                label: "Roll back edits";
+                enabled: EditUi.has-staged;
+                clicked => {
+                    EditUi.discard();
                 }
             }
         }

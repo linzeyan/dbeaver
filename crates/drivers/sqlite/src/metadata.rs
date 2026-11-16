@@ -193,7 +193,18 @@ pub(crate) fn columns(
             computed: None,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut columns: Vec<ColumnInfo> = rows.collect::<Result<_, _>>()?;
+    // `INTEGER PRIMARY KEY` is the rowid itself: PRAGMA says `notnull = 0` for it, but a NULL
+    // stored there is replaced by the next rowid, so it can never be read back as NULL.
+    if columns.iter().filter(|c| c.is_primary_key).count() == 1 {
+        for c in columns
+            .iter_mut()
+            .filter(|c| c.is_primary_key && c.data_type.eq_ignore_ascii_case("INTEGER"))
+        {
+            c.nullable = false;
+        }
+    }
+    Ok(columns)
 }
 
 /// The statement a view is defined by; `None` for a relation that has none.

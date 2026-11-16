@@ -21,7 +21,10 @@ fn sort_by_a_column_header() {
     });
     wait_rows(ui, 5);
     assert_eq!(column(ui, "qty"), ["1", "3", "3", "5", "8"]);
-    assert!(!texts(ui, "▲").is_empty(), "the sorted header shows ▲");
+    assert!(
+        !all(ui, "Sorted ascending").is_empty(),
+        "the sorted header shows the ascending arrow"
+    );
 
     // Second click: descending.
     click(ui, "qty");
@@ -30,7 +33,10 @@ fn sort_by_a_column_header() {
     });
     wait_rows(ui, 5);
     assert_eq!(column(ui, "qty"), ["8", "5", "3", "3", "1"]);
-    assert!(!texts(ui, "▼").is_empty(), "the sorted header shows ▼");
+    assert!(
+        !all(ui, "Sorted descending").is_empty(),
+        "the sorted header shows the descending arrow"
+    );
 
     // Sorting by another column replaces the first.
     click(ui, "name");

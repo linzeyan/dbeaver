@@ -48,6 +48,10 @@ export global ContentState {
     // Why the headers do not sort, as a tooltip, when `sort-enabled` is false.
     in property <string> sort-tip;
 
+    // The footer under the grid: `48 rows · 8 ms`, and the statement that produced the page.
+    in property <string> footer-counts;
+    in property <string> footer-sql;
+
     in property <bool> filter-visible;
     in property <[string]> filter-columns;
     in property <[[string]]> filter-ops;
@@ -59,6 +63,9 @@ export global ContentState {
     // Overrides the Custom field's hint when not empty (a driver with its own filter language).
     in property <string> custom-hint;
     in-out property <string> custom;
+    // The ORDER BY field (without the keywords). Header clicks write into it.
+    in-out property <string> order-by;
+    callback order-edited(string);
     // etcd only: the Content toolbar offers Watch (a bottom pane of live events).
     in property <bool> watch-available;
     callback watch();

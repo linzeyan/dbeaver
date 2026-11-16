@@ -1,0 +1,61 @@
+import { Theme } from "theme.slint";
+
+// A Lucide icon (ui/icons/, tinted from `Theme`) with an optional caption, dbx's toolbar style.
+// A disabled one fades instead of vanishing so the toolbar does not jump around.
+export component IconButton {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> active: false;
+    in property <color> tint: Theme.text-secondary;
+    callback clicked();
+
+    height: 28px;
+    preferred-width: row.preferred-width;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        border-radius: 5px;
+        background: !root.enabled ? transparent : (ta.pressed ? Theme.surface-overlay : (ta.has-hover || root.active ? Theme.surface-raised : transparent));
+        opacity: root.enabled ? 1 : 0.4;
+
+        row := HorizontalLayout {
+            padding-left: root.text == "" ? 7px : 8px;
+            padding-right: root.text == "" ? 7px : 10px;
+            spacing: 5px;
+            alignment: center;
+
+            Image {
+                source: root.icon;
+                colorize: root.tint;
+                width: 14px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+            }
+
+            if root.text != "": Text {
+                text: root.text;
+                color: Theme.text-primary;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.clicked();
+        }
+        accessible-role: button;
+        accessible-label: root.label != "" ? root.label : root.text;
+        accessible-enabled: root.enabled;
+        accessible-action-default => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}

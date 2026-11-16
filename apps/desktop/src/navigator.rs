@@ -27,7 +27,7 @@ use dbconn::RelationKind;
 
 type Roots = (Option<Vec<DatabaseInfo>>, Vec<SchemaInfo>);
 
-/// What a row looks like to the `.slint` side. Kept in step with `glyph()` there.
+/// What a row looks like to the `.slint` side. Kept in step with `icon()` there.
 fn kind_code(kind: &NodeKind) -> i32 {
     match kind {
         NodeKind::Database { current: true } => 0,
@@ -40,6 +40,8 @@ fn kind_code(kind: &NodeKind) -> i32 {
         NodeKind::Routine => 7,
         NodeKind::SequenceGroup => 8,
         NodeKind::Sequence => 9,
+        NodeKind::TableGroup => 10,
+        NodeKind::ViewGroup => 11,
     }
 }
 
@@ -100,13 +102,19 @@ pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
             ),
     );
     let show = state.show_system;
-    let nodes = tab.nav.rows(&tab.nav.filter, show, &caps);
+    let nodes = tab.nav.rows(
+        &tab.nav.filter,
+        show,
+        &caps,
+        tab.conn.as_ref().is_some_and(|c| c.dialect().is_some()),
+    );
     let rows: Vec<NavRow> = nodes
         .iter()
         .map(|n| NavRow {
             label: n.label.as_str().into(),
             depth: n.depth as i32,
             kind: kind_code(&n.kind),
+            count: n.count as i32,
             expanded: n.expanded,
             expandable: n.expandable(),
             selected: n.object().is_some() && n.object() == tab.selected,
