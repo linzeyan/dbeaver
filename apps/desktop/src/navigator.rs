@@ -310,75 +310,16 @@ pub(crate) fn say(shell: &Rc<Shell>, session: SessionId, message: String) {
     });
 }
 
-/// "Switch to X": moves the session where the driver can, and otherwise opens the same saved
-/// settings on the other database and swaps the session's connection.
+/// "Switch to X": opens a new Query tab on the session for (this connection, X), the way the Query
+/// tab's database picker does. Nothing is moved in place, so the other tabs of this session, their
+/// staged edits and an open transaction are left alone.
 pub(crate) fn switch_to(shell: &Rc<Shell>, session: SessionId, node: &Node) {
     let NodeKind::Database { current: false } = node.kind else {
         return;
     };
-    let database = node.name.clone();
-    let prepared = {
-        let state = shell.state.borrow();
-        state.sessions.get(session).and_then(|t| {
-            t.conn.clone().zip(t.dial.clone()).map(|(c, d)| {
-                let caps = c.driver().capabilities();
-                (t.id, c, d, caps, state.can_redial_session(t.id))
-            })
-        })
-    };
-    let Some((session, conn, dial, caps, can_redial)) = prepared else {
-        return;
-    };
-    let Some(ui) = shell.ui.upgrade() else { return };
-
-    if caps.switches_database {
-        let number = {
-            let mut state = shell.state.borrow_mut();
-            let Some(t) = state.sessions.get_mut(session) else {
-                return;
-            };
-            t.nav.begin_redial()
-        };
-        let name = database.clone();
-        bridge::spawn(
-            &ui.as_weak(),
-            async move {
-                conn.driver()
-                    .use_database(&name)
-                    .await
-                    .map_err(|e| e.to_string())
-            },
-            move |_ui, result: Result<(), String>| {
-                with_shell(|shell| moved(shell, session, number, &database, result))
-            },
-        );
-        return;
-    }
-
-    if let Err(message) = can_redial {
-        say(shell, session, message);
-        return;
-    }
-    let request = match dial_request(&dial, &database) {
-        Ok(request) => request,
-        Err(message) => return say(shell, session, message),
-    };
-    let number = {
-        let mut state = shell.state.borrow_mut();
-        let Some(t) = state.sessions.get_mut(session) else {
-            return;
-        };
-        t.nav.error = None;
-        t.nav.begin_redial()
-    };
+    let tab = shell.state.borrow_mut().new_query_tab(session);
     shell.render();
-    bridge::spawn(
-        &ui.as_weak(),
-        open(request),
-        move |_ui, result: Result<Arc<Connection>, String>| {
-            with_shell(|shell| redialed(shell, session, number, dial, &database, result))
-        },
-    );
+    crate::query_target::open_database(shell, tab, node.name.clone());
 }
 
 pub(crate) async fn open(request: ConnectRequest) -> Result<Arc<Connection>, String> {
@@ -386,83 +327,6 @@ pub(crate) async fn open(request: ConnectRequest) -> Result<Arc<Connection>, Str
         .await
         .map(Arc::new)
         .map_err(|e| e.to_string())
-}
-
-/// `use_database` answered: the session is on the new database, the tree starts over.
-fn moved(
-    shell: &Rc<Shell>,
-    session: SessionId,
-    number: u64,
-    database: &str,
-    result: Result<(), String>,
-) {
-    {
-        let mut state = shell.state.borrow_mut();
-        let Some(t) = state.sessions.get_mut(session) else {
-            return;
-        };
-        if !t.nav.redial_is_current(number) {
-            return;
-        }
-        match result {
-            Err(message) => t.nav.error = Some(message),
-            Ok(()) => {
-                if let Some(dial) = &mut t.dial {
-                    dial.settings.database = database.to_owned();
-                }
-                t.nav.reset();
-                clear_selection(&mut state, session);
-            }
-        }
-    }
-    shell.render();
-    load_roots(shell, session, true);
-}
-
-/// The tree starts over, so what was selected in it is no longer there.
-fn clear_selection(state: &mut crate::state::AppState, session: SessionId) {
-    for t in state.tabs.iter_mut().filter(|t| t.session == session) {
-        t.selected = None;
-    }
-}
-
-/// The new connection is open: it replaces the session's, and the old one is dropped with it.
-fn redialed(
-    shell: &Rc<Shell>,
-    session: SessionId,
-    number: u64,
-    mut dial: Dial,
-    database: &str,
-    result: Result<Arc<Connection>, String>,
-) {
-    {
-        let mut state = shell.state.borrow_mut();
-        let show = state.show_system;
-        let Some(t) = state.sessions.get_mut(session) else {
-            return;
-        };
-        if !t.nav.redial_is_current(number) {
-            return;
-        }
-        match result {
-            Err(message) => t.nav.error = Some(message),
-            Ok(conn) => {
-                if show {
-                    let names = conn.clone();
-                    dbengine::runtime()
-                        .spawn(async move { names.names().set_include_system(true).await });
-                }
-                dial.settings.database = database.to_owned();
-                t.dial = Some(dial);
-                t.conn = Some(conn);
-                t.health = crate::state::sessions::Health::Unknown;
-                t.nav.reset();
-                clear_selection(&mut state, session);
-            }
-        }
-    }
-    shell.render();
-    load_roots(shell, session, false);
 }
 
 /// View ▸ Show System Schemas: flips the Sidebar setting (saved, and told to every connection's

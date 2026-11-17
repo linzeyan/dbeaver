@@ -116,6 +116,9 @@ fn the_database_picker_moves_a_query_tab_between_databases_of_one_server() {
     let again = h.build();
     let ui = &again.ui;
     settle();
+    // F1: a restored tab is not connected until Connect is pressed.
+    assert!(find(ui, "Connect").is_some(), "{:?}", labels(ui));
+    click(ui, "Connect");
     pump_until_with(
         &|| {
             format!(

@@ -205,7 +205,7 @@ export component SettingsWindow inherits Window {
 
                 SettingRow {
                     title: "Reopen tabs at launch";
-                    cost: "Your tabs, their query text and their selections are written to session.json when you quit (never a password), and nothing connects until you press Connect.";
+                    cost: "Your tabs, their query text and their selections are written to session-slint.json when you quit (never a password), and nothing connects until you press Connect.";
                     CheckBox {
                         checked: root.reopen-tabs;
                         accessible-label: "Reopen tabs at launch";

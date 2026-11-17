@@ -128,7 +128,7 @@ pub(crate) struct Shell {
     /// Ping, keep-alive timers and Reconnect.
     pub(crate) health: crate::health::Controller,
     pub(crate) session: crate::session_ui::Controller,
-    /// Whether quitting writes `session.json` (not for `--smoke`, `--screenshot`, `--bench-scroll`).
+    /// Whether quitting writes `session-slint.json` (not for `--smoke`, `--screenshot`, `--bench-scroll`).
     pub(crate) persist_session: bool,
 }
 
@@ -169,6 +169,7 @@ impl Shell {
                         icon: tab_icon(t),
                         renamable: t.kind == TabKind::Query,
                         edit_text: SharedString::from(t.query.active().name.as_str()),
+                        connection: SharedString::from(s.title.as_str()),
                     })
                 })
                 .collect::<Vec<_>>(),

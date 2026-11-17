@@ -13,8 +13,10 @@
 //!   mechanism is used directly.
 //! * Every event carries the run's generation. A run that is replaced, or whose buffer is closed,
 //!   leaves events that find a newer generation (or nothing) and are dropped.
-//! * Only the **last result set with rows** is kept (`GridModel` holds one result): the other
-//!   statements keep a one-line summary in the outcome list.
+//! * `GridModel` holds one result, the one on show. A script also keeps the first
+//!   [`SCRIPT_RESULT_ROWS`] rows of each of its last [`SCRIPT_RESULTS_KEPT`] result sets ([`Keeper`]),
+//!   and choosing a Result tab or a Summary row rebuilds the model from those. A result that fell
+//!   out of the keeper keeps its one-line summary and says its rows are not kept.
 //!
 //! Selection: the editor (`ui/editor.slint`) reads the `TextInput`'s byte offsets, `editor::UiEditor`
 //! turns them into characters, and ⌘R runs `dbsql::target` of that selection: the selected text, or
@@ -24,7 +26,7 @@
 //! with the dialect's prefix, whose rows are then read as a plan), and a history entry per statement.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,6 +165,53 @@ async fn run_jobs(conn: &Connection, jobs: &[String], stop: &AtomicBool, emit: &
 
 // ---- state ------------------------------------------------------------------------------------
 
+/// Rows of one result set that a script keeps for its Result tab. One page's worth: a script of
+/// many SELECTs would otherwise hold every statement's full result (up to `MAX_ROWS` each) at once.
+const SCRIPT_RESULT_ROWS: usize = 1000;
+/// Result sets of one run that are kept; past this the oldest are dropped, which bounds what a
+/// run of hundreds of SELECTs can pin in memory (20 x 1000 rows).
+const SCRIPT_RESULTS_KEPT: usize = 20;
+
+struct Kept {
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+    rows: usize,
+}
+
+/// The result sets a script has produced so far, by statement index.
+#[derive(Default)]
+struct Keeper {
+    sets: BTreeMap<usize, Kept>,
+}
+
+impl Keeper {
+    /// Statement `index` announced columns. Beyond the limit the oldest set is dropped.
+    fn begin(&mut self, index: usize, schema: SchemaRef) {
+        self.sets.insert(
+            index,
+            Kept {
+                schema,
+                batches: Vec::new(),
+                rows: 0,
+            },
+        );
+        while self.sets.len() > SCRIPT_RESULTS_KEPT {
+            self.sets.pop_first();
+        }
+    }
+
+    fn add(&mut self, index: usize, batch: &RecordBatch) {
+        let Some(k) = self.sets.get_mut(&index) else {
+            return;
+        };
+        let take = batch.num_rows().min(SCRIPT_RESULT_ROWS - k.rows);
+        if take > 0 {
+            k.batches.push(batch.slice(0, take));
+            k.rows += take;
+        }
+    }
+}
+
 struct Outcome {
     text: String,
     ending: Ending,
@@ -196,6 +245,8 @@ struct RunState {
     /// This run is an Explain: `Some(product)`. Its rows are read as a plan when it ends, and it
     /// is not put in the history.
     explain: Option<String>,
+    /// A script's result sets, for the Result tabs.
+    keeper: Keeper,
 }
 
 pub struct TabRun {
@@ -558,6 +609,24 @@ fn explain_with(shell: &Rc<Shell>, dialect_prefix: Option<&'static str>, product
     );
 }
 
+/// Puts the kept rows of statement `index` in the grid. False when that statement kept none (it
+/// returned no rows, failed, or fell out of the keeper).
+fn show_kept(tr: &TabRun, st: &mut RunState, index: usize) -> bool {
+    let Some(k) = st.keeper.sets.get(&index) else {
+        return false;
+    };
+    let (schema, batches) = (k.schema.clone(), k.batches.clone());
+    tr.model.reset(schema);
+    for batch in batches {
+        tr.model.append(batch);
+    }
+    // The run is over: nothing more will arrive for this result.
+    tr.model.set_exhausted(true);
+    st.held = Some(index);
+    project_columns(tr);
+    true
+}
+
 fn reset_result(tr: &TabRun) {
     tr.model.reset(Arc::new(arrow::datatypes::Schema::empty()));
     tr.column_rows.set_vec(Vec::new());
@@ -617,6 +686,8 @@ fn apply(shell: &Rc<Shell>, key: Key, number: u64, event: Event) {
                     // Replaces the held result only once a row arrives (or the statement ends
                     // with none and nothing is held): a later statement with no rows must not
                     // wipe the rows of an earlier one.
+                    let index = st.outcomes.len().saturating_sub(1);
+                    st.keeper.begin(index, schema.clone());
                     st.pending_schema = Some(schema);
                 } else {
                     tr.model.reset(schema);
@@ -629,6 +700,10 @@ fn apply(shell: &Rc<Shell>, key: Key, number: u64, event: Event) {
                     tr.model.reset(schema);
                     st.held = Some(st.outcomes.len().saturating_sub(1));
                     project_columns(&tr);
+                }
+                if st.is_script {
+                    let index = st.outcomes.len().saturating_sub(1);
+                    st.keeper.add(index, &batch);
                 }
                 let keep = rows_to_keep(tr.model.rows(), batch.num_rows());
                 if keep > 0 {
@@ -1043,7 +1118,7 @@ fn outcome_message(o: &Outcome) -> (String, bool) {
             ..
         } => (
             format!(
-                "{} — the rows of an earlier statement are not kept; only the most recent result with rows is",
+                "{} — the rows of this result are not kept; a script keeps its latest {SCRIPT_RESULTS_KEPT} result sets",
                 ending_text(&Ending::Done {
                     columns: true,
                     rows: *rows,
@@ -1155,6 +1230,18 @@ fn push_query(shell: &Rc<Shell>) {
         return;
     };
 
+    // A Result tab or Summary row other than the one on show: put its kept rows in the grid. Not
+    // while the run is streaming, which still appends to the model it is filling.
+    {
+        let mut st = tr.st.borrow_mut();
+        if st.is_script
+            && !st.active
+            && let Some(i) = st.chosen
+            && st.held != Some(i)
+        {
+            show_kept(&tr, &mut st, i);
+        }
+    }
     let st = tr.st.borrow();
     let selected = st.chosen.or(st.held).or(st.outcomes.len().checked_sub(1));
     g.set_running(st.active);
@@ -1234,7 +1321,26 @@ fn push_query(shell: &Rc<Shell>) {
     };
     g.set_message(message.as_str().into());
     g.set_message_is_error(is_error);
-    g.set_footer(st.footer.as_str().into());
+    // A kept result is one page of what the statement returned: say so when there was more.
+    let returned = match st.held.and_then(|h| st.outcomes.get(h)).map(|o| &o.ending) {
+        Some(Ending::Done {
+            columns: true,
+            rows,
+            ..
+        }) => *rows,
+        _ => 0,
+    };
+    let footer = if st.is_script && showing_rows && returned > tr.model.rows() {
+        format!(
+            "first {} of {} rows · {}",
+            crate::content::group_digits(tr.model.rows()),
+            crate::content::group_digits(returned),
+            st.footer
+        )
+    } else {
+        st.footer.clone()
+    };
+    g.set_footer(footer.as_str().into());
     g.set_footer_is_error(st.footer_is_error);
     // The Content footer's `rows · ms · SQL`: the statement that left these rows.
     let footer_sql = match st.held.and_then(|h| st.spans.get(h)) {
@@ -1429,6 +1535,47 @@ mod tests {
         )
         .await;
         seen.lock().unwrap().clone()
+    }
+
+    fn batch(rows: usize) -> RecordBatch {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))],
+        )
+        .unwrap()
+    }
+
+    /// A SELECT of a million rows in a script must not pin a million rows per statement: a set
+    /// is one page, and the page is the first rows, whatever the batches' sizes were.
+    #[test]
+    fn a_kept_result_is_one_page_of_its_first_rows() {
+        let mut keeper = Keeper::default();
+        let b = batch(700);
+        keeper.begin(0, b.schema());
+        keeper.add(0, &b);
+        keeper.add(0, &b);
+        keeper.add(0, &b);
+        let k = &keeper.sets[&0];
+        assert_eq!(k.rows, SCRIPT_RESULT_ROWS);
+        assert_eq!(k.batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1000);
+    }
+
+    /// The memory bound of a run: the oldest sets go first, the newest are always there.
+    #[test]
+    fn only_the_latest_results_of_a_run_are_kept() {
+        let mut keeper = Keeper::default();
+        let b = batch(1);
+        for i in 0..SCRIPT_RESULTS_KEPT + 5 {
+            keeper.begin(i, b.schema());
+            keeper.add(i, &b);
+        }
+        assert_eq!(keeper.sets.len(), SCRIPT_RESULTS_KEPT);
+        assert!(!keeper.sets.contains_key(&4), "an old one was dropped");
+        assert!(keeper.sets.contains_key(&5));
+        assert!(keeper.sets.contains_key(&(SCRIPT_RESULTS_KEPT + 4)));
     }
 
     #[tokio::test]

@@ -176,19 +176,6 @@ impl Session {
     }
 }
 
-/// The sentence for a refused redial, or `Ok` when nothing would be lost.
-pub fn redial_refusal(staged_edits: usize, tx_open: bool) -> Result<(), String> {
-    let what = match (staged_edits > 0, tx_open) {
-        (false, false) => return Ok(()),
-        (true, false) => "unsaved edits",
-        (false, true) => "an open transaction",
-        (true, true) => "unsaved edits and an open transaction",
-    };
-    Err(format!(
-        "This connection has {what}, which switching database would lose. Save or discard them first."
-    ))
-}
-
 impl std::fmt::Debug for Session {
     // `Connection` has no `Debug` (it holds a live driver), so say whether there is one.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -287,20 +274,5 @@ mod tests {
         let b = sessions.add();
         assert_ne!(a, b);
         assert!(sessions.get(a).is_none(), "a stale id finds nothing");
-    }
-
-    #[test]
-    fn redial_is_refused_for_staged_edits_or_an_open_transaction() {
-        assert!(redial_refusal(0, false).is_ok());
-        let m = redial_refusal(2, false).unwrap_err();
-        assert!(
-            m.contains("unsaved edits") && m.contains("switching database"),
-            "{m}"
-        );
-        assert!(
-            redial_refusal(0, true)
-                .unwrap_err()
-                .contains("open transaction")
-        );
     }
 }

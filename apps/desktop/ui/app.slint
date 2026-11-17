@@ -1,6 +1,6 @@
-import { Palette, Button } from "std-widgets.slint";
+import { Palette, Button, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { TabStrip, TabItem } from "tabstrip.slint";
+import { TabStrip, TabItem, TabListRow } from "tabstrip.slint";
 import { StatusBar } from "statusbar.slint";
 import { AboutDialog } from "about.slint";
 import { SettingsWindow } from "settings.slint";
@@ -69,6 +69,8 @@ export component AppWindow inherits Window {
     in property <bool> show-broker;
     // The active tab was restored and has not been connected: a sentence and Connect replace its panes.
     in property <bool> show-restored;
+    // The All Tabs list under the strip's ⌄ is open.
+    in-out property <bool> tab-list-open;
 
     callback new-tab();
     callback close-tab(int);
@@ -531,6 +533,9 @@ export component AppWindow inherits Window {
             rename(id, name) => {
                 return root.rename-tab(id, name);
             }
+            show-list => {
+                root.tab-list-open = !root.tab-list-open;
+            }
         }
 
         HorizontalLayout {
@@ -634,6 +639,50 @@ export component AppWindow inherits Window {
             }
             reconnect => {
                 root.reconnect();
+            }
+        }
+    }
+
+    // The All Tabs list: an overlay in the window's tree (as the Query pickers are), drawn over
+    // the content under the strip. The backdrop closes it on a click anywhere else.
+    if root.tab-list-open: TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        clicked => {
+            root.tab-list-open = false;
+        }
+    }
+
+    if root.tab-list-open: Rectangle {
+        x: root.width - self.width - 4px;
+        y: 32px;
+        width: 320px;
+        height: min(max(root.tabs.length * 36px, 36px) + 8px, root.height - 32px - 24px - 8px);
+        background: Theme.surface-canvas;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.border-control;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000033;
+        drop-shadow-offset-y: 4px;
+
+        // Swallows clicks on the menu's own padding so they do not reach the backdrop.
+        TouchArea { }
+
+        ListView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+
+            for t in root.tabs: TabListRow {
+                item: t;
+                chosen => {
+                    root.tab-list-open = false;
+                    root.activate-tab(t.id);
+                }
             }
         }
     }

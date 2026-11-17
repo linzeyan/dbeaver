@@ -262,7 +262,21 @@ impl AppState {
             return (String::new(), String::new());
         };
         match (t.kind, &t.selected) {
-            (TabKind::Object, Some(o)) => (o.name().to_owned(), o.scope(&s.title)),
+            (TabKind::Object, Some(o)) => {
+                // Two Object tabs with one name (the same table on two connections) cannot be told
+                // apart by the strip, so both name their connection; a unique title stays plain.
+                let clash = self.tabs.iter().any(|u| {
+                    u.id != t.id
+                        && u.kind == TabKind::Object
+                        && u.selected.as_ref().is_some_and(|x| x.name() == o.name())
+                });
+                let title = if clash {
+                    format!("{} · {}", o.name(), s.title)
+                } else {
+                    o.name().to_owned()
+                };
+                (title, o.scope(&s.title))
+            }
             // An unbound tab has no connection to name.
             (TabKind::Query, _) if s.title.is_empty() => {
                 (t.query.active().name.clone(), String::new())
@@ -312,21 +326,6 @@ impl AppState {
         let t = self.tabs.get_mut(tab)?;
         let s = self.sessions.get_mut(t.session)?;
         Some((t, s))
-    }
-
-    /// Whether the connection may be dropped for a new one on another database.
-    ///
-    /// Refuses while the session has an open transaction or any tab on it has unsaved edits,
-    /// because swapping the connection would lose both.
-    pub fn can_redial_session(&self, session: SessionId) -> Result<(), String> {
-        let staged: usize = self
-            .tabs
-            .iter()
-            .filter(|o| o.session == session)
-            .map(|o| o.staged_edits)
-            .sum();
-        let tx_open = self.sessions.get(session).is_some_and(Session::tx_open);
-        sessions::redial_refusal(staged, tx_open)
     }
 }
 
@@ -488,6 +487,31 @@ mod tests {
         );
     }
 
+    /// F3 item 7: the strip must not show two tabs both called `customers`; the connection is
+    /// added to both, and comes off again when the other one closes.
+    #[test]
+    fn same_name_object_tabs_name_their_connection_only_while_they_clash() {
+        let mut state = AppState::new();
+        let a = state.sessions.add();
+        let b = state.sessions.add();
+        state.sessions.get_mut(a).unwrap().title = "Shop".into();
+        state.sessions.get_mut(b).unwrap().title = "Archive".into();
+        let label = |state: &AppState, id| state.tab_label(state.tabs.get(id).unwrap()).0;
+        let t1 = state.open_object(a, table("customers"));
+        let other = state.open_object(a, table("orders"));
+        assert_eq!(label(&state, t1), "customers");
+        let t2 = state.open_object(b, table("customers"));
+        assert_eq!(label(&state, t1), "customers · Shop");
+        assert_eq!(label(&state, t2), "customers · Archive");
+        assert_eq!(label(&state, other), "orders", "a unique title stays plain");
+        assert!(state.close_tab(t2));
+        assert_eq!(
+            label(&state, t1),
+            "customers",
+            "recomputed when a tab closes"
+        );
+    }
+
     #[test]
     fn query_shortcut_opens_a_tab_unless_one_is_already_in_front() {
         let mut state = with_form();
@@ -609,15 +633,5 @@ mod tests {
             .map(|t| state.tab_label(state.tabs.get(*t).unwrap()).0)
             .collect();
         assert_eq!(titles, ["Query 1", "Query 2"]);
-    }
-
-    #[test]
-    fn redial_is_refused_for_staged_edits_on_any_tab_of_the_session() {
-        let mut state = with_form();
-        let tab = state.tabs.active().id;
-        let session = state.tabs.get(tab).unwrap().session;
-        assert!(state.can_redial_session(session).is_ok());
-        state.tabs.active_mut().staged_edits = 1;
-        assert!(state.can_redial_session(session).is_err());
     }
 }

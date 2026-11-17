@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::app::{AppWindow, EmptyUi, NavRow, NavState, RecentRow, Shell};
 use crate::connect_ui::After;
 use crate::navigator::kind_code;
-use crate::state::navigator::{Node, container_noun};
+use crate::state::navigator::{Node, NodeKind, container_noun};
 use crate::state::tabs::Restore;
 use crate::state::{AppState, SessionId, TabId, TabKind};
 
@@ -103,8 +103,8 @@ fn key_of_tab(state: &AppState, tab: TabId) -> Option<ConnKey> {
     key_of_session(state, t.session)
 }
 
-/// The open session of saved connection `id` (the lowest id when it is open on several
-/// databases: the tree shows one).
+/// The open session of saved connection `id`: the lowest id when it is open on several databases.
+/// That one lists the databases; the others only supply the tree of their own ([`key_tree`]).
 pub(crate) fn open_session(state: &AppState, id: Uuid) -> Option<SessionId> {
     state
         .sessions
@@ -118,6 +118,24 @@ fn session_of_key(state: &AppState, key: ConnKey) -> Option<SessionId> {
     match key {
         ConnKey::Saved(id) => open_session(state, id),
         ConnKey::Adhoc(s) => state.sessions.get(s).filter(|s| s.is_open()).map(|s| s.id),
+    }
+}
+
+/// Every open session of a connection, lowest id first. A saved connection open on several
+/// databases has one session per database (D1).
+fn sessions_of_key(state: &AppState, key: ConnKey) -> Vec<SessionId> {
+    match key {
+        ConnKey::Saved(id) => {
+            let mut v: Vec<SessionId> = state
+                .sessions
+                .iter()
+                .filter(|s| s.saved == Some(id) && s.is_open())
+                .map(|s| s.id)
+                .collect();
+            v.sort_by_key(|s| s.0);
+            v
+        }
+        ConnKey::Adhoc(_) => session_of_key(state, key).into_iter().collect(),
     }
 }
 
@@ -166,6 +184,44 @@ fn tree(state: &AppState, session: SessionId, filter: &str) -> (Vec<Node>, Optio
     (nodes, message)
 }
 
+/// The rows under a connection, each with the session whose tree it belongs to. The lowest
+/// session lists the databases; every other open session of the connection (D1: one per database)
+/// replaces its own database's flat row with its own expanded tree, so each open database shows what
+/// is in it and a click on an object opens it on that database's session.
+fn key_tree(
+    state: &AppState,
+    sessions: &[SessionId],
+    filter: &str,
+) -> (Vec<(SessionId, Node)>, Option<String>) {
+    let Some((&first, rest)) = sessions.split_first() else {
+        return (Vec::new(), None);
+    };
+    let (nodes, message) = tree(state, first, filter);
+    let mut out: Vec<(SessionId, Node)> = nodes.into_iter().map(|n| (first, n)).collect();
+    for &other in rest {
+        let (theirs, _) = tree(state, other, filter);
+        let Some(at) = theirs
+            .iter()
+            .position(|n| matches!(n.kind, NodeKind::Database { current: true }))
+        else {
+            continue;
+        };
+        let segment: Vec<(SessionId, Node)> = theirs[at..]
+            .iter()
+            .enumerate()
+            .take_while(|(i, n)| *i == 0 || n.depth > 0)
+            .map(|(_, n)| (other, n.clone()))
+            .collect();
+        let name = &segment[0].1.name;
+        if let Some(pos) = out.iter().position(|(_, n)| {
+            matches!(n.kind, NodeKind::Database { current: false }) && n.name == *name
+        }) {
+            out.splice(pos..=pos, segment);
+        }
+    }
+    (out, message)
+}
+
 /// Projects the sidebar into the window.
 pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
     let state = shell.state.borrow();
@@ -204,17 +260,18 @@ pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
                      color: i32,
                      flags: (bool, bool),
                      name_hit: bool| {
-        let open = session_of_key(&state, key);
+        let all = sessions_of_key(&state, key);
+        let open = all.first().copied();
         let broker = open.is_some_and(|s| is_broker(&state, s));
         // A name that matches shows the whole tree; otherwise the filter narrows it.
         let (list, message) = match open {
-            Some(s) if !broker => tree(&state, s, if name_hit { "" } else { &filter }),
+            Some(_) if !broker => key_tree(&state, &all, if name_hit { "" } else { &filter }),
             _ => (Vec::new(), None),
         };
         let expanded = open.is_some()
             && !broker
             && (side.expanded.contains(&key) || (filtering && !name_hit && !list.is_empty()));
-        let in_object_tab = tab.kind == TabKind::Object && open == Some(tab.session);
+        let in_object_tab = tab.kind == TabKind::Object && all.contains(&tab.session);
         let mut row = plain(title, depth, 21);
         row.badge = badge.into();
         row.color = color;
@@ -253,19 +310,19 @@ pub(crate) fn render(shell: &Shell, ui: &AppWindow) {
                 nodes.push(SideNode::Note);
             }
         }
-        for n in list {
+        for (of, n) in list {
             let mut r = plain(&n.label, depth + 1 + i32::from(n.depth), kind_code(&n.kind));
             r.count = n.count as i32;
             r.expanded = n.expanded;
             r.expandable = n.expandable();
-            r.ops = sid == tab.session;
+            r.ops = of == tab.session;
             r.selected = n.object().is_some()
                 && tab.kind == TabKind::Object
-                && tab.session == sid
+                && tab.session == of
                 && n.object() == tab.selected;
             rows.push(r);
             nodes.push(SideNode::Nav {
-                session: sid,
+                session: of,
                 node: n,
             });
         }

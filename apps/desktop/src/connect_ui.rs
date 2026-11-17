@@ -248,7 +248,7 @@ pub(crate) fn ask_delete(shell: &Rc<Shell>, id: Uuid) {
 
 // ---- the form ------------------------------------------------------------------------------
 
-fn save(shell: &Rc<Shell>) -> bool {
+pub(crate) fn save(shell: &Rc<Shell>) -> bool {
     let result = shell.page.borrow_mut().save();
     match result {
         Ok(None) => set_notice(shell, Notice::Success("Saved.".into())),

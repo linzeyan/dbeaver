@@ -234,21 +234,17 @@ pub struct NavigatorState {
     /// Latest load number per schema.
     loads: HashMap<String, u64>,
     pending: HashSet<String>,
-    /// Latest database switch; a switch result for an older number is dropped.
-    redials: u64,
 }
 
 impl NavigatorState {
     // ---- loading ---------------------------------------------------------------------
 
     /// Forgets everything loaded — the connection behind the tree changed. Tickets from before
-    /// are stale; the redial counter and epoch only ever go up.
+    /// are stale; the epoch only ever goes up.
     pub fn reset(&mut self) {
         let epoch = self.epoch + 1;
-        let redials = self.redials;
         *self = NavigatorState {
             epoch,
-            redials,
             ..Default::default()
         };
     }
@@ -336,16 +332,6 @@ impl NavigatorState {
     /// Whether anything is still being asked of the server.
     pub fn busy(&self) -> bool {
         self.roots_pending || !self.pending.is_empty()
-    }
-
-    /// Starts a database switch and returns its number.
-    pub fn begin_redial(&mut self) -> u64 {
-        self.redials += 1;
-        self.redials
-    }
-
-    pub fn redial_is_current(&self, number: u64) -> bool {
-        self.redials == number
     }
 
     // ---- data ------------------------------------------------------------------------
@@ -1368,17 +1354,5 @@ mod tests {
         let rows = nav.rows("", false, &caps(), false);
         assert_eq!(labels(&rows), ["bench", "other"]);
         assert!(nav.toggle(&bench));
-    }
-
-    #[test]
-    fn redial_numbers_survive_a_reset() {
-        let mut nav = NavigatorState::default();
-        let first = nav.begin_redial();
-        let second = nav.begin_redial();
-        assert!(!nav.redial_is_current(first));
-        assert!(nav.redial_is_current(second));
-        nav.reset();
-        assert!(nav.redial_is_current(second));
-        assert!(nav.begin_redial() > second);
     }
 }

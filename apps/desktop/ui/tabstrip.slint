@@ -19,19 +19,12 @@ export struct TabItem {
     // A Query tab can be renamed; `edit-text` is the name without the connection after it.
     renamable: bool,
     edit-text: string,
+    // The connection's name, for the All Tabs list.
+    connection: string,
 }
 
-component TabButton {
-    in property <TabItem> item;
-    // Whether this tab's name is being edited.
-    in property <bool> renaming;
-    callback activate();
-    callback close();
-    callback start-rename();
-    callback commit-rename(string) -> bool;
-    callback cancel-rename();
-
-    pure function kind-icon(icon: int) -> image {
+global KindIcon {
+    public pure function kind-icon(icon: int) -> image {
         if icon == 1 {
             return @image-url("icons/table-2.svg");
         }
@@ -52,10 +45,41 @@ component TabButton {
         }
         return @image-url("icons/plug.svg");
     }
+}
 
-    min-width: 120px;
-    max-width: 220px;
-    horizontal-stretch: 0;
+component TabButton {
+    in property <TabItem> item;
+    // Whether this tab's name is being edited.
+    in property <bool> renaming;
+    callback activate();
+    callback close();
+    callback start-rename();
+    callback commit-rename(string) -> bool;
+    callback cancel-rename();
+    // The wheel or trackpad moved over this tab: the strip scrolls by these.
+    callback scrolled(length, length);
+    // This tab is the active one and has (re)appeared at `x`: the strip keeps it in view.
+    callback reveal(length, length);
+
+    // The strip places tabs itself (equal widths, so a tab's x is known without a layout), which
+    // is what lets a tab ask to be revealed the moment it becomes the active one.
+    function announce() {
+        if root.item.active {
+            root.reveal(root.x, root.width);
+        }
+    }
+    init => {
+        self.announce();
+    }
+    changed item => {
+        self.announce();
+    }
+    changed x => {
+        self.announce();
+    }
+    changed width => {
+        self.announce();
+    }
 
     Rectangle {
         background: root.item.active ? Theme.surface-canvas : (body.has-hover ? Theme.surface-overlay : Theme.surface-raised);
@@ -67,12 +91,18 @@ component TabButton {
             background: Theme.border-hairline;
         }
 
-        // Underline: red for a production connection, whether or not it is the active
-        // tab; otherwise the selection colour on the active one.
+        // Two marks on two edges, so both can show at once: the selection colour on top for the
+        // active tab, and red below for a production connection whether or not it is active.
+        Rectangle {
+            y: 0px;
+            height: 2px;
+            background: root.item.active ? Theme.accent-selection : transparent;
+        }
+
         Rectangle {
             y: parent.height - 2px;
             height: 2px;
-            background: root.item.production ? Theme.semantic-danger : (root.item.active ? Theme.accent-selection : transparent);
+            background: root.item.production ? Theme.semantic-danger : transparent;
         }
 
         // Underneath the name field, which therefore still gets its own clicks.
@@ -84,6 +114,10 @@ component TabButton {
                 if root.item.renamable {
                     root.start-rename();
                 }
+            }
+            scroll-event(event) => {
+                root.scrolled(event.delta-x, event.delta-y);
+                return accept;
             }
             accessible-role: tab;
             accessible-label: root.item.title;
@@ -107,7 +141,7 @@ component TabButton {
 
             // The kind, tinted by the link: grey never asked, green connected, red failed.
             Image {
-                source: root.kind-icon(root.item.icon);
+                source: KindIcon.kind-icon(root.item.icon);
                 colorize: root.item.status == 1 ? Theme.accent-execute : (root.item.status == 2 ? Theme.semantic-danger : Theme.text-data-faint);
                 width: 13px;
                 height: 13px;
@@ -181,14 +215,95 @@ component TabButton {
     }
 }
 
+// One line of the All Tabs list: kind icon, title, and the connection under it.
+export component TabListRow {
+    in property <TabItem> item;
+    callback chosen();
+
+    height: 36px;
+
+    area := TouchArea {
+        clicked => {
+            root.chosen();
+        }
+        accessible-role: button;
+        accessible-label: root.item.title;
+        accessible-description: root.item.connection;
+        accessible-action-default => {
+            root.chosen();
+        }
+    }
+
+    Rectangle {
+        background: area.has-hover ? Theme.surface-overlay : transparent;
+        border-radius: 4px;
+
+        HorizontalLayout {
+            padding-left: Theme.space-s;
+            padding-right: Theme.space-s;
+            spacing: Theme.space-s;
+
+            Image {
+                source: KindIcon.kind-icon(root.item.icon);
+                colorize: Theme.text-data-faint;
+                width: 13px;
+                height: 13px;
+                y: (parent.height - self.height) / 2;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+
+                Text {
+                    text: root.item.title;
+                    color: root.item.active ? Theme.accent-selection : Theme.text-primary;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+
+                if root.item.connection != "" && root.item.connection != root.item.title: Text {
+                    text: root.item.connection;
+                    color: Theme.text-tertiary;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
 export component TabStrip {
     in property <[TabItem]> tabs;
     callback activate(int);
     callback close(int);
     callback add();
     callback rename(int, string) -> bool;
+    // The ⌄ button was pressed; the window draws the list (it must cover what is under the strip).
+    callback show-list();
     // The tab whose name is being edited, or -1.
     private property <int> renaming-id: -1;
+
+    // Moves the strip so that [x, x + w) is inside it; the least movement that does.
+    function reveal(x: length, w: length) {
+        if x < -flick.content-x {
+            flick.content-x = -x;
+        } else if x + w > -flick.content-x + flick.width {
+            flick.content-x = -(x + w - flick.width);
+        }
+    }
+    function scroll-by(d: length) {
+        flick.content-x = Math.min(0px, Math.max(flick.width - flick.content-width, flick.content-x + d));
+    }
+
+    // What the `+` and `⌄` buttons leave to the tabs.
+    private property <length> tab-space: root.width - 32px - 28px;
+    private property <length> tab-width: Math.min(220px, Math.max(120px, root.tab-space / Math.max(root.tabs.length, 1)));
+    // Closing tabs or widening the window must not leave blank space after the last tab.
+    changed tab-width => {
+        self.scroll-by(0px);
+    }
 
     height: 32px;
 
@@ -201,9 +316,21 @@ export component TabStrip {
             background: Theme.border-hairline;
         }
 
-        HorizontalLayout {
-            alignment: start;
-            for item in root.tabs: TabButton {
+        // Tabs share the strip down to their minimum width; past that, what does not fit is
+        // scrolled to, not squeezed or cut off.
+        flick := Flickable {
+            x: 0px;
+            y: 0px;
+            width: Math.min(root.tabs.length * root.tab-width, root.tab-space);
+            height: parent.height;
+            content-width: root.tabs.length * root.tab-width;
+            interactive: false;
+
+            for item[i] in root.tabs: TabButton {
+                x: i * root.tab-width;
+                y: 0px;
+                width: root.tab-width;
+                height: root.height;
                 item: item;
                 renaming: root.renaming-id == item.id;
                 activate => {
@@ -221,28 +348,63 @@ export component TabStrip {
                 cancel-rename => {
                     root.renaming-id = -1;
                 }
+                scrolled(dx, dy) => {
+                    root.scroll-by(dx + dy);
+                }
+                reveal(x, w) => {
+                    root.reveal(x, w);
+                }
+            }
+        }
+
+        add-area := TouchArea {
+            x: flick.width;
+            y: 0px;
+            width: 32px;
+            height: parent.height;
+            clicked => {
+                root.add();
+            }
+            accessible-role: button;
+            accessible-label: "New connection tab";
+            accessible-action-default => {
+                root.add();
             }
 
-            add-area := TouchArea {
-                width: 32px;
-                clicked => {
-                    root.add();
+            Rectangle {
+                background: add-area.has-hover ? Theme.surface-overlay : transparent;
+                Text {
+                    text: "+";
+                    color: Theme.text-secondary;
+                    font-size: 16px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
-                accessible-role: button;
-                accessible-label: "New connection tab";
-                accessible-action-default => {
-                    root.add();
-                }
+            }
+        }
 
-                Rectangle {
-                    background: add-area.has-hover ? Theme.surface-overlay : transparent;
-                    Text {
-                        text: "+";
-                        color: Theme.text-secondary;
-                        font-size: 16px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+        list-area := TouchArea {
+            x: parent.width - self.width;
+            y: 0px;
+            width: 28px;
+            height: parent.height;
+            clicked => {
+                root.show-list();
+            }
+            accessible-role: button;
+            accessible-label: "All Tabs";
+            accessible-action-default => {
+                root.show-list();
+            }
+
+            Rectangle {
+                background: list-area.has-hover ? Theme.surface-overlay : transparent;
+                Text {
+                    text: "⌄";
+                    color: Theme.text-secondary;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
             }
         }

@@ -104,6 +104,9 @@ enum Ask {
     /// Quitting (window close, File ▸ Quit) while tabs hold edits or transactions: one question
     /// naming every such tab. Discard All and Quit / Cancel.
     Quit { lines: Vec<String> },
+    /// Closing the Form tab in front while its form has edits that are not saved: Save / Don't
+    /// Save / Cancel. `quit` is the window closing, which carries on to its own questions after.
+    Form { tab: TabId, quit: bool },
     /// Save with rows staged for deletion, when the Confirm deletions setting is on.
     Deletions {
         tab: TabId,
@@ -973,6 +976,18 @@ fn staged_in(shell: &Rc<Shell>, tab: TabId) -> usize {
         .map_or(0, |tc| tc.edit.borrow().staged_count())
 }
 
+/// The Form tab in front, when its form holds edits that are not saved. Only the one in front can
+/// be known: the form page holds a single draft, and a tab behind another keeps only the draft
+/// (see `session_ui::sync_form`), not what it was compared with.
+fn dirty_form(shell: &Rc<Shell>) -> Option<TabId> {
+    let state = shell.state.borrow();
+    if state.tabs.is_empty() {
+        return None;
+    }
+    let t = state.tabs.active();
+    (t.kind == crate::state::TabKind::Form && shell.page.borrow().dirty()).then_some(t.id)
+}
+
 /// The tab strip's ✕ and File ▸ Close Tab: asks first when something would be lost.
 pub(crate) fn request_close_tab(shell: &Rc<Shell>, tab: TabId) {
     continue_close(shell, tab, Then::CloseTab);
@@ -985,7 +1000,10 @@ fn continue_close(shell: &Rc<Shell>, tab: TabId, then: Then) {
         continue_disconnect(shell, session);
         return;
     }
-    if staged_in(shell, tab) > 0 {
+    if dirty_form(shell) == Some(tab) {
+        *shell.editing.ask.borrow_mut() = Some(Ask::Form { tab, quit: false });
+        content::push(shell);
+    } else if staged_in(shell, tab) > 0 {
         *shell.editing.ask.borrow_mut() = Some(Ask::Staged { tab, then });
         content::push(shell);
     } else {
@@ -1112,6 +1130,11 @@ pub fn quit_lines(tabs: &[(String, usize, bool)]) -> Vec<String> {
 /// edits or an open transaction; nothing is asked when there are none. Returns whether the
 /// window may close now.
 pub(crate) fn request_quit(shell: &Rc<Shell>) -> bool {
+    if let Some(tab) = dirty_form(shell) {
+        *shell.editing.ask.borrow_mut() = Some(Ask::Form { tab, quit: true });
+        content::push(shell);
+        return false;
+    }
     let tabs: Vec<(String, usize, bool)> = {
         let ids: Vec<(TabId, String, bool)> = {
             let state = shell.state.borrow();
@@ -1189,6 +1212,27 @@ fn answer(shell: &Rc<Shell>, which: i32) {
         }
         Ask::Transaction { session, rebind } => end_session_tx(shell, session, which == 0, rebind),
         Ask::Quit { .. } => discard_everything_and_quit(shell),
+        Ask::Form { tab, quit } => {
+            if which == 0 {
+                // A refused save (the form's own banner) leaves the tab and the window where they are.
+                if !crate::connect_ui::save(shell) {
+                    return;
+                }
+            } else {
+                shell.page.borrow_mut().revert();
+                if let Some(ui) = shell.ui.upgrade() {
+                    crate::connect_ui::push_form(&ui, &shell.page.borrow());
+                }
+            }
+            // The form is clean now, so the next round does not ask about it again.
+            if quit {
+                if request_quit(shell) {
+                    crate::session_ui::hide_windows(shell);
+                }
+            } else {
+                continue_close(shell, tab, Then::CloseTab);
+            }
+        }
         Ask::Deletions { tab, then, .. } => save_now(shell, tab, then),
     }
 }
@@ -1271,6 +1315,16 @@ pub(crate) fn push(shell: &Rc<Shell>) {
     }
 }
 
+/// The title the strip shows for `tab`.
+fn name_of_tab(shell: &Rc<Shell>, tab: TabId) -> String {
+    let state = shell.state.borrow();
+    state
+        .tabs
+        .get(tab)
+        .map(|t| state.tab_label(t).0)
+        .unwrap_or_default()
+}
+
 fn describe(shell: &Rc<Shell>, ask: &Ask) -> (String, String, String, Option<String>) {
     let name_of = |tab: TabId| {
         shell
@@ -1319,6 +1373,12 @@ fn describe(shell: &Rc<Shell>, ask: &Ask) -> (String, String, String, Option<Str
             ),
             "Discard All and Quit".into(),
             None,
+        ),
+        Ask::Form { tab, .. } => (
+            format!("Save changes to {}?", name_of_tab(shell, *tab)),
+            "The connection has changes that are not saved. Don't Save throws them away.".into(),
+            "Save".into(),
+            Some("Don't Save".into()),
         ),
         Ask::Deletions { tab, rows, on, .. } => (
             format!("Delete {rows} row{} in {}?", if *rows == 1 { "" } else { "s" }, name_of(*tab)),

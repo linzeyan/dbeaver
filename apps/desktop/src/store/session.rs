@@ -1,13 +1,14 @@
-//! `<config dir>/dbclient/session.json`: the tabs of the last run, so that the next launch can
+//! `<config dir>/dbclient/session-slint.json`: the tabs of the last run, so that the next launch can
 //! put them back — not connected.
 //!
 //! No password is ever written, and there is no field to put one in: a tab opened from a saved
 //! connection records only its id (so edits made to the saved entry later apply), and a tab
 //! dialled by hand records the draft's fields, which never include the secret.
 //!
-//! A file with a higher `version` than this build writes, and the Swift app's own `session.json`
-//! (version 2, a different shape), is ignored on load and never overwritten, so the two front
-//! ends do not destroy each other's file. An older file of ours (version 1: one connection per
+//! The Swift app keeps its own `session.json` beside it; this file is neither read nor written
+//! by that app, and that one is never touched here (a different shape, and the two front ends
+//! must not destroy each other's tabs). A file with a higher `version` than this build writes is
+//! ignored on load and never overwritten. An older file of ours (version 1: one connection per
 //! tab, no tab kinds) is ignored too, and replaced at the next quit: no migration.
 
 use std::io;
@@ -19,10 +20,9 @@ use uuid::Uuid;
 use super::connections::SavedConnection;
 use super::{set_aside, write_atomic};
 
-/// 4, not 2: the Swift app's file is already version 2. Version 3 had no per-tab database, so a
+/// Version 3 had no per-tab database, so a
 /// Query tab on a second database of a saved connection came back on the connection's default.
 pub const VERSION: u32 = 4;
-const SWIFT_VERSION: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BufferRecord {
@@ -158,7 +158,7 @@ pub fn plan_tab(record: &TabRecord, exists: impl Fn(&Uuid) -> bool) -> TabPlan {
 }
 
 pub fn file_path(dir: &Path) -> PathBuf {
-    dir.join("dbclient").join("session.json")
+    dir.join("dbclient").join("session-slint.json")
 }
 
 /// The `version` of the file on disk, if there is a readable JSON object with one.
@@ -170,13 +170,13 @@ fn version_on_disk(path: &Path) -> Option<u64> {
         .as_u64()
 }
 
-/// A file that is not ours to replace: from a newer build, or the Swift app's.
+/// A file that is not ours to replace: from a newer build.
 fn is_foreign(path: &Path) -> bool {
-    version_on_disk(path).is_some_and(|v| v > u64::from(VERSION) || v == SWIFT_VERSION)
+    version_on_disk(path).is_some_and(|v| v > u64::from(VERSION))
 }
 
 /// Reads the last session. No file, a foreign or older one, or an empty one is `None`; an unreadable one
-/// is set aside (`session.json.corrupt`) and also `None`.
+/// is set aside (`session-slint.json.corrupt`) and also `None`.
 pub fn load(dir: &Path) -> Option<Session> {
     let path = file_path(dir);
     let bytes = std::fs::read(&path).ok()?;
@@ -199,7 +199,7 @@ pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
     let path = file_path(dir);
     if is_foreign(&path) {
         return Err(io::Error::other(
-            "session.json belongs to another version or app and is left as it is",
+            "session-slint.json is from a newer version and is left as it is",
         ));
     }
     let mut bytes = serde_json::to_vec_pretty(session).map_err(io::Error::other)?;
@@ -207,7 +207,7 @@ pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
     write_atomic(&path, &bytes)
 }
 
-/// Forgets the last session (Reopen Tabs turned off), except a foreign file.
+/// Forgets the last session (Reopen Tabs turned off), except one from a newer build.
 pub fn clear(dir: &Path) {
     let path = file_path(dir);
     if path.exists() && !is_foreign(&path) {
@@ -332,7 +332,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file_path(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let theirs = r#"{"version": 2, "windows": []}"#;
+        let theirs = r#"{"version": 99, "windows": []}"#;
         std::fs::write(&path, theirs).unwrap();
         assert_eq!(load(dir.path()), None);
         assert!(save(dir.path(), &Session::new(0, vec![tab(None, None)])).is_err());
@@ -360,7 +360,7 @@ mod tests {
         .unwrap();
         assert_eq!(load(dir.path()), None);
         assert!(path.exists());
-        assert!(!path.with_file_name("session.json.corrupt").exists());
+        assert!(!path.with_file_name("session-slint.json.corrupt").exists());
         save(dir.path(), &Session::new(0, vec![tab(None, None)])).unwrap();
         assert!(load(dir.path()).is_some(), "the next quit replaces it");
     }
@@ -372,7 +372,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ nope").unwrap();
         assert_eq!(load(dir.path()), None);
-        assert!(path.with_file_name("session.json.corrupt").exists());
+        assert!(path.with_file_name("session-slint.json.corrupt").exists());
     }
 
     #[test]

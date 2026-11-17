@@ -51,6 +51,11 @@ pub const NAMES: &[&str] = &[
     "quickopen",
     "quit-question",
     "readonly",
+    "tabs-marks",
+    "tabs-many",
+    "tabs-list",
+    "tabs-same-name",
+    "script-results",
     // Each needs a server (see `server_var`) and is skipped, with a printed reason, without it.
     "mongo-documents",
     "redis-keys",
@@ -159,6 +164,13 @@ pub fn prepare(scenario: Option<&str>) -> Result<Prepared, Box<dyn std::error::E
     let id = main.id;
     let archive_db = dir.join("archive.db");
     make_archive(&archive_db)?;
+    if scenario == Some("tabs-same-name") {
+        // A second `customers`, so that two Object tabs have one name.
+        rusqlite::Connection::open(&archive_db)?.execute_batch(
+            "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO customers VALUES (1, 'Ada Alder'), (2, 'Brook Bishop');",
+        )?;
+    }
     let archive = sqlite_conn("Archive (SQLite)", "demo", &archive_db.to_string_lossy());
     let mut extra = Vec::new();
     // Only the scenarios that open them: every other image keeps the sidebar it always had.
@@ -166,6 +178,11 @@ pub fn prepare(scenario: Option<&str>) -> Result<Prepared, Box<dyn std::error::E
         Some("readonly") => {
             let mut c = sqlite_conn(READONLY, "demo", &db.to_string_lossy());
             c.read_only = true;
+            extra.push(c);
+        }
+        Some("tabs-marks") => {
+            let mut c = sqlite_conn(PRODUCTION, "demo", &db.to_string_lossy());
+            c.production = true;
             extra.push(c);
         }
         Some("mongo-documents") => {
@@ -236,6 +253,7 @@ pub fn cleanup(dir: &Path) {
 const SHOP: &str = "Shop (SQLite)";
 const ARCHIVE: &str = "Archive (SQLite)";
 const READONLY: &str = "Shop (read-only)";
+const PRODUCTION: &str = "Shop (production)";
 const MONGO: &str = "Mongo (shots)";
 const REDIS: &str = "Redis (shots)";
 const ELASTIC: &str = "Elastic (shots)";
@@ -853,6 +871,66 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
             run_to_end(ui, "UPDATE products SET qty = 0 WHERE id = 1;", false)?;
             let q = ui.global::<QueryUi>();
             wait("the refusal", || q.get_message().contains("Not run"))?;
+        }
+        // The active tab's line is on top, a production tab's is red along the bottom: the last
+        // tab is both, the one before it only production, the first only neither.
+        "tabs-marks" => {
+            open_table(started, id, "customers", 1)?;
+            wait("200 rows", || rows_loaded(ui, 200))?;
+            // Both trees hold these tables: the ones below the production row are the ones to open.
+            let nav = ui.global::<NavState>();
+            let row = conn_row(ui, PRODUCTION).ok_or("no production row")?;
+            nav.invoke_row_double_clicked(row as i32);
+            let main = wait_row_after(ui, row, "main")?;
+            nav.invoke_row_toggled(main as i32);
+            for (table, rows) in [("products", 12), ("orders", 60)] {
+                let at = wait_row_after(ui, row, table)?;
+                nav.invoke_row_clicked(at as i32);
+                wait("the rows", || rows_loaded(ui, rows))?;
+            }
+        }
+        // More tabs than the strip holds: it scrolls to the newest, and ⌄ lists them all.
+        "tabs-many" | "tabs-list" => {
+            open_table(started, id, "customers", 1)?;
+            wait("200 rows", || rows_loaded(ui, 200))?;
+            for _ in 0..12 {
+                ui.invoke_new_query_tab();
+                settle();
+            }
+            settle();
+            if name == "tabs-list" {
+                ui.set_tab_list_open(true);
+                settle();
+            }
+        }
+        // The same table name on two connections: both tabs say whose.
+        "tabs-same-name" => {
+            open_table(started, id, "customers", 1)?;
+            wait("200 rows", || rows_loaded(ui, 200))?;
+            let row = conn_row(ui, ARCHIVE).ok_or("no Archive row")?;
+            let nav = ui.global::<NavState>();
+            nav.invoke_row_double_clicked(row as i32);
+            let main = wait_row_after(ui, row, "main")?;
+            nav.invoke_row_toggled(main as i32);
+            let table = wait_row_after(ui, row, "customers")?;
+            nav.invoke_row_clicked(table as i32);
+            wait("2 rows", || rows_loaded(ui, 2))?;
+        }
+        // A script keeps each result: the first of three is on show, with its own rows.
+        "script-results" => {
+            open_table(started, id, "customers", 2)?;
+            run_query(
+                ui,
+                "SELECT id, name, city FROM customers ORDER BY id LIMIT 6;\nSELECT count(*) AS orders FROM orders;\nSELECT name, qty FROM products ORDER BY id LIMIT 4;",
+                true,
+            );
+            let q = ui.global::<QueryUi>();
+            wait("the script to finish", || {
+                !q.get_running() && q.get_outcomes().row_count() == 3
+            })?;
+            q.invoke_outcome_selected(0);
+            q.set_showing_summary(false);
+            settle();
         }
         "mongo-documents" => {
             // A fresh server lists no databases (the system ones are hidden); a rerun lists `shots`.

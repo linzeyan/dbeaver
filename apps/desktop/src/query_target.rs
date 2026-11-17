@@ -316,7 +316,7 @@ struct Origin {
     dial: Dial,
 }
 
-fn open_database(shell: &Rc<Shell>, tab: TabId, name: String) {
+pub(crate) fn open_database(shell: &Rc<Shell>, tab: TabId, name: String) {
     let origin = {
         let state = shell.state.borrow();
         let Some(s) = state.session_of(tab) else {
