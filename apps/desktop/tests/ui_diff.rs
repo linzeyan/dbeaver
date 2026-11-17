@@ -51,6 +51,20 @@ fn schema_diff_names_the_differences() {
     for name in ["only_left", "only_right", "extra"] {
         assert!(ls.iter().any(|l| l == name), "{name} missing from {ls:?}");
     }
+    // The markers are explained and the columns titled, naming the two sides: without them `<`
+    // and `>` do not say which connection a row belongs to.
+    let legend = g.get_legend().to_string();
+    assert!(
+        legend.contains("only in Left (") && legend.contains("only in Right ("),
+        "{legend}"
+    );
+    assert!(ls.contains(&legend), "legend not on screen: {ls:?}");
+    for title in ["Table", "Object", "Kind", "Detail"] {
+        assert!(
+            ls.iter().any(|l| l == title),
+            "header {title} missing: {ls:?}"
+        );
+    }
     // `items` itself is present on both sides, so no relation row for it — only its column.
     eprintln!("summary: {}\nlabels: {ls:?}", g.get_summary());
     assert!(!g.get_summary().starts_with("No differences"));

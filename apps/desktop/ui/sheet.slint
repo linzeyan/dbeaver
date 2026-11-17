@@ -78,6 +78,10 @@ export component PreviewApplySheet inherits Rectangle {
     in property <bool> can-apply;
     in property <bool> busy;
     in property <string> apply-label: "Apply";
+    // How tall the SQL box wants to be. A one-line DROP keeps the small default; a sheet that
+    // previews a whole CREATE TABLE asks for more. The box still gives way (down to 96px, then it
+    // scrolls) when the window is short, because the card is capped to the window.
+    in property <length> sql-height: 96px;
     callback apply();
     callback cancel();
 
@@ -152,7 +156,9 @@ export component PreviewApplySheet inherits Rectangle {
             }
 
             TextEdit {
-                height: 96px;
+                min-height: 96px;
+                preferred-height: root.sql-height;
+                vertical-stretch: 1;
                 text: root.sql;
                 read-only: true;
                 font-size: 12px;

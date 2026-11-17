@@ -36,6 +36,15 @@ fn quick_open_opens_the_typed_table() {
         "exactly one hit for 'ord': {:?}",
         labels(ui)
     );
+    // The bundled font has no ⏎ or ⎋ (they drew blank and as ⟲), so the hints are words.
+    let footer = labels(ui)
+        .into_iter()
+        .find(|l| l.starts_with("1 item"))
+        .unwrap();
+    assert!(
+        footer.contains("Enter open") && footer.contains("Esc close"),
+        "{footer}"
+    );
     press(ui, Key::Return);
     assert!(
         find(ui, "Quick Open").is_none(),

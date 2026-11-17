@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use dbengine::Connection;
 use dbengine::ops::diff::{Kind, Report, Verdict};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::app::{AppWindow, DiffRow, DiffUi, Shell};
 use crate::bridge;
@@ -148,6 +148,7 @@ fn open(shell: &Rc<Shell>) {
     g.set_right_picked(right_pick as i32);
     g.set_rows(ModelRc::new(VecModel::<DiffRow>::default()));
     g.set_summary("".into());
+    g.set_legend("".into());
     g.set_failure(
         if c.left.borrow().is_empty() {
             "This tab has no schema loaded yet."
@@ -182,6 +183,20 @@ fn compare(shell: &Rc<Shell>) {
     g.set_busy(true);
     g.set_failure("".into());
     g.set_summary("".into());
+    g.set_legend("".into());
+    // Named now, not when the result lands: the pickers may move while the compare runs, and the
+    // legend must say which connections these rows came from.
+    let side = |choices: ModelRc<SharedString>, i: i32| {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| choices.row_data(i))
+            .unwrap_or_default()
+    };
+    let legend = format!(
+        "<  only in Left ({})     >  only in Right ({})     \u{2260}  in both, but different",
+        side(g.get_left_choices(), l),
+        side(g.get_right_choices(), r),
+    );
     bridge::spawn(
         &ui.as_weak(),
         async move {
@@ -199,6 +214,7 @@ fn compare(shell: &Rc<Shell>) {
                 match result {
                     Ok(report) => {
                         g.set_summary(summary(&report).into());
+                        g.set_legend(legend.into());
                         g.set_rows(ModelRc::new(VecModel::from(
                             rows(&report)
                                 .into_iter()
