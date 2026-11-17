@@ -9,7 +9,7 @@ use slint::ComponentHandle;
 use crate::app::Shell;
 use crate::page::Selection;
 use crate::state::TabId;
-use crate::state::restore::{ActiveForm, rebuild, snapshot};
+use crate::state::restore::{ActiveForm, RESTORED_SENTENCE, rebuild, snapshot};
 use crate::store::connections::color_index;
 use crate::store::session;
 
@@ -41,14 +41,13 @@ pub(crate) fn restore(shell: &Rc<Shell>) -> usize {
 ///
 /// The form's fields live in the one shared page, so a Form tab that is not in front keeps what
 /// it was showing in its own `restore` (saved id and draft, never a password), and the one that
-/// comes to the front puts its back. A restored Object, Query or Broker tab that has not connected
-/// also puts its connection on the page, because Connect reads it there; it then dials, asking for
-/// the password the way Connect does: its content cannot be shown otherwise.
+/// comes to the front puts its back. A restored Object, Query or Broker tab never dials by being
+/// shown: its Connect button does ([`connect_restored`]).
 pub(crate) fn sync_form(shell: &Rc<Shell>) {
     use crate::state::TabKind;
     use crate::state::tabs::Restore;
 
-    let (id, is_form, plan, dial) = {
+    let (id, is_form, plan) = {
         let state = shell.state.borrow();
         if state.tabs.is_empty() {
             // The empty state shows no form; the page keeps what the last Form tab left on it.
@@ -64,12 +63,10 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
         let t = state.tabs.active();
         let s = state.active_session();
         let plan = match (&t.restore, s.is_open()) {
-            (Some(r), false) => Some((r.saved, r.draft.clone(), r.database.clone())),
+            (Some(r), false) => Some((r.saved, r.draft.clone())),
             _ => None,
         };
-        let dial =
-            t.kind != TabKind::Form && !s.busy && t.restore.as_ref().is_some_and(|r| r.dialable());
-        (t.id, t.kind == TabKind::Form, plan, dial)
+        (t.id, t.kind == TabKind::Form, plan)
     };
     let prev = shell.session.shown.replace(Some(id));
     if prev == Some(id) {
@@ -84,7 +81,7 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
     if is_form {
         {
             let mut page = shell.page.borrow_mut();
-            let (saved, draft, _) = plan.unwrap_or((None, None, None));
+            let (saved, draft) = plan.unwrap_or((None, None));
             match (saved.filter(|id| page.saved_by_id(id).is_some()), draft) {
                 (Some(id), draft) => {
                     page.go(crate::page::Target::Saved(id));
@@ -100,38 +97,6 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
             crate::connect_ui::push_form(&ui, &shell.page.borrow());
         }
         follow_page(shell, id);
-        return;
-    }
-    let Some((saved, draft, database)) = plan else {
-        return;
-    };
-    {
-        let mut page = shell.page.borrow_mut();
-        match (saved, draft) {
-            (Some(id), _) => {
-                page.go(crate::page::Target::Saved(id));
-                // The tab was on another database of this connection (L2c): Connect reads the
-                // page, so it dials that one, and joins a session already open on it.
-                if let Some(db) = database.filter(|d| *d != page.draft.database) {
-                    let mut conn = page.draft.clone();
-                    conn.database = db;
-                    let (password, ssh) = (page.password.clone(), page.ssh_secret.clone());
-                    page.edit(conn, password, ssh);
-                }
-            }
-            (None, Some(draft)) => page.show_draft(draft),
-            (None, None) => return,
-        }
-    }
-    if let Some(ui) = shell.ui.upgrade() {
-        crate::connect_ui::push_form(&ui, &shell.page.borrow());
-    }
-    if dial {
-        // After this render: Connect renders again, and may open the password question.
-        let shell = shell.clone();
-        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-            crate::connect_ui::begin(&shell, crate::connect_ui::Action::Connect)
-        });
     }
 
     /// What a Form tab keeps while it is behind another tab.
@@ -154,6 +119,76 @@ pub(crate) fn sync_form(shell: &Rc<Shell>) {
             t.restore = Some(record);
         }
     }
+}
+
+/// The Connect button of a restored tab that has not connected. Connect reads the connection page,
+/// so the tab's connection goes there first; it then dials the way the form's Connect does (the
+/// saved password, or the question for it), and joins a session already open on that database.
+fn connect_restored(shell: &Rc<Shell>) {
+    let plan = {
+        let state = shell.state.borrow();
+        let t = state.tabs.active();
+        if t.kind == crate::state::TabKind::Form {
+            return;
+        }
+        t.restore
+            .as_ref()
+            .map(|r| (r.saved, r.draft.clone(), r.database.clone()))
+    };
+    let Some((saved, draft, database)) = plan else {
+        return;
+    };
+    {
+        let mut page = shell.page.borrow_mut();
+        match (saved, draft) {
+            (Some(id), _) => {
+                page.go(crate::page::Target::Saved(id));
+                // The tab was on another database of this connection (L2c): Connect reads the
+                // page, so it dials that one.
+                if let Some(db) = database.filter(|d| *d != page.draft.database) {
+                    let mut conn = page.draft.clone();
+                    conn.database = db;
+                    let (password, ssh) = (page.password.clone(), page.ssh_secret.clone());
+                    page.edit(conn, password, ssh);
+                }
+            }
+            (None, Some(draft)) => page.show_draft(draft),
+            (None, None) => return,
+        }
+    }
+    if let Some(ui) = shell.ui.upgrade() {
+        crate::connect_ui::push_form(&ui, &shell.page.borrow());
+    }
+    crate::connect_ui::begin(shell, crate::connect_ui::Action::Connect);
+}
+
+/// What the restored tab in front says, and whether Connect is offered.
+pub(crate) fn push(shell: &Shell, ui: &crate::app::AppWindow) {
+    use crate::state::TabKind;
+    use crate::state::sessions::Notice;
+
+    let state = shell.state.borrow();
+    let t = state.tabs.active();
+    let s = state.active_session();
+    // A tab with nothing to dial (an unbound Query tab) has no connection to wait for: it shows its
+    // own panes.
+    let waiting = !state.tabs.is_empty()
+        && t.kind != TabKind::Form
+        && t.restore.as_ref().is_some_and(|r| r.dialable())
+        && !s.is_open();
+    ui.set_show_restored(waiting);
+    if !waiting {
+        return;
+    }
+    let (text, is_error) = match &s.notice {
+        Notice::Error(e) => (e.clone(), true),
+        Notice::Progress(p) | Notice::Note(p) => (p.clone(), false),
+        _ => (RESTORED_SENTENCE.to_owned(), false),
+    };
+    let g = ui.global::<crate::app::RestoredUi>();
+    g.set_text(text.into());
+    g.set_is_error(is_error);
+    g.set_can_connect(!s.busy);
 }
 
 /// The Form tab in front takes its identity from the page: which saved connection it edits (so
@@ -320,4 +355,9 @@ mod quit {
     }
 }
 
-pub fn wire(_ui: &crate::app::AppWindow, _shell: &Rc<Shell>) {}
+pub fn wire(ui: &crate::app::AppWindow, shell: &Rc<Shell>) {
+    ui.global::<crate::app::RestoredUi>().on_connect({
+        let shell = shell.clone();
+        move || connect_restored(&shell)
+    });
+}

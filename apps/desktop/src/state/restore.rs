@@ -17,6 +17,9 @@ use crate::store::connections::{SavedConnection, color_index};
 use crate::store::session::{BufferRecord, ObjectRecord, Session, TabRecord, plan_tab};
 use dbconn::RelationKind;
 
+/// What every restored tab says until its connection is dialled: nothing connects at launch.
+pub const RESTORED_SENTENCE: &str = "Restored from your last session. Press Connect to reopen it.";
+
 fn view_word(view: ViewTab) -> &'static str {
     match view {
         ViewTab::Structure => "structure",
@@ -82,18 +85,29 @@ pub fn object_record(o: &SelectedObject) -> ObjectRecord {
             schema: schema.clone(),
             name: name.clone(),
             relation_kind: Some(kind_word(*kind).into()),
+            routine_name: None,
+            routine_signature: None,
         },
-        SelectedObject::Routine { schema, id } => ObjectRecord {
+        SelectedObject::Routine {
+            schema,
+            id,
+            name,
+            signature,
+        } => ObjectRecord {
             kind: "routine".into(),
             schema: schema.clone(),
             name: id.clone(),
             relation_kind: None,
+            routine_name: Some(name.clone()),
+            routine_signature: Some(signature.clone()),
         },
         SelectedObject::Sequence { schema, name } => ObjectRecord {
             kind: "sequence".into(),
             schema: schema.clone(),
             name: name.clone(),
             relation_kind: None,
+            routine_name: None,
+            routine_signature: None,
         },
     }
 }
@@ -108,6 +122,9 @@ pub fn object_from(r: &ObjectRecord) -> Option<SelectedObject> {
         "routine" => Some(SelectedObject::Routine {
             schema: r.schema.clone(),
             id: r.name.clone(),
+            // A file from before these were kept: the id is all there is to call it by.
+            name: r.routine_name.clone().unwrap_or_else(|| r.name.clone()),
+            signature: r.routine_signature.clone().unwrap_or_default(),
         }),
         "sequence" => Some(SelectedObject::Sequence {
             schema: r.schema.clone(),
@@ -232,13 +249,11 @@ pub fn rebuild(
                 s.title = title;
                 s.color = color;
                 s.saved = plan.saved;
-                s.notice = Notice::Note(plan.note.clone().unwrap_or_else(|| {
-                    if kind == TabKind::Form {
-                        "Restored from your last session. Press Connect to reopen it.".to_owned()
-                    } else {
-                        "Restored from your last session.".to_owned()
-                    }
-                }));
+                s.notice = Notice::Note(
+                    plan.note
+                        .clone()
+                        .unwrap_or_else(|| RESTORED_SENTENCE.to_owned()),
+                );
                 sid
             }
         };
@@ -574,7 +589,9 @@ mod tests {
             },
             SelectedObject::Routine {
                 schema: "s".into(),
-                id: "f(int)".into(),
+                id: "16389".into(),
+                name: "f".into(),
+                signature: "f(int)".into(),
             },
             SelectedObject::Sequence {
                 schema: "s".into(),

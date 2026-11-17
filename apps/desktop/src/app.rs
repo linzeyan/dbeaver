@@ -179,11 +179,7 @@ impl Shell {
         match (&tab.kind, &tab.selected) {
             (TabKind::Object, Some(o)) => {
                 ui.set_object_name(SharedString::from(o.name()));
-                ui.set_object_scope(SharedString::from(format!(
-                    "{} @ {}",
-                    o.schema(),
-                    session.title
-                )));
+                ui.set_object_scope(SharedString::from(o.scope(&session.title)));
             }
             _ => {
                 ui.set_object_name(SharedString::new());
@@ -203,6 +199,7 @@ impl Shell {
         drop(state);
         crate::health::sync(self);
         connect_ui::render_page(self, &ui);
+        crate::session_ui::push(self, &ui);
         crate::sidebar::render(self, &ui);
         // After the navigator: it is what `selected` and `conn` have just settled. `sync`
         // may start a load; `push` then says what the Content tab holds.

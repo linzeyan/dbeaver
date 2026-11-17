@@ -1,8 +1,8 @@
 //! V3 item 10: session restore and the window-close guard end to end with PostgreSQL (V2 did SQLite).
 //! First run: save the connection (password into the in-memory vault), connect, stage an edit,
 //! close the window (the question, Cancel, then Discard All and Quit), write the session.
-//! Second run: the tabs come back; the shown one connects with the saved password (no prompt) and its
-//! connection is open and expanded in the sidebar.
+//! Second run: the tabs come back not connected, even the one in front (spec §13); its Connect button
+//! dials with the saved password (no prompt), and the connection is then open and expanded.
 mod ui_common;
 use slint::ComponentHandle;
 use slint::platform::WindowEvent;
@@ -107,14 +107,29 @@ fn postgres_session_restore_and_close_guard() {
     let started = h.build();
     let ui = &started.ui;
     settle();
-    // D6: nothing connected at launch; the restored Object tab connects when it is shown, with the
-    // saved password (no prompt), and its connection then shows as open and expanded in the tree.
+    // F1: nothing connects at launch, not even the tab in front. It says so and offers Connect; the
+    // production server is not touched until somebody has looked at the screen and pressed it.
     pump_until_with(
         &|| format!("the restored tab; labels {:?}", labels(ui)),
         || find(ui, "Close v3_session").is_some(),
     );
+    settle();
+    assert!(
+        labels(ui)
+            .iter()
+            .any(|l| l.starts_with("Restored from your last session. Press Connect")),
+        "{:?}",
+        labels(ui)
+    );
+    assert!(
+        find(ui, "public").is_none() && find(ui, "label row 1").is_none(),
+        "no navigator and no rows before Connect: {:?}",
+        labels(ui)
+    );
+    assert_eq!(sidebar_counts(ui).0, 0, "nothing is open before Connect");
+    click(ui, "Connect");
     pump_until_with(
-        &|| format!("the grid after restore; labels {:?}", labels(ui)),
+        &|| format!("the grid after Connect; labels {:?}", labels(ui)),
         || find(ui, "label row 1").is_some(),
     );
     assert!(

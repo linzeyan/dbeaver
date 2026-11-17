@@ -8,7 +8,7 @@
 //! Stopping a subscription is the tab's [`RunningTask`]: the chip's × calls its `stop`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -60,6 +60,11 @@ struct BrokerTab {
     selected: Option<Stored>,
     mode: DetailMode,
     topics: Vec<TopicInfo>,
+    /// The broker can list its topics (Kafka). One that cannot (MQTT, core NATS) is shown the topics
+    /// of the messages that arrived instead, because asking it again at most once a second can miss
+    /// a burst that ends inside that second.
+    lists_topics: bool,
+    seen: BTreeSet<String>,
     notice: Option<(String, bool)>,
     filter: String,
     topics_asked: Instant,
@@ -75,10 +80,27 @@ impl BrokerTab {
             selected: None,
             mode: DetailMode::Text,
             topics: Vec::new(),
+            lists_topics: true,
+            seen: BTreeSet::new(),
             notice: None,
             filter: String::new(),
             topics_asked: Instant::now(),
         }
+    }
+
+    /// What the topic tree is built from: what the broker listed, and the topics messages came on.
+    fn known_topics(&self) -> Vec<TopicInfo> {
+        let mut all = self.topics.clone();
+        for name in &self.seen {
+            if !all.iter().any(|t| &t.name == name) {
+                all.push(TopicInfo {
+                    name: name.clone(),
+                    partitions: None,
+                    detail: Some("seen".into()),
+                });
+            }
+        }
+        all
     }
 
     fn stop_all(&mut self) {
@@ -141,7 +163,15 @@ fn active_id(shell: &Shell) -> TabId {
 
 /// A tab has just connected to a broker: give it its state and ask for the topics seen so far.
 pub(crate) fn connected(shell: &Rc<Shell>, tab: TabId) {
-    shell.broker.tabs.borrow_mut().insert(tab, BrokerTab::new());
+    let lists_topics = shell
+        .state
+        .borrow()
+        .session_of(tab)
+        .and_then(|s| s.broker.clone())
+        .is_none_or(|b| b.broker().capabilities().lists_topics);
+    let mut bt = BrokerTab::new();
+    bt.lists_topics = lists_topics;
+    shell.broker.tabs.borrow_mut().insert(tab, bt);
     ask_topics(shell, tab);
     shell.render();
 }
@@ -233,14 +263,7 @@ pub(crate) fn push(shell: &Shell, ui: &AppWindow) {
     let Some(bt) = tabs.get_mut(&id) else { return };
     g.set_paused(bt.paused);
     g.set_count_text(paused_count(bt).into());
-    g.set_topics_note(
-        if caps.lists_topics {
-            "Topics on the broker"
-        } else {
-            "This broker cannot list topics — showing topics seen since subscribing"
-        }
-        .into(),
-    );
+    g.set_topics_note(topics_note(bt).into());
     match &bt.notice {
         Some((text, error)) => {
             g.set_notice(text.as_str().into());
@@ -299,9 +322,20 @@ fn paused_count(bt: &BrokerTab) -> String {
     text
 }
 
+fn topics_note(bt: &BrokerTab) -> &'static str {
+    if bt.lists_topics {
+        "Topics on the broker"
+    } else if bt.known_topics().is_empty() {
+        // Said until the first message gives the tree something to show.
+        "This broker cannot list topics — showing topics seen since subscribing"
+    } else {
+        ""
+    }
+}
+
 fn set_topic_rows(c: &Controller, bt: &BrokerTab) {
     c.topics.set_vec(
-        topic_tree(&bt.topics, &bt.filter)
+        topic_tree(&bt.known_topics(), &bt.filter)
             .into_iter()
             .map(|n| BrokerTopicRow {
                 label: n.label.into(),
@@ -350,6 +384,9 @@ fn drain(shell: &Rc<Shell>) {
             if !bt.paused {
                 let batch: Vec<BrokerMessage> = locked(&bt.mailbox.inbox).drain(..).collect();
                 arrived = batch.len();
+                if !bt.lists_topics {
+                    bt.seen.extend(batch.iter().map(|m| m.topic.clone()));
+                }
                 if arrived > 0 {
                     let before = bt.ring.len();
                     bt.ring.push_all(batch);
@@ -397,6 +434,7 @@ fn drain(shell: &Rc<Shell>) {
                             .collect::<Vec<_>>(),
                     );
                     set_topic_rows(c, bt);
+                    g.set_topics_note(topics_note(bt).into());
                 }
             }
         }
@@ -713,7 +751,7 @@ pub(crate) fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
         let shell = shell.clone();
         move |index| {
             let pattern = with_tab(&shell, |bt| {
-                topic_tree(&bt.topics, &bt.filter)
+                topic_tree(&bt.known_topics(), &bt.filter)
                     .get(usize::try_from(index).unwrap_or(usize::MAX))
                     .map(|n| n.pattern())
             })

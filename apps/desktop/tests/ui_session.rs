@@ -80,15 +80,35 @@ fn saved_connection_and_session_restore() {
     assert_eq!(value(ui, "Kind"), "SQLite");
     assert_eq!(value(ui, "Path"), db.to_str().unwrap());
 
-    // The table's tab connects by itself when it is first shown (a saved connection with no
-    // password asks for none) and shows its rows; the tab beside it shares that connection.
+    // Nothing dials by being shown (spec §13: nobody has looked at the screen yet). The table's
+    // tab says so and offers Connect; pressing it dials (a saved connection with no password asks
+    // for none), and the tab loads as usual.
     click(ui, "items");
+    settle();
+    assert!(
+        labels(ui)
+            .iter()
+            .any(|l| l.starts_with("Restored from your last session. Press Connect")),
+        "{:?}",
+        labels(ui)
+    );
+    assert!(
+        find(ui, "name row 1").is_none() && find(ui, "main").is_none(),
+        "shown, not connected"
+    );
+    assert_eq!(sidebar_counts(ui).0, 0, "no connection is open yet");
+    click(ui, "Connect");
     pump_until("the restored Object tab to connect and load", || {
         find(ui, "name row 1").is_some()
     });
     assert!(find(ui, "main").is_some(), "its connection's tree is there");
+    // The tab beside it shares that connection: no second press.
     click(ui, &query_tab("Fixture"));
     assert!(find(ui, "SQL editor").is_some());
+    assert!(
+        find(ui, "Connect").is_none(),
+        "one Connect served both tabs of the session"
+    );
     assert_eq!(
         sidebar_counts(ui).0,
         1,

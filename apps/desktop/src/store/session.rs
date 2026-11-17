@@ -40,6 +40,12 @@ pub struct ObjectRecord {
     pub name: String,
     /// For a relation: `table`, `view`, … (`None` for the others).
     pub relation_kind: Option<String>,
+    /// For a routine: its own name and its signature. `name` above is the opaque id, which is not
+    /// something to put on a tab (PostgreSQL's is an oid). Absent from a file the Swift app wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,6 +231,8 @@ mod tests {
                 schema: "public".into(),
                 name: "users".into(),
                 relation_kind: Some("table".into()),
+                routine_name: None,
+                routine_signature: None,
             }),
             vec![BufferRecord {
                 name: "migration".into(),

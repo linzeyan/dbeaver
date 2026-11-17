@@ -5,7 +5,7 @@
 //! rows it draws. `append` notifies `row_added(old_len, n)`, so a ListView that is mid-scroll
 //! keeps its place when the next page arrives.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -66,6 +66,12 @@ pub struct GridModel {
     widths: Rc<VecModel<f32>>,
     /// `n + 1` entries: the left edge of each column, then the total width.
     offsets: Rc<VecModel<f32>>,
+    /// The name of a trailing column the driver adds to every page whether or not anything lands
+    /// in it (MongoDB's `_extra`, Elasticsearch's `_source_extra`), set by the owner before a reset.
+    invented_tail: Cell<Option<&'static str>>,
+    /// That column exists in the schema but nothing has been read into it: it is not drawn until a
+    /// row has a value there.
+    tail_hidden: Cell<bool>,
 }
 
 impl Default for GridModel {
@@ -83,7 +89,22 @@ impl GridModel {
             notify: ModelNotify::default(),
             widths: Rc::new(VecModel::default()),
             offsets: Rc::new(VecModel::from(vec![0.0])),
+            invented_tail: Cell::new(None),
+            tail_hidden: Cell::new(false),
         }
+    }
+
+    /// Names the trailing column this result's driver invents, for the next `reset`. A column of
+    /// that name that a table really has is not the driver's, hence the owner (who knows the
+    /// driver) says it rather than the model guessing from the name alone.
+    pub fn set_invented_tail(&self, name: Option<&'static str>) {
+        self.invented_tail.set(name);
+    }
+
+    /// How many columns are drawn: all of them, less an invented tail still empty in every row.
+    pub fn visible_columns(&self) -> usize {
+        let n = self.data.borrow().schema.fields().len();
+        n - usize::from(self.tail_hidden.get())
     }
 
     pub fn widths(&self) -> ModelRc<f32> {
@@ -129,6 +150,11 @@ impl GridModel {
             let widths: Vec<f32> = schema.fields().iter().map(|f| default_width(f)).collect();
             self.widths.set_vec(widths);
         }
+        let tail = self.invented_tail.get();
+        self.tail_hidden.set(
+            schema.fields().len() > 1
+                && tail.is_some_and(|t| schema.fields().last().is_some_and(|f| f.name() == t)),
+        );
         *self.data.borrow_mut() = GridData {
             schema,
             batches: Vec::new(),
@@ -141,11 +167,21 @@ impl GridModel {
         self.notify.reset();
     }
 
-    /// Adds the next page. An empty batch adds nothing.
-    pub fn append(&self, batch: RecordBatch) {
+    /// Adds the next page. An empty batch adds nothing. True when this page made a hidden
+    /// trailing column appear, so the caller must project the columns again.
+    pub fn append(&self, batch: RecordBatch) -> bool {
         let n = batch.num_rows();
         if n == 0 {
-            return;
+            return false;
+        }
+        let reveal = self.tail_hidden.get()
+            && batch
+                .columns()
+                .last()
+                .is_some_and(|c| c.null_count() < c.len());
+        if reveal {
+            self.tail_hidden.set(false);
+            self.recompute_offsets();
         }
         let old = {
             let mut data = self.data.borrow_mut();
@@ -157,11 +193,13 @@ impl GridModel {
         self.starts.borrow_mut().push(old);
         // Staged new rows sit after the rows read, so rows arriving shift them: a view told
         // only "n rows added at old" would draw them in the wrong place.
-        if self.overlay.borrow().inserts.is_empty() {
+        // Rows already drawn have no cell for a column that has just appeared.
+        if self.overlay.borrow().inserts.is_empty() && !reveal {
             self.notify.row_added(old, n);
         } else {
             self.notify.reset();
         }
+        reveal
     }
 
     /// The text of one cell, or `None` for NULL (not the empty string). Named in the brief's API;
@@ -349,7 +387,12 @@ impl GridModel {
     }
 
     fn recompute_offsets(&self) {
-        let widths: Vec<f32> = self.widths.iter().collect();
+        let mut widths: Vec<f32> = self.widths.iter().collect();
+        if self.tail_hidden.get()
+            && let Some(last) = widths.last_mut()
+        {
+            *last = 0.0;
+        }
         self.offsets.set_vec(offsets_of(&widths));
     }
 
@@ -381,7 +424,11 @@ impl Model for GridModel {
         let base = self.data.borrow().rows;
         if row >= base {
             let values = overlay.inserts.get(row - base)?;
-            let cells: Vec<SharedString> = values.iter().map(shown).collect();
+            let cells: Vec<SharedString> = values
+                .iter()
+                .take(self.visible_columns())
+                .map(shown)
+                .collect();
             return Some(GridRowData {
                 cells: ModelRc::from(Rc::new(VecModel::from(cells))),
                 edited: ModelRc::default(),
@@ -393,6 +440,7 @@ impl Model for GridModel {
         let cells: Vec<SharedString> = batch
             .columns()
             .iter()
+            .take(self.visible_columns())
             .enumerate()
             .map(|(c, array)| match overlay.cells.get(&(row, c)) {
                 Some(v) => {
@@ -494,6 +542,44 @@ mod tests {
         assert_eq!(row.row_data(0).unwrap().as_str(), "2");
         assert_eq!(row.row_data(1).unwrap().as_str(), format::NULL_CELL);
         assert!(m.row_data(3).is_none());
+    }
+
+    /// A driver adds `_extra` to every page; a page of uniform documents would show a column of
+    /// NULLs. It stays out until a row has a value there, and then it is there for good.
+    #[test]
+    fn an_invented_tail_is_hidden_until_a_row_has_a_value_in_it() {
+        let m = GridModel::new();
+        m.set_invented_tail(Some("name"));
+        m.reset(schema());
+        assert_eq!(m.visible_columns(), 1);
+        assert_eq!(
+            m.offsets.row_data(1),
+            m.offsets.row_data(m.offsets.row_count() - 1)
+        );
+        let total_without = m.offsets.row_data(m.offsets.row_count() - 1).unwrap();
+        assert_eq!(
+            total_without,
+            m.widths.row_data(0).unwrap(),
+            "no room kept for it"
+        );
+        assert!(!m.append(batch(&[1, 2], &[None, None])));
+        assert_eq!(m.visible_columns(), 1, "all NULL so far");
+        assert_eq!(
+            m.row_data(0).unwrap().cells.row_count(),
+            1,
+            "the row has no cell for the hidden column either"
+        );
+        assert!(
+            m.append(batch(&[3], &[Some("{\"x\":1}")])),
+            "a value: the caller must redraw"
+        );
+        assert_eq!(m.visible_columns(), 2);
+        assert_eq!(m.row_data(0).unwrap().cells.row_count(), 2);
+        // A table that really has a column of that name is not the driver's: only an owner who
+        // says so gets the hiding.
+        let plain = GridModel::new();
+        plain.reset(schema());
+        assert_eq!(plain.visible_columns(), 2);
     }
 
     #[test]

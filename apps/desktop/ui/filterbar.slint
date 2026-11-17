@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { ContentState } from "content-state.slint";
 import { EditUi } from "editbar.slint";
 import { IconButton, ToolbarFit } from "iconbutton.slint";
+import { LiveUi } from "live.slint";
 
 component Label {
     in property <string> text;
@@ -97,11 +98,31 @@ component FilterRow {
     }
 }
 
-// Refresh, Add Row, Save, Discard. Their own row so that the filter bar can move them under the fields.
+// Watch (etcd), Refresh, Add Row, Save, Discard. Their own row so that the filter bar can move them
+// under the fields.
 component FilterActions inherits HorizontalLayout {
     in property <bool> compact;
     spacing: Theme.space-xs;
     alignment: end;
+
+    // One toggle: it opens the watch pane on the keys the grid shows, and is the way to close it
+    // while it runs (the pane's own Stop does the same).
+    if ContentState.watch-available: IconButton {
+        icon: LiveUi.open ? @image-url("icons/square.svg") : @image-url("icons/eye.svg");
+        text: LiveUi.open ? "Stop Watching" : "Watch";
+        compact: root.compact;
+        checkable: true;
+        checked: LiveUi.open;
+        active: LiveUi.open;
+        tint: LiveUi.open ? Theme.semantic-danger-text : Theme.text-secondary;
+        clicked => {
+            if LiveUi.open {
+                LiveUi.stop();
+            } else {
+                ContentState.watch();
+            }
+        }
+    }
 
     IconButton {
         icon: @image-url("icons/refresh-cw.svg");

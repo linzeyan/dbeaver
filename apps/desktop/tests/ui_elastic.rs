@@ -48,6 +48,13 @@ fn elastic_ui_flows() {
     assert_eq!(column(ui, "_id"), ["1", "2", "3"]);
     assert_eq!(column(ui, "name"), ["apple", "banana", "cherry"]);
     assert_eq!(column(ui, "qty"), ["5", "3", "8"]);
+    // F1: every field is mapped, so nothing lands in the trailing `_source_extra`, and a column of
+    // NULLs is not drawn for it.
+    assert!(
+        find(ui, "_source_extra").is_none(),
+        "no all-NULL _source_extra column: {:?}",
+        labels(ui)
+    );
 
     // Editing IS supported: a keyword field is saved as a console-form `_update` request.
     edit_cell(ui, 1, "name", "apricot");

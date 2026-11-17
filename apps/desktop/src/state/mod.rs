@@ -262,9 +262,7 @@ impl AppState {
             return (String::new(), String::new());
         };
         match (t.kind, &t.selected) {
-            (TabKind::Object, Some(o)) => {
-                (o.name().to_owned(), format!("{} @ {}", o.schema(), s.title))
-            }
+            (TabKind::Object, Some(o)) => (o.name().to_owned(), o.scope(&s.title)),
             // An unbound tab has no connection to name.
             (TabKind::Query, _) if s.title.is_empty() => {
                 (t.query.active().name.clone(), String::new())
@@ -417,9 +415,35 @@ mod tests {
             SelectedObject::Routine {
                 schema: "main".into(),
                 id: "f(int)".into(),
+                name: "f".into(),
+                signature: "f(int)".into(),
             },
         );
         assert_eq!(state.tabs.get(r).unwrap().view, ViewTab::Structure);
+    }
+
+    /// A routine's id is an oid on PostgreSQL: the tab must carry the name, and the signature
+    /// (which tells overloads apart) goes in the subtitle, not the title.
+    #[test]
+    fn a_routine_tab_is_titled_by_its_name_not_its_id() {
+        let mut state = with_form();
+        let s = state.tabs.active().session;
+        let r = state.open_object(
+            s,
+            SelectedObject::Routine {
+                schema: "public".into(),
+                id: "16389".into(),
+                name: "shots_order_total".into(),
+                signature: "shots_order_total(integer)".into(),
+            },
+        );
+        let (title, subtitle) = state.tab_label(state.tabs.get(r).unwrap());
+        assert_eq!(title, "shots_order_total");
+        assert!(
+            subtitle.starts_with("shots_order_total(integer) · public @ "),
+            "{subtitle}"
+        );
+        assert!(!title.contains("16389") && !subtitle.contains("16389"));
     }
 
     /// D7: only Disconnect closes a connection. Closing its tabs, even the last, leaves the

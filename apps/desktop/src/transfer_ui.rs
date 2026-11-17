@@ -28,7 +28,7 @@ use crate::content::BATCH_ROWS;
 use crate::state::navigator::SelectedObject;
 use crate::state::transfer::{
     CreateInput, CreateSheet, ExportFormat, ImportSheet, Kind, TransferSheet, default_file_name,
-    grouped, running_line, table_name_from_file,
+    running_line, table_name_from_file,
 };
 use crate::state::{TabId, ViewTab, safety};
 
@@ -251,6 +251,10 @@ pub(crate) fn stop_active(shell: &Rc<Shell>) -> bool {
     true
 }
 
+fn plural_rows(n: u64) -> String {
+    crate::state::query::plural(n, "row", "rows")
+}
+
 /// A worker's running total, applied on the UI thread.
 fn progress(shell: &Rc<Shell>, tab: TabId, serial: u64, rows: u64) {
     if let Some(task) = shell.transfer.tasks.borrow_mut().get_mut(&tab)
@@ -295,11 +299,11 @@ fn finish(
         Ending::Done => crate::editing::say(shell, what(done.rows), false),
         Ending::Stopped => crate::editing::say(
             shell,
-            format!("{verb} stopped after {} rows.", grouped(done.rows)),
+            format!("{verb} stopped after {}.", plural_rows(done.rows)),
             false,
         ),
         Ending::Failed(message) => {
-            let message = format!("{verb} failed after {} rows: {message}", grouped(done.rows));
+            let message = format!("{verb} failed after {}: {message}", plural_rows(done.rows));
             shell
                 .transfer
                 .last_error
@@ -400,7 +404,7 @@ fn start_export(
                     tab,
                     serial,
                     done,
-                    |rows| format!("Exported {} rows to {shown}.", grouped(rows)),
+                    |rows| format!("Exported {} to {shown}.", plural_rows(rows)),
                     &format!("Export as {verb}"),
                 )
             })
@@ -607,7 +611,7 @@ fn start_import(shell: &Rc<Shell>, sheet: ImportSheet) {
                     tab,
                     serial,
                     done,
-                    |rows| format!("Imported {} rows from {shown} into {into}.", grouped(rows)),
+                    |rows| format!("Imported {} from {shown} into {into}.", plural_rows(rows)),
                     "Import",
                 );
                 // Rows already written stay written, so the grid refreshes whatever the ending.
@@ -914,7 +918,7 @@ fn start_transfer(shell: &Rc<Shell>, sheet: TransferSheet) {
                     tab,
                     serial,
                     done,
-                    |rows| format!("Transferred {} rows into {into}.", grouped(rows)),
+                    |rows| format!("Transferred {} into {into}.", plural_rows(rows)),
                     "Transfer",
                 )
             })

@@ -169,7 +169,8 @@ pub fn quote_statement(statement: &str) -> String {
     }
 }
 
-fn plural(n: u64, one: &str, many: &str) -> String {
+/// `1 row`, `2 rows`: the one place a count meets its noun, so no caller prints `1 rows`.
+pub fn plural(n: u64, one: &str, many: &str) -> String {
     format!(
         "{} {}",
         crate::content::group_digits(n as usize),

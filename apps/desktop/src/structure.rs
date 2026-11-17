@@ -173,7 +173,7 @@ async fn load(conn: Arc<Connection>, target: SelectedObject, send: impl Fn(Part)
                 )));
             }
         }
-        SelectedObject::Routine { schema, id } => {
+        SelectedObject::Routine { schema, id, .. } => {
             send(Part::RoutineInfo(loaded(
                 driver
                     .routines(&schema)

@@ -24,7 +24,7 @@ use dbconn::{
 };
 use redis::Value;
 
-use crate::shape::{KeyType, TYPES, key_columns};
+use crate::shape::{KeyType, TYPES, key_columns, text};
 use crate::{DATABASES, RedisError, RedisSource};
 
 impl RedisSource {
@@ -50,7 +50,16 @@ impl RedisSource {
             // typing `SELECT 20` in the editor.
             Err(_) => DATABASES,
         };
+        // Sixteen folders, fifteen of them empty, push every other connection off the sidebar:
+        // db0 (where a client starts) and the databases that hold keys are what is listed. The rest
+        // are still there to `SELECT`; a server that will not answer `INFO` gets all of them.
+        let holding = {
+            let mut info = redis::cmd("INFO");
+            info.arg("keyspace");
+            self.ask(info).await.ok().map(|r| populated(&text(&r)))
+        };
         Ok((0..count.max(1))
+            .filter(|n| *n == 0 || holding.as_ref().is_none_or(|h| h.contains(n)))
             // None of them is the server's own. Redis keeps its configuration
             // in the process rather than in a numbered database, so all sixteen
             // hold keys and nothing else.
@@ -207,6 +216,23 @@ impl RedisSource {
 
 /// The number in a `CONFIG GET` reply, which RESP3 delivers as a map of one
 /// pair.
+/// The numbers of the databases `INFO keyspace` lists: `db3:keys=12,expires=0,avg_ttl=0` is
+/// database 3. Redis leaves out a database with no keys.
+fn populated(info: &str) -> Vec<i64> {
+    info.lines()
+        .filter_map(|line| {
+            let (name, stats) = line.trim().split_once(':')?;
+            let n: i64 = name.strip_prefix("db")?.parse().ok()?;
+            let keys: u64 = stats
+                .split(',')
+                .find_map(|kv| kv.strip_prefix("keys="))?
+                .parse()
+                .ok()?;
+            (keys > 0).then_some(n)
+        })
+        .collect()
+}
+
 fn setting(reply: &Value) -> Option<i64> {
     match reply {
         Value::Map(pairs) => pairs
@@ -229,6 +255,13 @@ mod tests {
     fn the_number_of_databases_is_read_from_the_map_config_get_answers_with() {
         let reply = Value::Map(vec![(bulk("databases"), bulk("16"))]);
         assert_eq!(setting(&reply), Some(16));
+    }
+
+    #[test]
+    fn the_keyspace_section_names_the_databases_that_hold_keys() {
+        let info = "# Keyspace\r\ndb0:keys=5,expires=0,avg_ttl=0\r\ndb7:keys=1,expires=1,avg_ttl=99\r\ndb9:keys=0,expires=0,avg_ttl=0\r\n";
+        assert_eq!(populated(info), [0, 7]);
+        assert_eq!(populated("# Keyspace\r\n"), Vec::<i64>::new());
     }
 
     #[test]

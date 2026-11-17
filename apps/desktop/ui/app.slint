@@ -30,8 +30,9 @@ import { DiffUi, DiffRow, DiffSheet } from "diff.slint";
 import { QuickOpenUi, QoRow, QuickOpen } from "quickopen.slint";
 import { ConnectionForm, ConnectionDialog, ConnectionsState, KindInfo, ConnForm } from "connections.slint";
 import { EmptyState, EmptyUi, RecentRow } from "emptystate.slint";
+import { RestoredPane, RestoredUi } from "restored.slint";
 
-export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, KindInfo, ConnForm, EmptyUi, RecentRow }
+export { SettingsWindow, ProcessesUi, ProcRow, VariablesUi, VarRow, PrivilegesUi, InfoRow, DiffUi, DiffRow, QuickOpenUi, QoRow, TransferUi, ImportRow, DdlUi, DdlColumn, ColumnUi, IndexUi, KeyRow, ConstraintUi, LiveUi, BrokerUi, BrokerMsgRow, BrokerTopicRow, BrokerChip, Theme, StructureState, SectionRow, QueryUi, TargetRow, OutcomeRow, RunItem, LineItem, HistRow, FavRow, PlanRow, SuggestRow, ContentState, GridColumn, GridRowData, FilterRowData, EditUi, AskUi, ContentSel, ViewUi, RecordRow, FkItem, FkSub, TxUi, AboutDialog, NavState, NavRow, TabItem, ConnectionsState, KindInfo, ConnForm, EmptyUi, RecentRow, RestoredUi }
 
 export component AppWindow inherits Window {
     // The SQL Library's width: the stored one, kept within the window so that the content keeps
@@ -66,6 +67,8 @@ export component AppWindow inherits Window {
     in property <bool> show-form;
     // The active tab is a message broker: its pane replaces the three view tabs and the tree.
     in property <bool> show-broker;
+    // The active tab was restored and has not been connected: a sentence and Connect replace its panes.
+    in property <bool> show-restored;
 
     callback new-tab();
     callback close-tab(int);
@@ -561,7 +564,11 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                 }
 
-                if !root.show-empty && !root.show-form && root.show-broker: HorizontalLayout {
+                if !root.show-empty && !root.show-form && root.show-restored: RestoredPane {
+                    vertical-stretch: 1;
+                }
+
+                if !root.show-empty && !root.show-form && !root.show-restored && root.show-broker: HorizontalLayout {
                     vertical-stretch: 1;
                     BrokerSidebar {
                         width: 240px;
@@ -572,7 +579,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if !root.show-empty && !root.show-form && !root.show-broker: VerticalLayout {
+                if !root.show-empty && !root.show-form && !root.show-restored && !root.show-broker: VerticalLayout {
                     vertical-stretch: 1;
 
                     if root.active-view != 2: ObjectBar {

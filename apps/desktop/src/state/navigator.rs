@@ -135,7 +135,12 @@ impl Node {
         let name = self.path.name.clone()?;
         match self.kind {
             NodeKind::Relation(kind) => Some(SelectedObject::Relation { schema, name, kind }),
-            NodeKind::Routine => Some(SelectedObject::Routine { schema, id: name }),
+            NodeKind::Routine => Some(SelectedObject::Routine {
+                schema,
+                id: name,
+                name: self.name.clone(),
+                signature: self.label.clone(),
+            }),
             NodeKind::Sequence => Some(SelectedObject::Sequence { schema, name }),
             _ => None,
         }
@@ -152,7 +157,11 @@ pub enum SelectedObject {
     },
     Routine {
         schema: String,
+        /// What the driver finds it by (an oid on PostgreSQL): never shown.
         id: String,
+        name: String,
+        /// `name(args)`, which tells overloads apart where the name cannot.
+        signature: String,
     },
     Sequence {
         schema: String,
@@ -169,11 +178,23 @@ impl SelectedObject {
         }
     }
 
-    /// What a tab calls it: a relation's or sequence's name, a routine's id.
+    /// What a tab calls it. A routine's is its name, not its id: overloads share the name and
+    /// are told apart by `signature`, which goes in the subtitle.
     pub fn name(&self) -> &str {
         match self {
-            SelectedObject::Relation { name, .. } | SelectedObject::Sequence { name, .. } => name,
-            SelectedObject::Routine { id, .. } => id,
+            SelectedObject::Relation { name, .. }
+            | SelectedObject::Sequence { name, .. }
+            | SelectedObject::Routine { name, .. } => name,
+        }
+    }
+
+    /// The line under the name: `schema @ connection`, led by a routine's signature.
+    pub fn scope(&self, connection: &str) -> String {
+        match self {
+            SelectedObject::Routine { signature, .. } if !signature.is_empty() => {
+                format!("{signature} · {} @ {connection}", self.schema())
+            }
+            _ => format!("{} @ {connection}", self.schema()),
         }
     }
 }

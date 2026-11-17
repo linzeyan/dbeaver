@@ -301,6 +301,8 @@ mod tests {
         let routine = || SelectedObject::Routine {
             schema: "s".into(),
             id: "f".into(),
+            name: "f".into(),
+            signature: "f()".into(),
         };
         let mut tabs = new_tabs();
         tabs.set_view(ViewTab::Content);

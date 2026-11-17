@@ -70,6 +70,9 @@ component SectionBlock inherits Rectangle {
 
     preferred-height: body.preferred-height;
     min-height: body.min-height;
+    // Never taller than its content: spare height in the pane goes to the filler below the last
+    // section, not between a heading and its rows.
+    max-height: body.preferred-height;
 
     // Width of the first cell: fixed for label/value facts (no headers) and for the key-badge column.
     // A leading key-badge column is not a column of its own: the badge trails the name, so the
@@ -265,6 +268,13 @@ export component StructurePane {
             for section[i] in StructureState.sections: SectionBlock {
                 section: section;
                 index: i;
+            }
+
+            // A short pane (a routine: two small sections) is still as tall as the window, and the
+            // layout shares the spare height out between its children: this one takes all of it, so
+            // the sections stay where their content puts them.
+            Rectangle {
+                vertical-stretch: 1;
             }
         }
     }

@@ -25,7 +25,9 @@ export component TransactionControl inherits HorizontalLayout {
 
     // A toggle that does not own its state: Rust says whether the mode changed, because
     // `Session::set_autocommit` refuses while a transaction is open.
-    IconButton {
+    // Hidden, not disabled, where the driver has no transaction to hold (Redis, etcd, ...): a
+    // button that can never be pressed only invites the question why.
+    if TxUi.transactional: IconButton {
         icon: @image-url("icons/layers.svg");
         text: "Manual Commit";
         compact: root.compact;
@@ -39,7 +41,7 @@ export component TransactionControl inherits HorizontalLayout {
         }
     }
 
-    IconButton {
+    if TxUi.transactional: IconButton {
         icon: @image-url("icons/check.svg");
         text: "Commit";
         compact: root.compact;
@@ -50,7 +52,7 @@ export component TransactionControl inherits HorizontalLayout {
         }
     }
 
-    IconButton {
+    if TxUi.transactional: IconButton {
         icon: @image-url("icons/rotate-ccw.svg");
         text: "Rollback";
         compact: root.compact;

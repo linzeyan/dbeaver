@@ -98,21 +98,6 @@ export component ContentPane {
     VerticalLayout {
         if ContentState.filter-visible: FilterBar { }
 
-        if ContentState.watch-available && ContentState.filter-visible: HorizontalLayout {
-            padding-left: Theme.space-s;
-            padding-right: Theme.space-s;
-            padding-bottom: Theme.space-xs;
-            alignment: end;
-
-            Button {
-                text: "Watch";
-                accessible-label: "Watch this key prefix";
-                clicked => {
-                    ContentState.watch();
-                }
-            }
-        }
-
         if ContentState.filter-visible: Rectangle {
             height: 1px;
             background: Theme.border-hairline;

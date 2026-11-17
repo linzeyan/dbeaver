@@ -377,9 +377,20 @@ fn begin(shell: &Rc<Shell>, script: bool, confirmed: bool, explain: Option<(Stri
         if worst >= dbsql::Danger::Modify
             && let Err(refusal) = crate::state::safety::guard_safety(&safety)
         {
+            let message = format!("Not run: {refusal} (a {} statement)", worst.name());
             let mut st = tr.st.borrow_mut();
+            // Drawn like a statement that failed: a refusal in the muted grey of an idle hint is
+            // easy to take for "nothing happened". A script's Summary needs its row to say so.
             *st = RunState {
-                message: format!("Not run: {refusal} (a {} statement)", worst.name()),
+                message: message.clone(),
+                message_is_error: true,
+                is_script: script,
+                outcomes: vec![Outcome {
+                    text: quote_statement(&statements[0]),
+                    ending: Ending::Failed(message),
+                    millis: None,
+                }],
+                failed_at: Some(0),
                 ..RunState::default()
             };
             drop(st);

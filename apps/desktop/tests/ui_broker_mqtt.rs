@@ -3,6 +3,7 @@
 //! tab leaves the connection (D7); Disconnect closes the socket — and says goodbye (a DISCONNECT)
 //! so the broker does not log a lost client.
 mod ui_common;
+use slint::ComponentHandle;
 use ui_common::*;
 
 #[test]
@@ -20,6 +21,26 @@ fn mqtt_pane_subscribe_publish_and_close() {
     let payload = format!("hello-v3-{}", std::process::id());
     let row = subscribe_publish_see(ui, "v3/mqtt/#", "v3/mqtt/a", &payload);
     eprintln!("row: {row}");
+    // F1: Mosquitto cannot list topics, but the messages that arrived name theirs: the tree is
+    // built from them, and the line that says it is empty goes once there is something to show.
+    let tree = || -> Vec<String> {
+        use slint::Model;
+        ui.global::<dbclient_desktop::app::BrokerUi>()
+            .get_topics()
+            .iter()
+            .map(|r| r.label.to_string())
+            .collect()
+    };
+    pump_until_with(&|| format!("the topic tree; {:?}", tree()), || {
+        let t = tree();
+        t.iter().any(|l| l == "v3") && t.iter().any(|l| l == "mqtt") && t.iter().any(|l| l == "a")
+    });
+    assert_eq!(
+        ui.global::<dbclient_desktop::app::BrokerUi>()
+            .get_topics_note(),
+        "",
+        "the explanation goes once the tree has topics"
+    );
 
     // Closing the broker's tab leaves the connection open: the socket is still there.
     let close = labels(ui)

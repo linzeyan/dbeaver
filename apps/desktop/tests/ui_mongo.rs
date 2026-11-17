@@ -55,6 +55,12 @@ fn mongo_ui_flows() {
     );
     assert_eq!(column(ui, "name"), ["apple", "banana", "cherry"]);
     assert_eq!(column(ui, "qty"), ["5", "3", "8"]);
+    // F1: uniform documents put nothing in `_extra`, and a column of NULLs is not drawn for it.
+    assert!(
+        find(ui, "_extra").is_none(),
+        "no all-NULL _extra column: {:?}",
+        labels(ui)
+    );
     assert_eq!(cell(ui, 1, "meta").as_deref(), Some("{\"color\":\"red\"}"));
     assert_eq!(cell(ui, 1, "tags").as_deref(), Some("[\"a\",\"b\"]"));
 

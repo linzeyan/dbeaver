@@ -76,10 +76,24 @@ fn etcd_put_get_watch() {
     eprintln!("content labels: {:?}", labels(ui));
 
     // Watch the prefix.
-    click(ui, "Watch this key prefix");
+    // F1: Watch is an icon button in the Content toolbar row, not a button alone on a row of its
+    // own, and it is the one that says `Stop Watching` while the watch runs.
+    assert!(find(ui, "Stop Watching").is_none());
+    let (watch, refresh) = (get(ui, "Watch"), get(ui, "Reload rows"));
+    assert!(
+        (watch.absolute_position().y - refresh.absolute_position().y).abs() < 4.0,
+        "Watch shares the row of Refresh: {:?} vs {:?}",
+        watch.absolute_position(),
+        refresh.absolute_position()
+    );
+    click(ui, "Watch");
     pump_until_with(
         &|| format!("the watch pane; labels {:?}", labels(ui)),
-        || find(ui, "Stop watching").is_some(),
+        || find(ui, "Stop watching").is_some() && find(ui, "Stop Watching").is_some(),
+    );
+    assert!(
+        find(ui, "Watch").is_none(),
+        "while watching the button says so"
     );
     settle();
     // An event from outside the app ...
@@ -104,7 +118,8 @@ fn etcd_put_get_watch() {
                 .any(|l| l.contains("/v3test/c") && l.contains("from-the-app"))
         },
     );
-    click(ui, "Stop watching");
-    settle();
+    click(ui, "Stop Watching");
+    pump_until("the watch to stop", || find(ui, "Watch").is_some());
+    assert!(find(ui, "Stop watching").is_none(), "the pane is gone");
     etcdctl(&["del", "/v3test/", "--prefix"]);
 }

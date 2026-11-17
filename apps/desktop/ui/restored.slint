@@ -1,0 +1,45 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// What a tab restored from the last session shows until its connection is dialled. Nothing here
+// connects by itself: nobody has looked at the screen yet, and a production connection must not
+// be touched before somebody has (spec §13).
+export global RestoredUi {
+    in property <string> text;
+    in property <bool> is-error;
+    // False while the dial runs, and when the tab has nothing to dial (its connection is gone).
+    in property <bool> can-connect;
+    callback connect();
+}
+
+export component RestoredPane inherits Rectangle {
+    background: Theme.surface-canvas;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: Theme.space-l;
+        padding: Theme.space-l;
+
+        Text {
+            text: RestoredUi.text;
+            color: RestoredUi.is-error ? Theme.semantic-danger-text : Theme.text-secondary;
+            font-size: 13px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+
+        if RestoredUi.can-connect: HorizontalLayout {
+            alignment: center;
+
+            Button {
+                text: "Connect";
+                primary: true;
+                accessible-label: "Connect";
+                clicked => {
+                    RestoredUi.connect();
+                }
+            }
+        }
+    }
+}

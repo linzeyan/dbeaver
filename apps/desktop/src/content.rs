@@ -199,9 +199,16 @@ pub struct StatusInfo {
 pub fn counts_line(s: &StatusInfo) -> String {
     // `+` while the cursor has more: the number is what has been fetched, not a total.
     let plus = if s.exhausted || s.capped { "" } else { "+" };
-    let mut out = format!("{}{plus} rows", group_digits(s.rows));
+    let mut out = if plus.is_empty() {
+        crate::state::query::plural(s.rows as u64, "row", "rows")
+    } else {
+        format!("{}{plus} rows", group_digits(s.rows))
+    };
     if s.capped {
-        out.push_str(&format!(" · first {} rows", group_digits(MAX_ROWS)));
+        out.push_str(&format!(
+            " · first {}",
+            crate::state::query::plural(MAX_ROWS as u64, "row", "rows")
+        ));
     }
     if let Some(ms) = s.millis {
         out.push_str(&format!(" · {ms} ms"));
@@ -1040,6 +1047,13 @@ fn opened(shell: &Rc<Shell>, tab: TabId, number: u64, result: Open) {
                 }
                 st.running = None;
             }
+            let tail = tc
+                .st
+                .borrow()
+                .conn
+                .as_ref()
+                .and_then(|c| invented_tail(c.scheme()));
+            tc.model.set_invented_tail(tail);
             tc.model.reset(o.schema);
             crate::editing::after_reset(&tc);
             if let Some(ui) = shell.ui.upgrade() {
@@ -1100,7 +1114,9 @@ fn fetched(shell: &Rc<Shell>, tab: TabId, number: u64, page: Page) {
                 let keep = rows_to_keep(tc.model.rows(), batch.num_rows());
                 if keep > 0 {
                     let from = tc.model.rows();
-                    tc.model.append(batch.slice(0, keep));
+                    if tc.model.append(batch.slice(0, keep)) {
+                        project_columns(&tc);
+                    }
                     crate::editing::reapply(&tc, from);
                 }
                 if let Some((r, c)) = st.restore_sel
@@ -1301,6 +1317,17 @@ fn stop(shell: &Rc<Shell>) {
 
 // ---- projection into the window ---------------------------------------------------------------
 
+/// The column a driver adds to every page of documents for what its columns could not place. The
+/// driver adds it whether or not anything lands there (it cannot know from a prefix), so a page of
+/// uniform documents would show a column of NULLs: the grid leaves it out until a row has a value.
+fn invented_tail(scheme: &str) -> Option<&'static str> {
+    match scheme {
+        "mongodb" | "mongodb+srv" => Some("_extra"),
+        "elasticsearch" | "elasticsearchs" => Some("_source_extra"),
+        _ => None,
+    }
+}
+
 fn project_columns(tc: &TabContent) {
     let schema = tc.model.schema();
     let sort = tc.st.borrow().sort.clone();
@@ -1308,6 +1335,7 @@ fn project_columns(tc: &TabContent) {
         schema
             .fields()
             .iter()
+            .take(tc.model.visible_columns())
             .map(|f| GridColumn {
                 name: f.name().as_str().into(),
                 type_label: format::column_type_label(f).into(),
@@ -2192,6 +2220,21 @@ mod tests {
             counts_line(&s),
             "1,000,000 rows · first 1,000,000 rows · 87 ms"
         );
+    }
+
+    /// `1 rows` read as a typo in every footer that printed a single row.
+    #[test]
+    fn one_row_is_singular_wherever_a_count_meets_its_noun() {
+        let one = StatusInfo {
+            rows: 1,
+            exhausted: true,
+            millis: Some(4),
+            ..StatusInfo::default()
+        };
+        assert_eq!(counts_line(&one), "1 row · 4 ms");
+        assert_eq!(counts_line(&StatusInfo { rows: 0, ..one }), "0 rows · 4 ms");
+        assert_eq!(crate::state::query::plural(1, "row", "rows"), "1 row");
+        assert_eq!(crate::state::query::plural(2, "row", "rows"), "2 rows");
     }
 
     #[test]
