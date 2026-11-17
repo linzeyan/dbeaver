@@ -22,6 +22,9 @@ export global Theme {
     out property <color> text-primary: dark ? #F8FAFC : #0F172A;
     out property <color> text-secondary: dark ? #94A3B8 : #475569;
     out property <color> text-tertiary: dark ? #74839A : #64748B;
+    // Disabled controls: one neutral for every icon and caption, so a disabled green Commit and a
+    // disabled grey Rollback look alike in both themes. Contrast is deliberately below text-tertiary.
+    out property <color> text-disabled: dark ? #566377 : #94A3B8;
     out property <color> text-data-muted: dark ? #7C8AA0 : #51607A;
     out property <color> text-data-faint: dark ? #64758B : #6B7A93;
 

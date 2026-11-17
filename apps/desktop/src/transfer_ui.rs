@@ -1178,6 +1178,16 @@ pub(crate) fn push(shell: &Rc<Shell>) {
     project_sheet(shell, &g);
 }
 
+/// What the orange dot in the mapping means. The rows themselves are not parsed at this point
+/// (only the header is), so the sheet cannot preview them; the legend is all it can add.
+fn unmatched_legend(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => "1 file column is not mapped to a table column and is skipped.".into(),
+        n => format!("{n} file columns are not mapped to a table column and are skipped."),
+    }
+}
+
 fn project_sheet(shell: &Rc<Shell>, g: &TransferUi<'_>) {
     let slot = shell.transfer.sheet.borrow();
     let Some(sheet) = slot.as_ref() else {
@@ -1224,6 +1234,7 @@ fn project_sheet(shell: &Rc<Shell>, g: &TransferUi<'_>) {
                     .collect::<Vec<_>>(),
             );
             g.set_rows(ModelRc::from(t.rows.clone()));
+            g.set_legend(unmatched_legend(s.choice.iter().filter(|c| c.is_none()).count()).into());
             let obstacle = s.obstacle();
             g.set_failure(
                 s.failure

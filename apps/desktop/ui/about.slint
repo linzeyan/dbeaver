@@ -1,4 +1,4 @@
-import { AboutSlint, Button, StandardButton } from "std-widgets.slint";
+import { AboutSlint, Button, Palette, StandardButton } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 // The About dialog. Showing `AboutSlint` here is the condition of using Slint
@@ -8,6 +8,21 @@ import { Theme } from "theme.slint";
 export component AboutDialog inherits Dialog {
     in property <string> version;
     callback dismiss();
+
+    // `AboutSlint` draws its own caption in `Palette`'s foreground, and this window has a `Palette`
+    // of its own that follows the system, not the app's Appearance: left alone, a dark About on a
+    // light system gets a dark caption on a dark card. Same wiring as the Settings window.
+    private property <bool> dark: Theme.dark;
+    function sync-palette() {
+        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        Theme.system-dark = Palette.color-scheme == ColorScheme.dark;
+        self.sync-palette();
+    }
+    changed dark => {
+        self.sync-palette();
+    }
 
     title: "About DbClient";
     preferred-width: 360px;

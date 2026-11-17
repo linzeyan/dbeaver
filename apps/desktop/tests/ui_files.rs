@@ -96,6 +96,27 @@ fn export_import_and_create_from_file() {
     wait_notice(ui, "Imported 5 rows from items.csv into items2");
     assert_eq!(count(&db, "items2"), 5);
 
+    // A file column the table lacks is skipped: the sheet says what the orange dot means, with the
+    // count, so a silent drop of data is never a surprise.
+    let extra = out.join("extra.csv");
+    std::fs::write(&extra, "id,name,qty,bonus,note\n1,a,1,x,y\n").unwrap();
+    pick(&extra);
+    g.invoke_import();
+    pump_until_with(&|| format!("the mapping sheet; {:?}", labels(ui)), || {
+        find(ui, "Target for bonus").is_some()
+    });
+    assert!(
+        labels(ui)
+            .iter()
+            .any(|l| l == "2 file columns are not mapped to a table column and are skipped."),
+        "{:?}",
+        labels(ui)
+    );
+    click(ui, "Cancel");
+    pump_until_with(&|| format!("the sheet closed; {:?}", labels(ui)), || {
+        find(ui, "Target for bonus").is_none()
+    });
+
     // Create Table from File: a JSON Lines file with a new shape.
     let people = out.join("people.jsonl");
     std::fs::write(

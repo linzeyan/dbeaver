@@ -8,7 +8,8 @@ export global ToolbarFit {
 }
 
 // A Lucide icon (ui/icons/, tinted from `Theme`) with an optional caption, dbx's toolbar style.
-// A disabled one fades instead of vanishing so the toolbar does not jump around.
+// A disabled one greys out to `Theme.text-disabled` instead of vanishing so the toolbar does not jump
+// around; fading the tint (opacity) made a green Commit read greener in dark than in light.
 export component IconButton {
     in property <image> icon;
     in property <string> text;
@@ -38,7 +39,6 @@ export component IconButton {
     Rectangle {
         border-radius: 5px;
         background: !root.enabled ? transparent : (ta.pressed ? Theme.surface-overlay : (ta.has-hover || root.active ? Theme.surface-raised : transparent));
-        opacity: root.enabled ? 1 : 0.4;
 
         if root.compact && root.text != "": Tooltip {
             text: @markdown("\{root.tip}");
@@ -52,7 +52,7 @@ export component IconButton {
 
             Image {
                 source: root.icon;
-                colorize: root.tint;
+                colorize: root.enabled ? root.tint : Theme.text-disabled;
                 width: 14px;
                 height: 14px;
                 y: (parent.height - self.height) / 2;
@@ -60,7 +60,7 @@ export component IconButton {
 
             if root.captioned: Text {
                 text: root.text;
-                color: Theme.text-primary;
+                color: root.enabled ? Theme.text-primary : Theme.text-disabled;
                 font-size: 12px;
                 vertical-alignment: center;
             }

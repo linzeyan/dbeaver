@@ -3,38 +3,46 @@ import { Theme } from "theme.slint";
 
 // One setting: its control (the children), one sentence of what it costs in `text-secondary`,
 // and, when there is one, a caveat in `semantic-warning`.
-component SettingRow inherits VerticalLayout {
+component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> cost;
     in property <string> warning;
-    spacing: 3px;
+    spacing: Theme.space-m;
 
-    HorizontalLayout {
-        spacing: Theme.space-m;
+    // The text column wraps beside the control, not under it: a description that spanned the
+    // whole row ran beneath the checkbox at the right edge.
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 3px;
+
         Text {
             text: root.title;
             color: Theme.text-primary;
             font-size: 12px;
             font-weight: 600;
+            // The control's height, so the title centres on it.
+            min-height: 24px;
             vertical-alignment: center;
-            horizontal-stretch: 1;
         }
 
+        Text {
+            text: root.cost;
+            color: Theme.text-secondary;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+
+        if root.warning != "": Text {
+            text: root.warning;
+            color: Theme.semantic-warning;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+
+    VerticalLayout {
+        alignment: start;
         @children
-    }
-
-    Text {
-        text: root.cost;
-        color: Theme.text-secondary;
-        font-size: 11px;
-        wrap: word-wrap;
-    }
-
-    if root.warning != "": Text {
-        text: root.warning;
-        color: Theme.semantic-warning;
-        font-size: 11px;
-        wrap: word-wrap;
     }
 }
 

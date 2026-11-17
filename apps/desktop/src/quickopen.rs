@@ -142,7 +142,7 @@ fn row(item: &Item, needle: &str) -> QoRow {
 
 fn footer(count: usize) -> String {
     format!(
-        "{count} item{}   ↑↓ move · ↩ open · ⎋ close",
+        "{count} item{}   ↑↓ move · Enter open · Esc close",
         if count == 1 { "" } else { "s" }
     )
 }

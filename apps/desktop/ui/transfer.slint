@@ -31,6 +31,8 @@ export global TransferUi {
     in property <[string]> choices;
     in property <int> picked;
     in property <[ImportRow]> rows;
+    // What the orange dot means, with the count; empty when every column is matched.
+    in property <string> legend;
 
     callback export(int);
     callback import();
@@ -143,6 +145,29 @@ export component TransferSheet inherits Rectangle {
                 }
             }
 
+            if TransferUi.sheet == 2 && TransferUi.legend != "": HorizontalLayout {
+                spacing: Theme.space-s;
+                Rectangle {
+                    width: 10px;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: 3px;
+                        border-radius: 4px;
+                        background: Theme.semantic-warning;
+                        accessible-role: none;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: TransferUi.legend;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+            }
+
             if TransferUi.sheet == 4: VerticalLayout {
                 spacing: Theme.space-s;
                 FormRow {
@@ -205,6 +230,8 @@ export component CreateTableSheet inherits PreviewApplySheet {
     what-kind: "File";
     what-name: TransferUi.subtitle;
     sql: TransferUi.sql;
+    // Room for about ten lines: one column per line, and a file has more than four.
+    sql-height: 176px;
     consequence: "Creates the table; the next step maps the file's columns into it.";
     failure: TransferUi.failure;
     can-apply: TransferUi.can-apply;
