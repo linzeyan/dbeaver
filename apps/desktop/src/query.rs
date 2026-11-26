@@ -41,7 +41,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use crate::app::{AppWindow, ContentState, GridColumn, OutcomeRow, QueryUi, Shell};
 use crate::bridge::RunningTask;
 use crate::connect_ui::with_shell;
-use crate::content::{BATCH_ROWS, Generation, MAX_ROWS, rows_to_keep};
+use crate::content::{BATCH_ROWS, Generation};
 use crate::editor::EditorHandle;
 use crate::grid::format;
 use crate::grid::model::GridModel;
@@ -164,6 +164,14 @@ async fn run_jobs(conn: &Connection, jobs: &[String], stop: &AtomicBool, emit: &
 }
 
 // ---- state ------------------------------------------------------------------------------------
+
+/// The most rows of a result that are kept. A result is cut here and its outcome says so.
+pub const MAX_ROWS: usize = 1_000_000;
+
+/// How many of `incoming` rows fit under [`MAX_ROWS`] when `have` are already kept.
+pub fn rows_to_keep(have: usize, incoming: usize) -> usize {
+    incoming.min(MAX_ROWS.saturating_sub(have))
+}
 
 /// Rows of one result set that a script keeps for its Result tab. One page's worth: a script of
 /// many SELECTs would otherwise hold every statement's full result (up to `MAX_ROWS` each) at once.
@@ -620,8 +628,6 @@ fn show_kept(tr: &TabRun, st: &mut RunState, index: usize) -> bool {
     for batch in batches {
         tr.model.append(batch);
     }
-    // The run is over: nothing more will arrive for this result.
-    tr.model.set_exhausted(true);
     st.held = Some(index);
     project_columns(tr);
     true
@@ -723,9 +729,6 @@ fn apply(shell: &Rc<Shell>, key: Key, number: u64, event: Event) {
                     tr.model.reset(schema);
                     st.held = Some(index);
                     project_columns(&tr);
-                }
-                if st.held == Some(index) {
-                    tr.model.set_exhausted(true);
                 }
                 if let Some(o) = st.outcomes.get_mut(index) {
                     o.ending = ending.clone();
@@ -1362,6 +1365,7 @@ fn push_query(shell: &Rc<Shell>) {
             c.set_widths(tr.model.widths());
             c.set_offsets(tr.model.offsets());
             c.set_sort_enabled(false);
+            c.set_row_base(0);
             c.set_sel_row(-1);
             c.set_sel_col(-1);
         }
@@ -1451,6 +1455,14 @@ pub(crate) fn line_numbers(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_row_ceiling_cuts_the_last_batch() {
+        assert_eq!(super::rows_to_keep(0, 8192), 8192);
+        assert_eq!(super::rows_to_keep(super::MAX_ROWS - 100, 8192), 100);
+        assert_eq!(super::rows_to_keep(super::MAX_ROWS, 8192), 0);
+        assert_eq!(super::rows_to_keep(super::MAX_ROWS + 5, 1), 0);
+    }
+
     #[test]
     fn the_gutter_has_one_number_per_line_and_one_more_after_a_trailing_newline() {
         assert_eq!(line_numbers(""), "1");

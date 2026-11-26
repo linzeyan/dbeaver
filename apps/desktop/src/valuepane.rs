@@ -466,11 +466,9 @@ fn run_find(shell: &Rc<Shell>, text: &str, scope_index: i32, backward: bool) {
             let g = ui.global::<ContentState>();
             g.set_sel_row(h.row as i32);
             g.set_sel_col(h.col as i32);
-            let serial = shell.viewing.reveal_serial.get() + 1;
-            shell.viewing.reveal_serial.set(serial);
-            v.set_reveal_row(h.row as i32);
-            v.set_reveal_serial(serial);
-            v.set_find_result(find::result_text(h, &column).into());
+            reveal_row(shell, h.row);
+            let before = usize::try_from(g.get_row_base()).unwrap_or(0);
+            v.set_find_result(find::result_text(h, before, &column).into());
             v.set_find_failed(false);
         }
         None => {
@@ -479,6 +477,17 @@ fn run_find(shell: &Rc<Shell>, text: &str, scope_index: i32, backward: bool) {
         }
     }
     push(shell);
+}
+
+/// Brings a row of the grid into view: a find hit, the first row of a page that has just arrived.
+pub(crate) fn reveal_row(shell: &Rc<Shell>, row: usize) {
+    let Some(ui) = shell.ui.upgrade() else { return };
+    // The grid acts on a change of the serial, so that asking for the same row twice works.
+    let serial = shell.viewing.reveal_serial.get() + 1;
+    shell.viewing.reveal_serial.set(serial);
+    let v = ui.global::<ViewUi>();
+    v.set_reveal_row(row as i32);
+    v.set_reveal_serial(serial);
 }
 
 pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {

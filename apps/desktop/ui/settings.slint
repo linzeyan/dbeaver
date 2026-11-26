@@ -93,6 +93,8 @@ export component SettingsWindow inherits Window {
     in property <int> appearance-choice;
     in property <int> keep-alive-seconds;
     in property <bool> confirm-deletions;
+    // The position in 50 / 100 / 500 / 1000.
+    in property <int> page-size-index;
     in property <int> font-size;
     // 0 → 4 spaces, 1 → 8.
     in property <int> tab-width-index;
@@ -280,6 +282,20 @@ export component SettingsWindow inherits Window {
                         accessible-label: "Confirm deletions";
                         toggled => {
                             root.set-bool("confirm_deletions", self.checked);
+                        }
+                    }
+                }
+
+                SettingRow {
+                    title: "Rows per page";
+                    cost: "A table opens with this many rows and reads the next ones when you turn the page, so nothing stays open on the server in between; a tab's own choice in its footer wins.";
+                    ComboBox {
+                        model: ["50", "100", "500", "1000"];
+                        current-index: root.page-size-index;
+                        width: 120px;
+                        accessible-label: "Rows per page";
+                        selected => {
+                            root.set-int("content_page_size", self.current-index);
                         }
                     }
                 }

@@ -1,6 +1,7 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ContentState } from "content-state.slint";
+import { IconButton } from "iconbutton.slint";
 import { ResultGrid } from "grid.slint";
 import { FilterBar } from "filterbar.slint";
 import { LivePane, LiveUi } from "live.slint";
@@ -55,20 +56,181 @@ export component GridArea {
     }
 }
 
-// Under the grid: the counts, and the SQL that produced the page (one line, cut in the middle).
-// There is no page size or pager: the grid pages by scrolling.
-component GridFooter inherits Rectangle {
+// The pager's page-size control: how many rows a page holds, and the way to the menu that
+// changes it. The caption is the control's value, not a label of its own.
+component SizeTrigger {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> open;
+    callback clicked();
+
+    height: 22px;
+    preferred-width: row.preferred-width;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        border-radius: 4px;
+        background: !root.enabled ? transparent : (ta.pressed || root.open ? Theme.surface-overlay : (ta.has-hover ? Theme.surface-raised : transparent));
+
+        row := HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 3px;
+            spacing: 2px;
+
+            Text {
+                text: root.text;
+                color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+                font-size: 11px;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            Image {
+                source: @image-url("icons/chevron-down.svg");
+                colorize: root.enabled ? Theme.text-tertiary : Theme.text-disabled;
+                width: 12px;
+                height: 12px;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.clicked();
+        }
+        accessible-role: button;
+        accessible-label: "Rows per page";
+        accessible-value: root.text;
+        accessible-enabled: root.enabled;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// The pager's page number. Return goes to the page typed. What was typed and not acted on does
+// not stay: Rust puts the page on screen back after Return, and leaving the field does it here.
+component PageField {
+    in-out property <string> text;
+    in property <string> current;
+    in property <bool> enabled: true;
+    callback accepted(string);
+
+    private property <bool> focused: input.has-focus;
+    changed focused => {
+        if !root.focused && root.enabled {
+            root.text = root.current;
+        }
+    }
+
+    width: 44px;
+    height: 22px;
+
+    Rectangle {
+        background: Theme.surface-canvas;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.accent-selection : Theme.border-control;
+
+        input := TextInput {
+            x: 4px;
+            width: parent.width - 8px;
+            text <=> root.text;
+            enabled: root.enabled;
+            font-size: 11px;
+            color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+            single-line: true;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-label: "Page";
+            accepted => {
+                root.accepted(self.text);
+            }
+        }
+    }
+}
+
+// One line of the page-size menu.
+component SizeItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    in property <bool> enabled: true;
+    callback chosen();
+
     height: 26px;
+    background: ta.has-hover && root.enabled ? Theme.surface-overlay : transparent;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding-left: Theme.space-s;
+        padding-right: Theme.space-s;
+        spacing: Theme.space-s;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: root.enabled ? Theme.text-primary : Theme.text-disabled;
+            font-size: 12px;
+            font-weight: root.current ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        if root.current: Image {
+            source: @image-url("icons/check.svg");
+            colorize: Theme.accent-selection;
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.chosen();
+        }
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-enabled: root.enabled;
+        accessible-checkable: true;
+        accessible-checked: root.current;
+        accessible-action-default => {
+            if root.enabled {
+                root.chosen();
+            }
+        }
+    }
+}
+
+// Under the grid: the counts, the SQL that produced the page (one line, cut in the middle), and
+// at the right the pager, in dbx's order: rows per page, First, Previous, the page, Next. There
+// is no Last and no total: both would need the table counted.
+component GridFooter inherits Rectangle {
+    // Nothing of the pager answers while a page is on its way; Stop (status bar) ends the wait.
+    private property <bool> idle: !ContentState.busy;
+
     background: Theme.surface-canvas;
 
     Rectangle {
+        y: 0px;
         height: 1px;
         background: Theme.border-hairline;
     }
 
     HorizontalLayout {
         padding-left: Theme.space-m;
-        padding-right: Theme.space-m;
+        padding-right: Theme.space-s;
+        padding-top: 3px;
+        padding-bottom: 3px;
         spacing: Theme.space-m;
 
         Text {
@@ -89,6 +251,62 @@ component GridFooter inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
             accessible-role: text;
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 2px;
+
+            SizeTrigger {
+                text: "\{ContentState.page-size} rows";
+                enabled: root.idle;
+                open: ContentState.size-menu-open;
+                clicked => {
+                    ContentState.size-menu-open = !ContentState.size-menu-open;
+                }
+            }
+
+            IconButton {
+                height: 22px;
+                icon: @image-url("icons/chevrons-left.svg");
+                text: "First page";
+                compact: true;
+                enabled: root.idle && ContentState.page > 1;
+                clicked => {
+                    ContentState.page-first();
+                }
+            }
+
+            IconButton {
+                height: 22px;
+                icon: @image-url("icons/chevron-left.svg");
+                text: "Previous page";
+                compact: true;
+                enabled: root.idle && ContentState.page > 1;
+                clicked => {
+                    ContentState.page-previous();
+                }
+            }
+
+            PageField {
+                text <=> ContentState.page-text;
+                current: ContentState.page;
+                enabled: root.idle;
+                accepted(text) => {
+                    ContentState.page-jump(text);
+                }
+            }
+
+            IconButton {
+                height: 22px;
+                icon: @image-url("icons/chevron-right.svg");
+                text: "Next page";
+                compact: true;
+                enabled: root.idle && ContentState.has-next;
+                clicked => {
+                    ContentState.page-next();
+                }
+            }
         }
     }
 }
@@ -154,13 +372,79 @@ export component ContentPane {
             }
         }
 
-        if ContentState.has-result && ContentState.footer-counts != "": GridFooter { }
+        // Always in the layout, so that the page-size menu has something to sit on.
+        footer := Rectangle {
+            height: ContentState.footer-visible ? 28px : 0px;
+
+            if ContentState.footer-visible: GridFooter {
+                width: parent.width;
+                height: parent.height;
+            }
+        }
 
         if EditUi.has-staged: EditBar { }
 
         // etcd's Watch: events as they happen, below the grid, until Stop.
         if LiveUi.open: LivePane {
             height: 240px;
+        }
+    }
+
+    // The page-size menu: an overlay inside the pane (not a PopupWindow, so that it is part of the
+    // window's tree, as the Query pickers are). The backdrop closes it on a click anywhere else.
+    if ContentState.size-menu-open && ContentState.footer-visible: TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => {
+            ContentState.size-menu-open = false;
+        }
+    }
+
+    if ContentState.size-menu-open && ContentState.footer-visible: Rectangle {
+        x: max(Theme.space-s, root.width - self.width - Theme.space-s);
+        y: footer.y - self.height - 2px;
+        width: 200px;
+        height: (ContentState.page-sizes.length + 1) * 26px + 17px;
+        background: Theme.surface-canvas;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.border-control;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000033;
+        drop-shadow-offset-y: 4px;
+
+        // Swallows clicks on the menu's own padding so they do not reach the backdrop.
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 4px;
+
+            // For this tab, from now on.
+            for size in ContentState.page-sizes: SizeItem {
+                text: "\{size} rows";
+                current: size == ContentState.page-size;
+                chosen => {
+                    ContentState.page-size-chosen(size);
+                }
+            }
+
+            Rectangle {
+                height: 9px;
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-hairline;
+                }
+            }
+
+            // For every table opened after this one (the Settings window's "Rows per page").
+            SizeItem {
+                text: ContentState.page-size == ContentState.default-page-size ? "\{ContentState.page-size} rows is the default" : "Make \{ContentState.page-size} rows the default";
+                enabled: ContentState.page-size != ContentState.default-page-size;
+                chosen => {
+                    ContentState.page-size-default();
+                }
+            }
         }
     }
 }

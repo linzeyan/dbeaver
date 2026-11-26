@@ -5,7 +5,7 @@ use ui_common::*;
 
 /// A browse whose cursor is not at its end holds ACCESS SHARE on the table, and ALTER COLUMN needs
 /// ACCESS EXCLUSIVE: the Structure sheet's Alter used to wait for ever behind the grid's own cursor.
-/// 20000 rows are more than one batch (`BATCH_ROWS`), so the cursor is still open when Alter runs.
+/// 20000 rows are far more than a page, so most of the table is unread when Alter runs.
 #[test]
 #[ignore = "needs PostgreSQL: make db-up (or PG_CONTAINER / PG_PORT)"]
 fn alter_column_while_content_cursor_is_open() {
@@ -29,7 +29,7 @@ fn alter_column_while_content_cursor_is_open() {
     pump_until("v6_big", || find(ui, "v6_big").is_some());
     click(ui, "v6_big");
     click(ui, "Content");
-    pump_until("the first batch", || status(ui).contains(" rows ·"));
+    pump_until("the first page", || find(ui, "id row 1").is_some());
     click(ui, "Structure");
     pump_until("the columns", || find(ui, "a").is_some());
 
@@ -45,8 +45,5 @@ fn alter_column_while_content_cursor_is_open() {
         ),
         "text"
     );
-    // No DROP: the re-read in the Content tab leaves a cursor holding ACCESS SHARE on the table while
-    // the Structure tab is showing (measured: pg_locks on public.v6_big stayed non-zero while the app
-    // was pumped), and `psql` blocks the thread that pumps the app, so a DROP here waits for ever.
-    // Each run starts with DROP ... IF EXISTS on a throwaway server.
+    psql("DROP TABLE public.v6_big");
 }

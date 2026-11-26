@@ -120,10 +120,14 @@ impl Search {
         let fields = session.mapping(&index).await?;
 
         let user_size = body.remove("size").and_then(|v| v.as_u64());
-        let user_from = body.remove("from").and_then(|v| v.as_u64()).unwrap_or(0);
+        // `from: 0` written out is not the same as no `from`: it says the statement is one
+        // window of a search paged by `from`, and a point in time sorts by `_shard_doc`, which
+        // is not the order the windows after it are cut from.
+        let named_from = body.remove("from").and_then(|v| v.as_u64());
+        let user_from = named_from.unwrap_or(0);
 
         let mut pit = None;
-        if session.pit && user_from == 0 {
+        if session.pit && named_from.is_none() {
             let target = if index.is_empty() { "*" } else { &index };
             // A PIT that cannot be opened is a reason to use the window, not to fail: the
             // version check is a guess, and a cluster that refuses is saying so.

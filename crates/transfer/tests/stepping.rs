@@ -279,6 +279,7 @@ impl Driver for Deaf {
             // A transfer writes its own INSERTs; the grid's editing path is not
             // one of its ends.
             writes_rows: false,
+            browse_skips_rows: false,
         }
     }
     async fn server_info(&self) -> DbResult<ServerInfo> {

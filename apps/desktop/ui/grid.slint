@@ -11,8 +11,6 @@ export global GridMetrics {
     // The row-number column at the left: numbers the rows, is not data (no selection, never
     // exported or copied).
     out property <length> gutter-width: 48px;
-    // Rows within this many viewport heights of the end ask for the next page.
-    out property <float> prefetch-screens: 2;
 }
 
 component HeaderCell {
@@ -129,7 +127,7 @@ component GridRow {
             x: 0px;
             width: parent.width - Theme.space-s;
             height: parent.height;
-            text: root.row-index + 1;
+            text: ContentState.row-base + root.row-index + 1;
             color: Theme.text-data-faint;
             font-size: 11px;
             horizontal-alignment: right;
@@ -201,7 +199,7 @@ component GridRow {
             // A cell is read as "<column> row N" with its displayed text as the value; the default
             // action selects it (the grid's keys, Return to edit, then act on the selection).
             accessible-role: button;
-            accessible-label: ContentState.columns[c].name + " row " + (root.row-index + 1);
+            accessible-label: ContentState.columns[c].name + " row " + (ContentState.row-base + root.row-index + 1);
             accessible-value: parent.is-null ? "NULL" : text;
             // The staged mark the background colour carries (amber / red / green), said in words.
             accessible-description: root.data.state == 2 ? "deleted" : (root.data.state == 3 ? "new row" : (cell.edited ? "edited" : ""));
@@ -370,10 +368,7 @@ export component ResultGrid {
         return max(1, round(body.visible-height / GridMetrics.row-height) - 1);
     }
 
-    // Rust drives the viewport for `--bench-scroll` (`ContentState.scroll-y`).
-    // The viewport, reported to Rust whenever any of its three numbers moves. Rust decides
-    // whether the next page is wanted; the ListView's height changes as pages arrive, so an
-    // append that leaves the end close brings the next page by this same route.
+    // The viewport, written where Rust reads it whenever any of its three numbers moves.
     private property <length> vp-y: body.content-y;
     private property <length> vp-visible: body.visible-height;
     private property <length> vp-content: body.content-height;
@@ -381,7 +376,6 @@ export component ResultGrid {
         ContentState.viewport-y = body.content-y;
         ContentState.content-height = body.content-height;
         ContentState.visible-height = body.visible-height;
-        ContentState.viewport-changed(body.content-y, body.visible-height, body.content-height);
     }
     changed vp-y => {
         root.report();
@@ -392,7 +386,8 @@ export component ResultGrid {
     changed vp-content => {
         root.report();
     }
-    // Rust drives the viewport for `--bench-scroll` (`ContentState.scroll-y`).
+    // Rust drives the viewport (`ContentState.scroll-y`): back to the row the user was at after
+    // a re-read, and one screen at a time for `--bench-scroll`.
     private property <length> wanted-y: ContentState.scroll-y;
     changed wanted-y => {
         body.content-y = ContentState.scroll-y;
@@ -407,7 +402,8 @@ export component ResultGrid {
             fs.focus();
         }
     }
-    // Rust brings a row into view (find): the serial changes on every request.
+    // Rust brings a row into view (find, the top of a new page): the serial changes on every
+    // request.
     private property <int> reveal-serial: ViewUi.reveal-serial;
     changed reveal-serial => {
         root.scroll-to-row(ViewUi.reveal-row);

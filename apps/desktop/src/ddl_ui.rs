@@ -680,7 +680,17 @@ fn rewrite(shell: &Rc<Shell>) {
         },
         move |_ui, result: Result<String, String>| {
             with_shell(|shell| {
-                if let Some(plan) = shell.ddl.plan.borrow_mut().as_mut() {
+                {
+                    let mut slot = shell.ddl.plan.borrow_mut();
+                    let Some(plan) = slot.as_mut() else { return };
+                    // A newer rewrite is on its way and answers for the input as it is now.
+                    // Starting another from here would make that one stale in turn: the two take
+                    // turns through the lane and the sheet says "Working…" for ever (sampled in
+                    // ui_ddl_pg: this closure and `bridge::spawn` under it, with the catalog
+                    // query of the index statement repeating on the server).
+                    if !plan.ticket_is_current(ticket) {
+                        return;
+                    }
                     plan.finish_rewrite(ticket, asked, result);
                 }
                 shell.render();
@@ -800,45 +810,23 @@ fn apply(shell: &Rc<Shell>) {
     };
     shell.render();
     let in_transaction = !input.needs_no_transaction();
-    // The relation this tab is reading is about to change under its open cursor: close the cursor
-    // first, or the statement waits for the cursor's transaction (and its lock) for ever. A
-    // Structure-tab sheet counts too: ALTER COLUMN needs ACCESS EXCLUSIVE, which the browse's
-    // ACCESS SHARE blocks whenever the cursor was not yet read to its end.
-    let target = match &input {
-        Input::Relation { schema, name, .. } => Some((schema.clone(), name.clone())),
-        other => structure_change(other).map(|(s, r, _)| (s, r)),
-    };
-    let slot = target.and_then(|(s, r)| crate::content::slot_showing(shell, tab, &s, &r));
-    let released = slot.is_some();
+    // The Content tab holds nothing open on the relation (it reads a page and closes), so the
+    // statement has nothing of this app's to wait behind.
     bridge::spawn(
         &ui.as_weak(),
         async move {
-            if let Some(slot) = &slot {
-                crate::content::release_cursor(&conn, slot).await;
-            }
             dbengine::ops::ddl::apply(&conn, &sql, in_transaction)
                 .await
                 .map_err(|e| e.to_string())
         },
         move |_ui, result: Result<(), String>| {
-            with_shell(|shell| applied(shell, tab, input, result, released))
+            with_shell(|shell| applied(shell, tab, input, result))
         },
     );
 }
 
-fn applied(
-    shell: &Rc<Shell>,
-    tab: TabId,
-    input: Input,
-    result: Result<(), String>,
-    released: bool,
-) {
+fn applied(shell: &Rc<Shell>, tab: TabId, input: Input, result: Result<(), String>) {
     if let Err(message) = result {
-        if released {
-            // The browse's cursor was closed for the statement, which did not change anything:
-            // read the relation again so paging keeps working.
-            crate::content::rebrowse(shell, tab);
-        }
         if let Some(plan) = shell.ddl.plan.borrow_mut().as_mut() {
             plan.applying = false;
             plan.failure = Some(message);
@@ -915,9 +903,10 @@ fn applied(
         }
     }
     if let Some((schema, relation, columns_changed)) = structure_change(&input) {
-        if released && !columns_changed {
-            // The cursor was closed for the statement; a column change reads the rows again
-            // anyway (identity_read), the others need it here so paging keeps working.
+        if crate::content::shows(shell, tab, &schema, &relation) && !columns_changed {
+            // A column change reads the rows again anyway (identity_read). An index or a
+            // constraint can change which columns name a row, and with them the order the
+            // pages are cut in: the page on screen is read again under the new one.
             crate::content::rebrowse(shell, tab);
         }
         structure_applied(shell, tab, &schema, &relation, columns_changed);

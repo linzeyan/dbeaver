@@ -1,22 +1,25 @@
-//! The Content tab: shows one relation's rows in the result grid.
+//! The Content tab: shows one relation's rows in the result grid, a page at a time.
 //!
-//! Selecting a relation (navigator) while Content is the active view opens a server-side
-//! cursor over the driver's own browse statement and fetches it a page at a time as the
-//! grid scrolls. The rules that need no window — the sort cycle, the ORDER BY text, which
-//! answers are stale, when to ask for the next page, the status line, the filter rows turned
-//! into rules — are plain functions at the top and are unit tested. The controller below
-//! them starts the work on the tokio runtime and applies its answers on the UI thread.
+//! Selecting a relation (navigator) while Content is the active view reads one page of the
+//! driver's own browse statement: one statement, read to its end, its cursor closed before the
+//! rows are drawn (`dbengine::ops::browse::read_page`). More rows are another statement, asked
+//! for with the pager in the grid's footer. Nothing is held open between pages, so a table on
+//! screen keeps no transaction and no lock on the server. The rules that need no window — the
+//! sort cycle, the ORDER BY text, which answers are stale, where a page starts, the status line,
+//! the filter rows turned into rules — are plain functions at the top and are unit tested. The
+//! controller below them starts the work on the tokio runtime and applies its answers on the UI
+//! thread.
 //!
-//! How the pieces are held, because the brief's wording invites a different reading:
+//! How the pieces are held:
 //! * One `TabContent` per tab: a tab keeps its rows when another tab is shown.
-//! * The cursor sits in a `tokio::sync::Mutex<Option<Box<dyn Cursor>>>` owned by that
-//!   `TabContent`. Opening, closing and every fetch take `conn.lane()` **for their own
-//!   duration only**. Holding the lane between fetches would keep the connection away from
-//!   every other statement for as long as a table stays open.
-//! * Stop calls the `CursorCancel` taken out when the cursor opened. It does not take the lane.
+//! * A load takes `conn.lane()` for its own duration: the catalog reads, the page's statement
+//!   and the close of its cursor. Nothing holds the lane between loads.
+//! * Stop calls the `CursorCancel` the load hands out once its cursor exists. It does not take
+//!   the lane. Before the cursor exists there is nothing to tell the server; the load cancels
+//!   itself when it gets that far.
 //! * A `Generation` is bumped by anything that makes older answers wrong (new selection, sort,
-//!   filter, Stop-while-opening, tab closed). A task checks it after it gets the lane and
-//!   before it touches the cursor, and the UI side checks it again before applying.
+//!   filter, another page, Stop, tab closed). A task checks it after it gets the lane, and the UI
+//!   side checks it again before applying.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -25,9 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
-use dbconn::{Cursor, CursorCancel, DbResult};
+use dbconn::CursorCancel;
 use dbedit::{FilterColumn, FilterOp, FilterRule, RowFilter};
 use dbengine::Connection;
 use dbengine::ops::browse::{self, BrowseRequest};
@@ -42,13 +43,10 @@ use crate::grid::model::GridModel;
 use crate::state::history_nav::{NamedRule, NavHistory, ViewState};
 use crate::state::navigator::SelectedObject;
 use crate::state::{TabId, ViewTab};
+use crate::store::settings::PAGE_SIZES;
 
 /// Rows a fetch asks the cursor for. The Swift app's `batchRows` (AppModel.swift:843).
 pub const BATCH_ROWS: usize = 8192;
-/// The most rows kept. A result is cut here and the status bar says so.
-pub const MAX_ROWS: usize = 1_000_000;
-/// A page is requested when the end is within this many screens of the viewport.
-pub const PREFETCH_SCREENS: f32 = 2.0;
 /// Shown in place of the sort arrow when the connection has no SQL dialect to write ORDER BY in.
 pub const SORT_DISABLED_TIP: &str = "This connection sorts in its own query language";
 
@@ -123,7 +121,7 @@ pub fn sort_code(sort: Option<&Sort>, name: &str) -> i32 {
     }
 }
 
-// ---- generations and paging -------------------------------------------------------------------
+// ---- generations and pages --------------------------------------------------------------------
 
 /// Counts how many times the result has been replaced. A task carries the number it started
 /// under; if the counter has moved, its answer belongs to a result nobody is looking at.
@@ -143,31 +141,22 @@ impl Generation {
     }
 }
 
-/// How many of `incoming` rows fit under [`MAX_ROWS`] when `have` are already kept.
-pub fn rows_to_keep(have: usize, incoming: usize) -> usize {
-    incoming.min(MAX_ROWS.saturating_sub(have))
+/// How many rows come before the first row of `page` (counted from 1). `None` for a page no
+/// statement can ask for: zero, or so far in that the offset does not fit.
+pub fn page_offset(page: u64, page_size: u32) -> Option<u64> {
+    page.checked_sub(1)?.checked_mul(u64::from(page_size))
 }
 
-/// Whether the viewport is within [`PREFETCH_SCREENS`] screens of the last row.
-/// `content_y` is the ListView's (negative or zero when scrolled down).
-pub fn near_end(content_y: f32, visible: f32, content: f32) -> bool {
-    visible > 0.0 && content + content_y - visible < PREFETCH_SCREENS * visible
+/// The page number typed into the pager's field, when it is one.
+pub fn typed_page(text: &str, page_size: u32) -> Option<u64> {
+    let page = text.trim().parse::<u64>().ok()?;
+    page_offset(page, page_size).map(|_| page)
 }
 
-/// What the pager knows when it decides whether to fetch.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PageState {
-    pub exhausted: bool,
-    pub capped: bool,
-    pub stopped: bool,
-    pub failed: bool,
-    /// An open or a fetch is running: never two at once.
-    pub busy: bool,
-    pub near_end: bool,
-}
-
-pub fn wants_next_page(s: PageState) -> bool {
-    s.near_end && !s.busy && !s.exhausted && !s.capped && !s.stopped && !s.failed
+/// The page that holds the first row now on screen once a page holds `new_size` rows, so that
+/// changing the size does not move the user to another part of the table.
+pub fn page_after_resize(page: u64, old_size: u32, new_size: u32) -> u64 {
+    page_offset(page, old_size).unwrap_or(0) / u64::from(new_size.max(1)) + 1
 }
 
 // ---- status line ------------------------------------------------------------------------------
@@ -187,37 +176,32 @@ pub fn group_digits(n: usize) -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct StatusInfo {
+    /// Rows on the page.
     pub rows: usize,
-    pub exhausted: bool,
-    pub capped: bool,
+    /// Rows of the table before the first one on the page.
+    pub offset: u64,
+    /// Whether a page follows this one.
+    pub more: bool,
     pub millis: Option<u128>,
-    pub loading_more: bool,
-    pub stopped: bool,
 }
 
-/// The grid footer's first part: `12,345 rows · 87 ms` and the trailing notes.
+/// The grid footer's first part. A first page that is the whole table says how many rows that
+/// is (`37 rows · 12 ms`). Any other page says which rows it is (`Rows 51–100 · 12 ms`): a
+/// count there would read as the size of the table, which nothing has counted.
 pub fn counts_line(s: &StatusInfo) -> String {
-    // `+` while the cursor has more: the number is what has been fetched, not a total.
-    let plus = if s.exhausted || s.capped { "" } else { "+" };
-    let mut out = if plus.is_empty() {
+    let whole_table = s.offset == 0 && !s.more;
+    let mut out = if whole_table || s.rows == 0 {
         crate::state::query::plural(s.rows as u64, "row", "rows")
     } else {
-        format!("{}{plus} rows", group_digits(s.rows))
+        let first = s.offset as usize + 1;
+        format!(
+            "Rows {}–{}",
+            group_digits(first),
+            group_digits(first + s.rows - 1)
+        )
     };
-    if s.capped {
-        out.push_str(&format!(
-            " · first {}",
-            crate::state::query::plural(MAX_ROWS as u64, "row", "rows")
-        ));
-    }
     if let Some(ms) = s.millis {
         out.push_str(&format!(" · {ms} ms"));
-    }
-    if s.loading_more {
-        out.push_str(" · loading more…");
-    }
-    if s.stopped {
-        out.push_str(" · stopped");
     }
     out
 }
@@ -357,7 +341,8 @@ fn rules_of_named(rules: &[NamedRule]) -> Vec<FilterRule> {
 
 // ---- controller -------------------------------------------------------------------------------
 
-type Slot = Arc<tokio::sync::Mutex<Option<Box<dyn Cursor>>>>;
+/// Where a load puts its cursor's canceller once there is one, for Stop to find.
+type CancelCell = Arc<std::sync::Mutex<Option<Arc<dyn CursorCancel>>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
@@ -368,8 +353,7 @@ struct Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
-    Opening,
-    Fetching,
+    Loading,
 }
 
 /// How the rows are narrowed. Rows and the Custom field are mutually exclusive: while any row
@@ -396,18 +380,30 @@ struct State {
     filter: FilterState,
     columns: Option<Vec<FilterColumn>>,
     phase: Phase,
-    canceller: Option<Arc<dyn CursorCancel>>,
     running: Option<RunningTask>,
-    exhausted: bool,
-    capped: bool,
+    /// The page on screen, from 1. A page being read is not it until its rows arrive.
+    page: u64,
+    /// Rows of the table before the first one on screen. Kept beside `page` because the tab's
+    /// page size is already the next page's from the moment another size is chosen, while the
+    /// rows on screen are still the ones read at the old size.
+    offset: u64,
+    /// The order and filter the page on screen was asked with (`ask_key`), and those of the load
+    /// now running. Refresh compares the first with the bar as it stands: the same reads this
+    /// page again, anything else is another set of rows and starts at its first page.
+    asked: Option<String>,
+    asking: Option<String>,
+    /// Whether a page follows the one on screen.
+    more: bool,
+    /// A page of the target has been read and is what the grid holds.
+    arrived: bool,
     stopped: bool,
     error: Option<String>,
     started: Option<Instant>,
     millis: Option<u128>,
     where_text: String,
-    /// The statement this result was opened with.
+    /// The statement that read the page on screen.
     statement: String,
-    /// The cell Back selects again, once its row has been fetched.
+    /// The cell Back selects again, when the page that arrives has its row.
     restore_sel: Option<(usize, usize)>,
 }
 
@@ -421,10 +417,13 @@ impl State {
             filter: FilterState::default(),
             columns: None,
             phase: Phase::Idle,
-            canceller: None,
             running: None,
-            exhausted: false,
-            capped: false,
+            page: 1,
+            offset: 0,
+            asked: None,
+            asking: None,
+            more: false,
+            arrived: false,
             stopped: false,
             error: None,
             started: None,
@@ -441,7 +440,9 @@ pub struct TabContent {
     column_rows: Rc<VecModel<GridColumn>>,
     filter_rows: Rc<VecModel<FilterRowData>>,
     generation: Generation,
-    slot: Slot,
+    /// Rows a page holds in this tab. It starts as the default of the settings and is the tab's
+    /// own from then on: picking a size here changes no other tab.
+    page_size: Cell<u32>,
     st: RefCell<State>,
     /// Staged row edits and what they need (Phase 12; `editing.rs`).
     pub(crate) edit: RefCell<crate::editing::EditState>,
@@ -463,13 +464,13 @@ struct PendingNav {
 }
 
 impl TabContent {
-    fn new() -> Self {
+    fn new(page_size: u32) -> Self {
         TabContent {
             model: Rc::new(GridModel::new()),
             column_rows: Rc::new(VecModel::default()),
             filter_rows: Rc::new(VecModel::default()),
             generation: Generation::default(),
-            slot: Arc::new(tokio::sync::Mutex::new(None)),
+            page_size: Cell::new(page_size),
             st: RefCell::new(State::blank()),
             edit: RefCell::new(crate::editing::EditState::default()),
             nav: RefCell::new(NavHistory::default()),
@@ -532,13 +533,20 @@ impl TabContent {
             .map(|t| (t.schema.clone(), t.relation.clone()))
     }
 
-    /// The rows now held. The bench reads this to know the paging worked.
+    /// The rows of the page now held.
     pub fn rows(&self) -> usize {
         self.model.rows()
     }
 
-    pub fn exhausted(&self) -> bool {
-        self.st.borrow().exhausted
+    /// The page on screen (from 1) and whether one follows it.
+    pub fn page(&self) -> (u64, bool) {
+        let st = self.st.borrow();
+        (st.page, st.more)
+    }
+
+    /// Whether a page is being read.
+    pub fn loading(&self) -> bool {
+        self.st.borrow().phase != Phase::Idle
     }
 
     pub fn statement(&self) -> String {
@@ -562,11 +570,11 @@ impl Controller {
         self.tabs.borrow().get(&id).cloned()
     }
 
-    fn get_or_create(&self, id: TabId) -> Rc<TabContent> {
+    fn get_or_create(&self, id: TabId, page_size: u32) -> Rc<TabContent> {
         self.tabs
             .borrow_mut()
             .entry(id)
-            .or_insert_with(|| Rc::new(TabContent::new()))
+            .or_insert_with(|| Rc::new(TabContent::new(page_size)))
             .clone()
     }
 }
@@ -576,39 +584,6 @@ fn spawn_cancel(cancel: Arc<dyn CursorCancel>) {
         // A cancel that finds nothing running still succeeds; one that fails has nobody to tell.
         let _ = cancel.cancel().await;
     });
-}
-
-/// Closes whatever cursor the slot holds, under the lane so no fetch is mid-way through it.
-fn spawn_close(conn: Arc<Connection>, slot: Slot) {
-    dbengine::runtime().spawn(async move {
-        let _lane = conn.lane().await;
-        if let Some(mut old) = slot.lock().await.take() {
-            let _ = old.close().await;
-        }
-    });
-}
-
-/// The cursor slot of this tab's Content browse when it is showing `schema`.`name` (`None`
-/// when it is browsing something else, or nothing).
-pub(crate) fn slot_showing(
-    shell: &Rc<Shell>,
-    tab: TabId,
-    schema: &str,
-    name: &str,
-) -> Option<Slot> {
-    let tc = shell.content.get(tab)?;
-    let shows = tc.target().is_some_and(|(s, r)| s == schema && r == name);
-    shows.then(|| tc.slot.clone())
-}
-
-/// Closes the cursor in `slot`, waiting for any fetch that is mid-way. A schema change to the
-/// relation being browsed must not queue behind its read transaction (PostgreSQL: a cursor that
-/// is not at its end holds an ACCESS SHARE lock; DROP/ALTER wait for it forever).
-pub(crate) async fn release_cursor(conn: &Arc<Connection>, slot: &Slot) {
-    let _lane = conn.lane().await;
-    if let Some(mut old) = slot.lock().await.take() {
-        let _ = old.close().await;
-    }
 }
 
 /// Ends whatever is in flight and makes its answer stale.
@@ -624,18 +599,10 @@ fn invalidate_inflight(tc: &TabContent) {
     tc.generation.bump();
 }
 
-/// Forgets the result and closes its cursor. The tab's sort and filter go with it.
+/// Forgets the result. The tab's sort and filter go with it; its page size stays.
 fn clear(tc: &TabContent) {
     invalidate_inflight(tc);
-    let conn = {
-        let mut st = tc.st.borrow_mut();
-        let conn = st.conn.take();
-        *st = State::blank();
-        conn
-    };
-    if let Some(conn) = conn {
-        spawn_close(conn, tc.slot.clone());
-    }
+    *tc.st.borrow_mut() = State::blank();
     tc.model.reset(Arc::new(arrow::datatypes::Schema::empty()));
     *tc.edit.borrow_mut() = crate::editing::EditState::default();
     tc.column_rows.set_vec(Vec::new());
@@ -676,7 +643,7 @@ pub(crate) fn sync(shell: &Rc<Shell>) {
             kind,
         )
     };
-    // A closed tab's cursor is closed with it.
+    // A closed tab's rows go with it, and a load still running for it is stopped.
     let gone: Vec<TabId> = shell
         .content
         .tabs
@@ -701,9 +668,10 @@ pub(crate) fn sync(shell: &Rc<Shell>) {
         return;
     };
     let Some(tc) = existing.or_else(|| {
-        desired
-            .as_ref()
-            .map(|_| shell.content.get_or_create(active))
+        desired.as_ref().map(|_| {
+            let page_size = shell.settings.borrow().content_page_size;
+            shell.content.get_or_create(active, page_size)
+        })
     }) else {
         return;
     };
@@ -764,18 +732,44 @@ pub(crate) fn sync(shell: &Rc<Shell>) {
                 apply_view(&mut st, &p.state);
             }
         }
-        begin_load(shell, active, &tc);
+        begin_load(shell, active, &tc, Load::FIRST);
     }
 }
 
-/// What the open step needs, owned so it can cross to the runtime.
+/// Which page a load reads, and what it leaves behind.
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    page: u64,
+    /// Whether the statement goes into the history. Opening, refreshing, sorting and filtering
+    /// do; turning a page or changing its size does not — a walk through a table would bury
+    /// everything else in the list.
+    record: bool,
+    /// Whether the grid goes back to its first row when the rows arrive. Not for a re-read of
+    /// the page already on screen (after a save, a commit, a schema change): the user is still
+    /// looking at it.
+    from_top: bool,
+}
+
+impl Load {
+    /// The first page of what the tab now asks for: a new relation, a new sort or filter.
+    const FIRST: Load = Load {
+        page: 1,
+        record: true,
+        from_top: true,
+    };
+}
+
+/// What a load needs, owned so it can cross to the runtime.
 struct LoadSpec {
     target: Target,
     order: Option<String>,
     filter: FilterSpec,
     need_columns: bool,
+    page: u64,
+    page_size: u32,
 }
 
+#[derive(Debug)]
 enum FilterSpec {
     None,
     /// Typed text, sent to the driver as it is: a WHERE clause, a Mongo filter document, a key pattern.
@@ -783,36 +777,37 @@ enum FilterSpec {
     Rows(Vec<FilterRule>),
 }
 
-struct Opened {
-    cancel: Arc<dyn CursorCancel>,
-    schema: SchemaRef,
-    statement: String,
+/// A page, and what was learned on the way to it.
+struct Arrived {
+    rows: browse::Page,
+    /// Which page it is, from 1.
+    page: u64,
+    /// Rows of the table before its first one.
+    offset: u64,
     where_text: String,
     columns: Option<Vec<FilterColumn>>,
     /// The key columns that name one row and why there are none, or why the question failed.
     identity: (Vec<String>, Option<String>),
 }
 
-enum Open {
-    /// The generation moved before this got its turn.
+enum Loaded {
+    /// The generation moved before this got its turn, or the read was told to stop.
     Stale,
-    Done(Opened),
+    Done(Box<Arrived>),
     Failed(String),
 }
 
-async fn open(
+async fn load(
     conn: Arc<Connection>,
-    slot: Slot,
     generation: Generation,
     number: u64,
     spec: LoadSpec,
-) -> Open {
+    cancel: CancelCell,
+) -> Loaded {
     let _lane = conn.lane().await;
+    // After the lane: a load that waited behind a newer one must not run at all.
     if !generation.is_current(number) {
-        return Open::Stale;
-    }
-    if let Some(mut old) = slot.lock().await.take() {
-        let _ = old.close().await;
+        return Loaded::Stale;
     }
     let driver = conn.driver();
     let Target { schema, relation } = &spec.target;
@@ -822,7 +817,7 @@ async fn open(
         (Some(dialect), true) => {
             match dbedit::filter_columns(driver.as_ref(), dialect, schema, relation).await {
                 Ok(columns) => Some(columns),
-                Err(e) => return Open::Failed(e.to_string()),
+                Err(e) => return Loaded::Failed(e.to_string()),
             }
         }
         _ => None,
@@ -846,135 +841,119 @@ async fn open(
             };
             match dbedit::filter_clause(driver.as_ref(), dialect, &filter).await {
                 Ok(text) => text,
-                Err(e) => return Open::Failed(e.to_string()),
+                Err(e) => return Loaded::Failed(e.to_string()),
             }
         }
         (FilterSpec::Rows(_), None) => {
-            return Open::Failed("this connection filters in its own query language".into());
+            return Loaded::Failed("this connection filters in its own query language".into());
         }
     };
-    // A total order, so that two fetches of the same table agree. A relation with no key gets none.
+    // A total order, so that the pages of one table agree. A relation with no key gets none.
     let identity = match dbedit::identity(driver.as_ref(), schema, relation).await {
         Ok(identity) => (identity.columns, identity.obstacle),
         Err(e) => (Vec::new(), Some(e.to_string())),
     };
-    let keys = identity.0.clone();
-    let statement = browse::statement(
-        &conn,
-        &BrowseRequest {
-            schema: schema.clone(),
-            relation: relation.clone(),
-            filter: Some(where_text.clone()).filter(|t| !t.trim().is_empty()),
-            order: spec.order,
-            keys,
-            limit: None,
-        },
-    );
-    match browse::open_cursor(&conn, &statement, BATCH_ROWS).await {
-        Ok((cursor, cancel)) => {
-            let schema = cursor.schema();
-            *slot.lock().await = Some(cursor);
-            Open::Done(Opened {
-                cancel: Arc::from(cancel),
-                schema,
-                statement,
-                where_text,
-                columns,
-                identity,
-            })
-        }
-        Err(e) => Open::Failed(e.to_string()),
-    }
-}
-
-enum Page {
-    Stale,
-    /// The cursor was closed (selection moved on) before this ran.
-    Gone,
-    Batch(RecordBatch),
-    End,
-    Cancelled,
-    Failed(String),
-}
-
-async fn fetch(conn: Arc<Connection>, slot: Slot, generation: Generation, number: u64) -> Page {
-    let _lane = conn.lane().await;
-    // After the lane and before the cursor: a fetch that waited behind a newer open must not
-    // take that open's rows.
-    if !generation.is_current(number) {
-        return Page::Stale;
-    }
-    let mut guard = slot.lock().await;
-    let Some(cursor) = guard.as_mut() else {
-        return Page::Gone;
+    let Some(offset) = page_offset(spec.page, spec.page_size) else {
+        return Loaded::Failed(format!("there is no page {}", spec.page));
     };
-    let fetched: DbResult<Option<RecordBatch>> = cursor.fetch().await;
-    match fetched {
-        Ok(Some(batch)) => Page::Batch(batch),
-        Ok(None) => {
-            // Read to the end: nothing more will be asked of it, and a server-side cursor that
-            // stays open keeps its transaction (PostgreSQL: idle in transaction, holding an
-            // ACCESS SHARE lock on the table) — which makes a DROP or ALTER of this table from
-            // the navigator wait forever. Close it now, under the lane and the slot we hold.
-            if let Some(mut done) = guard.take() {
-                let _ = done.close().await;
-            }
-            Page::End
+    let request = BrowseRequest {
+        schema: schema.clone(),
+        relation: relation.clone(),
+        filter: Some(where_text.clone()).filter(|t| !t.trim().is_empty()),
+        order: spec.order,
+        keys: identity.0.clone(),
+        limit: None,
+        offset: None,
+    };
+    let read = browse::read_page(&conn, &request, spec.page_size, offset, |canceller| {
+        let canceller: Arc<dyn CursorCancel> = Arc::from(canceller);
+        if let Ok(mut cell) = cancel.lock() {
+            *cell = Some(canceller.clone());
         }
-        Err(e) if e.is_cancelled() => Page::Cancelled,
-        Err(e) => Page::Failed(e.to_string()),
+        // Stored first, checked second: a Stop that came while there was no cursor to tell
+        // moved the generation and found the cell empty, and this is where it is honoured.
+        if !generation.is_current(number) {
+            spawn_cancel(canceller);
+        }
+    })
+    .await;
+    match read {
+        Ok(rows) => Loaded::Done(Box::new(Arrived {
+            rows,
+            page: spec.page,
+            offset,
+            where_text,
+            columns,
+            identity,
+        })),
+        // Only Stop and a newer load cancel a read, and both have moved the generation.
+        Err(e) if e.is_cancelled() => Loaded::Stale,
+        Err(e) => Loaded::Failed(e.to_string()),
     }
 }
 
-fn begin_load(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>) {
-    let (conn, spec, number) = {
+/// The order and the filter the bar asks for as it stands, or why its rows cannot be composed.
+fn bar_asks(st: &State, conn: &Connection) -> Result<(Option<String>, FilterSpec), String> {
+    let order = match (clean_order(&st.order), conn.dialect()) {
+        (text, Some(_)) if !text.is_empty() => Some(text),
+        _ => None,
+    };
+    let filter = if st.filter.rows.is_empty() && !st.filter.named.is_empty() {
+        FilterSpec::Rows(rules_of_named(&st.filter.named))
+    } else if st.filter.rows.is_empty() {
+        match st.filter.custom.trim() {
+            "" => FilterSpec::None,
+            text => FilterSpec::Custom(text.to_owned()),
+        }
+    } else {
+        let columns = st
+            .columns
+            .as_ref()
+            .ok_or_else(|| "the columns are not known yet".to_string())?;
+        FilterSpec::Rows(rules_of(&st.filter.rows, columns)?)
+    };
+    Ok((order, filter))
+}
+
+/// What `bar_asks` answered, as one text: two loads with the same text read pages of the same
+/// rows in the same order.
+fn ask_key(order: &Option<String>, filter: &FilterSpec) -> String {
+    format!("{order:?} {filter:?}")
+}
+
+fn begin_load(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>, what: Load) {
+    let (conn, spec, number, cancel) = {
         let mut st = tc.st.borrow_mut();
         let (Some(conn), Some(target)) = (st.conn.clone(), st.target.clone()) else {
             return;
         };
-        let order = match (clean_order(&st.order), conn.dialect()) {
-            (text, Some(_)) if !text.is_empty() => Some(text),
-            _ => None,
-        };
-        let filter = if st.filter.rows.is_empty() && !st.filter.named.is_empty() {
-            FilterSpec::Rows(rules_of_named(&st.filter.named))
-        } else if st.filter.rows.is_empty() {
-            match st.filter.custom.trim() {
-                "" => FilterSpec::None,
-                text => FilterSpec::Custom(text.to_owned()),
-            }
-        } else {
-            let composed = match &st.columns {
-                Some(columns) => rules_of(&st.filter.rows, columns),
-                None => Err("the columns are not known yet".to_string()),
-            };
-            match composed {
-                Ok(rules) => FilterSpec::Rows(rules),
-                Err(message) => {
-                    st.error = Some(message);
-                    drop(st);
-                    push(shell);
-                    return;
-                }
+        let (order, filter) = match bar_asks(&st, &conn) {
+            Ok(asks) => asks,
+            Err(message) => {
+                st.error = Some(message);
+                drop(st);
+                push(shell);
+                return;
             }
         };
+        st.asking = Some(ask_key(&order, &filter));
         let need_columns = st.columns.is_none();
-        st.phase = Phase::Opening;
+        st.phase = Phase::Loading;
         st.error = None;
         st.stopped = false;
-        st.exhausted = false;
-        st.capped = false;
-        st.millis = None;
         st.started = Some(Instant::now());
-        st.canceller = None;
         let number = tc.generation.bump();
-        // Stop during the open cannot reach the server — the canceller does not exist until the
-        // cursor does — so it abandons: the generation moves and the cursor, when it arrives,
-        // is closed with the next open or by `spawn_close`.
-        let (generation, slot, c) = (tc.generation.clone(), tc.slot.clone(), conn.clone());
-        st.running = Some(RunningTask::new("Opening", move || {
+        let cancel = CancelCell::default();
+        // Stopping moves the generation first, so the answer is dropped whatever it turns out
+        // to be, and then tells the server if the read has a cursor yet. A read that has none
+        // finds the generation moved when it gets one and cancels itself (`load`).
+        let (generation, cell) = (tc.generation.clone(), cancel.clone());
+        st.running = Some(RunningTask::new("Loading rows", move || {
             generation.bump();
-            spawn_close(c, slot);
+            let canceller = cell.lock().ok().and_then(|c| c.clone());
+            if let Some(canceller) = canceller {
+                spawn_cancel(canceller);
+            }
         }));
         (
             conn,
@@ -983,19 +962,22 @@ fn begin_load(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>) {
                 order,
                 filter,
                 need_columns,
+                page: what.page,
+                page_size: tc.page_size.get(),
             },
             number,
+            cancel,
         )
     };
     push(shell);
     bridge::spawn(
         &shell.ui,
-        open(conn, tc.slot.clone(), tc.generation.clone(), number, spec),
-        move |_ui: AppWindow, result| with_shell(|shell| opened(shell, tab, number, result)),
+        load(conn, tc.generation.clone(), number, spec, cancel),
+        move |_ui: AppWindow, result| with_shell(|shell| loaded(shell, tab, number, what, result)),
     );
 }
 
-fn opened(shell: &Rc<Shell>, tab: TabId, number: u64, result: Open) {
+fn loaded(shell: &Rc<Shell>, tab: TabId, number: u64, what: Load, result: Loaded) {
     let Some(tc) = shell.content.get(tab) else {
         return;
     };
@@ -1003,14 +985,20 @@ fn opened(shell: &Rc<Shell>, tab: TabId, number: u64, result: Open) {
         return;
     }
     match result {
-        Open::Stale => {}
-        Open::Failed(message) => {
+        Loaded::Stale => {}
+        Loaded::Failed(message) => {
             {
                 let mut st = tc.st.borrow_mut();
                 st.phase = Phase::Idle;
                 st.running = None;
                 st.error = Some(message);
-                st.stopped = true;
+                // The page that failed is the one on screen now, with nothing in it: First and
+                // Previous leave it, and a refresh asks for it again.
+                st.page = what.page;
+                st.asked = st.asking.take();
+                st.more = false;
+                st.arrived = false;
+                st.restore_sel = None;
             }
             let session = shell.state.borrow().session_id(tab);
             if let Some(session) = session {
@@ -1018,35 +1006,51 @@ fn opened(shell: &Rc<Shell>, tab: TabId, number: u64, result: Open) {
             }
             // Columns stay so that the filter bar can still be corrected.
             tc.model.reset(tc.model.schema());
+            show_page_number(shell, tab, &tc);
             push(shell);
         }
-        Open::Done(o) => {
-            {
+        Loaded::Done(arrived) => {
+            let Arrived {
+                rows,
+                page,
+                offset,
+                where_text,
+                columns,
+                identity,
+            } = *arrived;
+            let (millis, restore) = {
                 let mut st = tc.st.borrow_mut();
-                if let Some(columns) = o.columns.as_deref().or(st.columns.as_deref())
+                if let Some(columns) = columns.as_deref().or(st.columns.as_deref())
                     && !st.filter.named.is_empty()
                 {
                     match rows_from_named(&st.filter.named, columns) {
                         Ok(rows) => st.filter.rows = rows,
                         // The browse ran with these rules; if the bar cannot show them, the
                         // Custom field shows what was applied instead.
-                        Err(_) => st.filter.custom = o.where_text.clone(),
+                        Err(_) => st.filter.custom = where_text.clone(),
                     }
                     st.filter.named.clear();
                 }
-                st.canceller = Some(o.cancel);
-                tc.edit.borrow_mut().identity = Some(o.identity);
-                st.statement = o.statement;
+                tc.edit.borrow_mut().identity = Some(identity);
+                st.statement = rows.statement.clone();
                 // The Custom field shows what the condition rows composed, read-only.
                 if !st.filter.rows.is_empty() {
-                    st.filter.composed = o.where_text.clone();
+                    st.filter.composed = where_text.clone();
                 }
-                st.where_text = o.where_text;
-                if let Some(columns) = o.columns {
+                st.where_text = where_text;
+                if let Some(columns) = columns {
                     st.columns = Some(columns);
                 }
+                st.phase = Phase::Idle;
                 st.running = None;
-            }
+                st.page = page;
+                st.offset = offset;
+                st.asked = st.asking.take();
+                st.more = rows.more;
+                st.arrived = true;
+                st.millis = st.started.map(|t| t.elapsed().as_millis());
+                (st.millis, st.restore_sel.take())
+            };
             let tail = tc
                 .st
                 .borrow()
@@ -1054,159 +1058,61 @@ fn opened(shell: &Rc<Shell>, tab: TabId, number: u64, result: Open) {
                 .as_ref()
                 .and_then(|c| invented_tail(c.scheme()));
             tc.model.set_invented_tail(tail);
-            tc.model.reset(o.schema);
+            // The page replaces what was on screen in one step: the rows are all here.
+            tc.model.reset(rows.schema);
             crate::editing::after_reset(&tc);
+            for batch in rows.batches {
+                tc.model.append(batch);
+            }
+            crate::editing::reapply(&tc, 0);
             if let Some(ui) = shell.ui.upgrade() {
+                let selected = restore.filter(|(r, _)| *r < tc.model.rows());
                 let g = ui.global::<ContentState>();
-                g.set_sel_row(-1);
-                g.set_sel_col(-1);
+                g.set_sel_row(selected.map_or(-1, |(r, _)| r as i32));
+                g.set_sel_col(selected.map_or(-1, |(_, c)| c as i32));
             }
             project_columns(&tc);
             project_filter(&tc);
             crate::fknav::request(shell, tab, &tc);
-            request_fetch(shell, tab, &tc);
+            if what.record && !rows.statement.is_empty() {
+                crate::editor_ui::record(
+                    shell,
+                    tab,
+                    &rows.statement,
+                    crate::store::history::Origin::Browse,
+                    millis.unwrap_or(0) as u64,
+                    Some(tc.model.rows() as u64),
+                    None,
+                );
+            }
+            show_page_number(shell, tab, &tc);
+            if what.from_top {
+                tc.edit.borrow_mut().pending_scroll = None;
+                // Only while the window's grid is this tab's Content: the Query view draws its
+                // result in the same grid, and that one is not to move.
+                if shell.content.shown.get() == Some(tab) {
+                    crate::valuepane::reveal_row(shell, 0);
+                }
+            } else {
+                crate::editing::restore_scroll(shell, tab, &tc);
+            }
+            push(shell);
         }
     }
 }
 
-/// Starts a fetch if the rules allow one. Never two at once.
-pub(crate) fn request_fetch(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>) {
-    let (conn, number) = {
-        let mut st = tc.st.borrow_mut();
-        let busy = st.phase == Phase::Fetching;
-        if busy || st.exhausted || st.capped || st.stopped || st.error.is_some() {
-            return;
-        }
-        let (Some(conn), Some(cancel)) = (st.conn.clone(), st.canceller.clone()) else {
-            return;
-        };
-        st.phase = Phase::Fetching;
-        st.running = Some(RunningTask::new("Loading rows", move || {
-            spawn_cancel(cancel)
-        }));
-        (conn, tc.generation.current())
-    };
-    push(shell);
-    bridge::spawn(
-        &shell.ui,
-        fetch(conn, tc.slot.clone(), tc.generation.clone(), number),
-        move |_ui: AppWindow, page| with_shell(|shell| fetched(shell, tab, number, page)),
-    );
+/// Whether the tab's Content shows `schema.name`. A change made to that relation elsewhere in the
+/// tab (a Structure sheet) is followed by a re-read of the page on screen.
+pub(crate) fn shows(shell: &Rc<Shell>, tab: TabId, schema: &str, name: &str) -> bool {
+    shell
+        .content
+        .get(tab)
+        .and_then(|tc| tc.target())
+        .is_some_and(|(s, r)| s == schema && r == name)
 }
 
-fn fetched(shell: &Rc<Shell>, tab: TabId, number: u64, page: Page) {
-    let Some(tc) = shell.content.get(tab) else {
-        return;
-    };
-    if !tc.generation.is_current(number) {
-        return;
-    }
-    let mut close_now = None;
-    let mut failed = false;
-    let mut browsed: Option<(String, Option<u128>, Option<String>)> = None;
-    {
-        let mut st = tc.st.borrow_mut();
-        st.phase = Phase::Idle;
-        st.running = None;
-        match page {
-            Page::Stale | Page::Gone => {}
-            Page::Batch(batch) => {
-                let keep = rows_to_keep(tc.model.rows(), batch.num_rows());
-                if keep > 0 {
-                    let from = tc.model.rows();
-                    if tc.model.append(batch.slice(0, keep)) {
-                        project_columns(&tc);
-                    }
-                    crate::editing::reapply(&tc, from);
-                }
-                if let Some((r, c)) = st.restore_sel
-                    && r < tc.model.rows()
-                {
-                    st.restore_sel = None;
-                    if let Some(ui) = shell.ui.upgrade() {
-                        let g = ui.global::<ContentState>();
-                        g.set_sel_row(r as i32);
-                        g.set_sel_col(c as i32);
-                    }
-                }
-                if st.millis.is_none() {
-                    st.millis = st.started.map(|t| t.elapsed().as_millis());
-                }
-                if tc.model.rows() >= MAX_ROWS {
-                    st.capped = true;
-                    close_now = st.conn.clone();
-                    browsed = Some((st.statement.clone(), st.millis, None));
-                }
-            }
-            Page::End => {
-                st.restore_sel = None;
-                st.exhausted = true;
-                tc.model.set_exhausted(true);
-                if st.millis.is_none() {
-                    st.millis = st.started.map(|t| t.elapsed().as_millis());
-                }
-                browsed = Some((st.statement.clone(), st.millis, None));
-            }
-            Page::Cancelled => {
-                st.restore_sel = None;
-                st.stopped = true
-            }
-            Page::Failed(message) => {
-                failed = true;
-                st.restore_sel = None;
-                browsed = Some((st.statement.clone(), st.millis, Some(message.clone())));
-                st.error = Some(message);
-                st.stopped = true;
-            }
-        }
-    }
-    // One history entry per Content browse, when it ends (all rows, the cap, or an error).
-    if let Some((statement, millis, error)) = browsed
-        && !statement.is_empty()
-    {
-        let rows = tc.model.rows() as u64;
-        crate::editor_ui::record(
-            shell,
-            tab,
-            &statement,
-            crate::store::history::Origin::Browse,
-            millis.unwrap_or(0) as u64,
-            error.is_none().then_some(rows),
-            error,
-        );
-    }
-    if let Some(conn) = close_now {
-        spawn_close(conn, tc.slot.clone());
-    }
-    crate::editing::restore_scroll(shell, tab, &tc);
-    push(shell);
-    if failed {
-        let session = shell.state.borrow().session_id(tab);
-        if let Some(session) = session {
-            crate::health::statement_failed(shell, session);
-        }
-    } else {
-        prefetch_after_page(shell, tab, &tc);
-    }
-}
-
-/// The grid asks for the next page only when its viewport or content height *changes*. A reload
-/// whose first page has the same height as the one it replaced (a re-sort of a table that
-/// fits the window) changes neither, so nothing would ever ask again and the status line would
-/// stay at "5+ rows". After each page, ask the same question with what the grid last reported.
-fn prefetch_after_page(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>) {
-    let Some(ui) = shell.ui.upgrade() else {
-        return;
-    };
-    let g = ui.global::<ContentState>();
-    let content = tc.model.rows() as f32 * crate::editing::ROW_HEIGHT;
-    if near_end(g.get_viewport_y(), g.get_visible_height(), content) {
-        request_fetch(shell, tab, tc);
-    }
-}
-
-/// Reads the relation again with the same sort and filter (after a save or a commit). The
-/// rows are replaced; staged edits that survive are drawn again as the rows arrive.
+/// Reads the page on screen again with the same sort and filter (after a save, a commit or a
+/// change to the table). The rows are replaced; staged edits that survive are drawn again.
 pub(crate) fn rebrowse(shell: &Rc<Shell>, tab: TabId) {
     let Some(tc) = shell.content.get(tab) else {
         return;
@@ -1214,34 +1120,137 @@ pub(crate) fn rebrowse(shell: &Rc<Shell>, tab: TabId) {
     if tc.st.borrow().target.is_none() {
         return;
     }
+    let page = tc.st.borrow().page;
     invalidate_inflight(&tc);
-    begin_load(shell, tab, &tc);
+    begin_load(
+        shell,
+        tab,
+        &tc,
+        Load {
+            page,
+            record: true,
+            from_top: false,
+        },
+    );
 }
 
-/// The grid says the viewport is near the end.
-fn need_more(shell: &Rc<Shell>) {
-    // The Query grid reports through the same callback; it has nothing to page.
-    if shell.state.borrow().tabs.active().view == ViewTab::Query {
+// ---- the pager --------------------------------------------------------------------------------
+
+/// Puts the page on screen back into the pager's field: after a page arrives, and after the
+/// field held something that was not acted on (not a number, a refusal, a Stop).
+fn show_page_number(shell: &Rc<Shell>, tab: TabId, tc: &TabContent) {
+    if shell.content.shown.get() != Some(tab) {
         return;
     }
+    if let Some(ui) = shell.ui.upgrade() {
+        ui.global::<ContentState>()
+            .set_page_text(tc.st.borrow().page.to_string().into());
+    }
+}
+
+/// Which page a pager control asks for.
+#[derive(Debug, Clone)]
+pub(crate) enum PageMove {
+    First,
+    Previous,
+    Next,
+    /// The page field's text, as typed.
+    Typed(String),
+}
+
+/// First, Previous, Next and the page field. A page that is not one — or the one on screen —
+/// reads nothing, and the field goes back to saying where the grid is.
+pub(crate) fn turn_page(shell: &Rc<Shell>, to: PageMove) {
     let tab = shell.state.borrow().tabs.active().id;
     let Some(tc) = shell.content.get(tab) else {
         return;
     };
-    let ready = {
+    let wanted = {
         let st = tc.st.borrow();
-        wants_next_page(PageState {
-            exhausted: st.exhausted,
-            capped: st.capped,
-            stopped: st.stopped,
-            failed: st.error.is_some(),
-            busy: st.phase != Phase::Idle,
-            near_end: true,
-        })
+        let page = match to {
+            PageMove::First => Some(1),
+            PageMove::Previous => st.page.checked_sub(1).filter(|p| *p >= 1),
+            PageMove::Next => st.more.then(|| st.page + 1),
+            PageMove::Typed(text) => typed_page(&text, tc.page_size.get()),
+        };
+        page.filter(|p| st.target.is_some() && *p != st.page)
     };
-    if ready {
-        request_fetch(shell, tab, &tc);
+    // Staged edits belong to the rows on screen; another page would draw them against others.
+    let Some(page) =
+        wanted.filter(|_| !crate::editing::refuse_if_staged(shell, &tc, "changing page"))
+    else {
+        show_page_number(shell, tab, &tc);
+        return;
+    };
+    invalidate_inflight(&tc);
+    begin_load(
+        shell,
+        tab,
+        &tc,
+        Load {
+            page,
+            record: false,
+            from_top: true,
+        },
+    );
+}
+
+fn close_size_menu(shell: &Rc<Shell>) {
+    if let Some(ui) = shell.ui.upgrade() {
+        ui.global::<ContentState>().set_size_menu_open(false);
     }
+}
+
+/// The page-size menu: this tab reads `size` rows a page from now on. The first row on screen
+/// stays on screen.
+fn choose_page_size(shell: &Rc<Shell>, size: u32) {
+    close_size_menu(shell);
+    let tab = shell.state.borrow().tabs.active().id;
+    let Some(tc) = shell.content.get(tab) else {
+        return;
+    };
+    let old = tc.page_size.get();
+    if !PAGE_SIZES.contains(&size) || size == old {
+        return;
+    }
+    if crate::editing::refuse_if_staged(shell, &tc, "changing page") {
+        return;
+    }
+    tc.page_size.set(size);
+    let shown = {
+        let st = tc.st.borrow();
+        st.target.is_some().then_some(st.page)
+    };
+    let Some(shown) = shown else {
+        push(shell);
+        return;
+    };
+    let page = page_after_resize(shown, old, size);
+    // Where the row that was first on screen lands in its new page.
+    let first_row = page_offset(shown, old).unwrap_or(0);
+    let row_in_page = first_row - page_offset(page, size).unwrap_or(0);
+    tc.edit.borrow_mut().pending_scroll = usize::try_from(row_in_page).ok();
+    invalidate_inflight(&tc);
+    begin_load(
+        shell,
+        tab,
+        &tc,
+        Load {
+            page,
+            record: false,
+            from_top: false,
+        },
+    );
+}
+
+/// The menu's other action: the size this tab reads becomes the one a new tab starts with.
+fn make_page_size_default(shell: &Rc<Shell>) {
+    close_size_menu(shell);
+    let tab = shell.state.borrow().tabs.active().id;
+    let Some(tc) = shell.content.get(tab) else {
+        return;
+    };
+    crate::settings_ui::set_content_page_size(shell, tc.page_size.get());
 }
 
 /// Header click. Does nothing on a connection with no SQL dialect.
@@ -1274,7 +1283,7 @@ fn sort_clicked(shell: &Rc<Shell>, column: i32) {
             .unwrap_or_default();
     }
     invalidate_inflight(&tc);
-    begin_load(shell, tab, &tc);
+    begin_load(shell, tab, &tc, Load::FIRST);
 }
 
 /// Return in the filter bar.
@@ -1290,10 +1299,35 @@ fn apply_filter(shell: &Rc<Shell>) {
         return;
     }
     invalidate_inflight(&tc);
-    begin_load(shell, tab, &tc);
+    begin_load(shell, tab, &tc, Load::FIRST);
 }
 
-/// The Stop button.
+/// The Refresh button. The bar is applied as Return in it would be. While it still says what the
+/// page on screen was read with, that page is read again (one that failed too: this is how it
+/// is retried); a bar that was edited asks for other rows, which start at their first page.
+fn refresh(shell: &Rc<Shell>) {
+    let tab = shell.state.borrow().tabs.active().id;
+    let Some(tc) = shell.content.get(tab) else {
+        return;
+    };
+    let same = {
+        let st = tc.st.borrow();
+        match (&st.conn, &st.asked) {
+            (Some(conn), Some(asked)) => {
+                bar_asks(&st, conn).is_ok_and(|(order, filter)| ask_key(&order, &filter) == *asked)
+            }
+            _ => false,
+        }
+    };
+    if !same {
+        apply_filter(shell);
+    } else if !crate::editing::refuse_if_staged(shell, &tc, "refreshing") {
+        rebrowse(shell, tab);
+    }
+}
+
+/// The Stop button. The read is told to stop and its answer is dropped: what was on screen
+/// stays, and so does the page number.
 fn stop(shell: &Rc<Shell>) {
     let tab = shell.state.borrow().tabs.active().id;
     let Some(tc) = shell.content.get(tab) else {
@@ -1301,17 +1335,16 @@ fn stop(shell: &Rc<Shell>) {
     };
     let task = {
         let mut st = tc.st.borrow_mut();
-        st.stopped = true;
         let task = st.running.take();
-        if st.phase == Phase::Opening {
-            // Abandoned: nothing will come back to clear the phase.
-            st.phase = Phase::Idle;
-        }
+        st.stopped = task.is_some();
+        // Abandoned: nothing will come back to clear the phase.
+        st.phase = Phase::Idle;
         task
     };
     if let Some(task) = task {
         task.stop();
     }
+    show_page_number(shell, tab, &tc);
     push(shell);
 }
 
@@ -1393,12 +1426,6 @@ pub(crate) fn push(shell: &Rc<Shell>) {
     crate::valuepane::push(shell);
 }
 
-/// Whether the cursor can still deliver rows: nothing has ended, stopped or failed it.
-pub(crate) fn can_fetch_more(tc: &TabContent) -> bool {
-    let st = tc.st.borrow();
-    !(st.exhausted || st.capped || st.stopped || st.error.is_some())
-}
-
 fn push_content(shell: &Rc<Shell>) {
     let Some(ui) = shell.ui.upgrade() else { return };
     let (tab, title, view, has_conn, dialect, scheme, not_a_table) = {
@@ -1452,6 +1479,9 @@ fn push_content(shell: &Rc<Shell>) {
         g.set_widths(tc.model.widths());
         g.set_offsets(tc.model.offsets());
         g.set_filter_rows(ModelRc::from(tc.filter_rows.clone()));
+        // Another tab's page, and not a menu that was opened over the one before.
+        g.set_page_text(tc.st.borrow().page.to_string().into());
+        g.set_size_menu_open(false);
     }
     let st = tc.st.borrow();
     let loaded = st.target.is_some();
@@ -1472,7 +1502,18 @@ fn push_content(shell: &Rc<Shell>) {
         match (&st.error, loaded) {
             (_, true) if not_a_table => NOT_A_TABLE.into(),
             (Some(e), _) => e.clone(),
-            (None, true) if tc.model.total_rows() == 0 && st.exhausted => "No rows".into(),
+            // Stop with no page on screen leaves nothing to look at; say why it is empty.
+            (None, true) if st.stopped && !st.arrived && st.phase == Phase::Idle => {
+                "Stopped before the rows arrived.".into()
+            }
+            (None, true) if st.arrived && st.phase == Phase::Idle && tc.model.total_rows() == 0 => {
+                // Past the end is not an empty table, and says which page it is that has nothing.
+                if st.page > 1 {
+                    format!("No rows on page {}", st.page)
+                } else {
+                    "No rows".into()
+                }
+            }
             (None, false) if not_a_table => NOT_A_TABLE.into(),
             (None, false) => "Select a table or view in the navigator to see its rows.".into(),
             _ => String::new(),
@@ -1520,14 +1561,12 @@ fn push_content(shell: &Rc<Shell>) {
         ui.set_status_left(title.into());
     }
     g.set_footer_counts(
-        if loaded && !not_a_table && st.error.is_none() {
+        if loaded && !not_a_table && st.error.is_none() && st.arrived {
             counts_line(&StatusInfo {
                 rows: tc.model.rows(),
-                exhausted: st.exhausted,
-                capped: st.capped,
+                offset: st.offset,
+                more: st.more,
                 millis: st.millis,
-                loading_more: st.phase == Phase::Fetching && tc.model.rows() > 0,
-                stopped: st.stopped && st.error.is_none(),
             })
         } else {
             String::new()
@@ -1535,6 +1574,15 @@ fn push_content(shell: &Rc<Shell>) {
         .into(),
     );
     g.set_footer_sql(footer_sql(&st.statement).into());
+    // The footer is where the pager is, so it also stays under a page past the end and under a
+    // page that failed: First and Previous are the way back from both.
+    let drawn = st.arrived && !tc.model.schema().fields().is_empty();
+    g.set_footer_visible(loaded && !not_a_table && (drawn || st.page > 1));
+    g.set_page(i32::try_from(st.page).unwrap_or(i32::MAX));
+    g.set_row_base(i32::try_from(st.offset).unwrap_or(i32::MAX));
+    g.set_has_next(st.more);
+    g.set_page_size(tc.page_size.get() as i32);
+    g.set_default_page_size(shell.settings.borrow().content_page_size as i32);
     ui.set_status_busy(st.phase != Phase::Idle);
 }
 
@@ -1574,7 +1622,9 @@ fn capture(tc: &TabContent, selected: Option<(usize, usize)>) -> ViewState {
             .sort
             .as_ref()
             .map(|s| (s.column.clone(), s.dir == SortDir::Desc)),
-        selected,
+        // Coming back opens the first page (the page is not part of the history), where a row
+        // number of any other page would select some other row.
+        selected: selected.filter(|_| st.page == 1),
         kind: None,
     }
 }
@@ -1652,7 +1702,7 @@ fn show_with(
             }
         });
         invalidate_inflight(tc);
-        begin_load(shell, tab, tc);
+        begin_load(shell, tab, tc, Load::FIRST);
         return;
     }
     *tc.pending_nav.borrow_mut() = Some(PendingNav {
@@ -1753,7 +1803,7 @@ pub(crate) fn filter_by_value(shell: &Rc<Shell>, row: usize, col: usize) {
     }
     project_filter(&tc);
     invalidate_inflight(&tc);
-    begin_load(shell, tab, &tc);
+    begin_load(shell, tab, &tc, Load::FIRST);
 }
 
 /// Follows a foreign key: shows the relation it names, filtered to the rows it points at.
@@ -1840,13 +1890,36 @@ fn with_active(shell: &Rc<Shell>, f: impl FnOnce(&Rc<TabContent>)) {
 
 pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     let g = ui.global::<ContentState>();
-    g.on_viewport_changed({
+    g.set_page_sizes(ModelRc::from(Rc::new(VecModel::from(
+        PAGE_SIZES.iter().map(|n| *n as i32).collect::<Vec<_>>(),
+    ))));
+    g.on_page_first({
         let shell = shell.clone();
-        move |content_y, visible, content| {
-            if near_end(content_y, visible, content) {
-                need_more(&shell);
+        move || turn_page(&shell, PageMove::First)
+    });
+    g.on_page_previous({
+        let shell = shell.clone();
+        move || turn_page(&shell, PageMove::Previous)
+    });
+    g.on_page_next({
+        let shell = shell.clone();
+        move || turn_page(&shell, PageMove::Next)
+    });
+    g.on_page_jump({
+        let shell = shell.clone();
+        move |text| turn_page(&shell, PageMove::Typed(text.to_string()))
+    });
+    g.on_page_size_chosen({
+        let shell = shell.clone();
+        move |size| {
+            if let Ok(size) = u32::try_from(size) {
+                choose_page_size(&shell, size);
             }
         }
+    });
+    g.on_page_size_default({
+        let shell = shell.clone();
+        move || make_page_size_default(&shell)
     });
     g.on_sort_clicked({
         let shell = shell.clone();
@@ -1904,6 +1977,10 @@ pub fn wire(ui: &AppWindow, shell: &Rc<Shell>) {
     g.on_filter_apply({
         let shell = shell.clone();
         move || apply_filter(&shell)
+    });
+    g.on_refresh({
+        let shell = shell.clone();
+        move || refresh(&shell)
     });
     g.on_filter_add({
         let shell = shell.clone();
@@ -2108,6 +2185,7 @@ mod tests {
             order: Some(&order),
             keys: &keys,
             limit: None,
+            offset: None,
         }
         .sql(sqlite);
         assert!(
@@ -2135,58 +2213,52 @@ mod tests {
     }
 
     #[test]
-    fn the_row_ceiling_cuts_the_last_batch() {
-        assert_eq!(rows_to_keep(0, 8192), 8192);
-        assert_eq!(rows_to_keep(MAX_ROWS - 100, 8192), 100);
-        assert_eq!(rows_to_keep(MAX_ROWS, 8192), 0);
-        assert_eq!(rows_to_keep(MAX_ROWS + 5, 1), 0);
-    }
-
-    #[test]
-    fn near_the_end_means_within_two_screens() {
-        // 1000px viewport, 100,000px of rows.
-        assert!(!near_end(0.0, 1000.0, 100_000.0));
-        assert!(!near_end(-96_000.0, 1000.0, 100_000.0), "3000px left");
-        assert!(near_end(-97_500.0, 1000.0, 100_000.0), "1500px left");
-        assert!(near_end(-99_000.0, 1000.0, 100_000.0));
-        assert!(
-            !near_end(0.0, 0.0, 0.0),
-            "no viewport yet is not near anything"
+    fn a_page_starts_after_the_pages_before_it() {
+        assert_eq!(page_offset(1, 50), Some(0));
+        assert_eq!(page_offset(3, 50), Some(100));
+        assert_eq!(page_offset(2, 1000), Some(1000));
+        assert_eq!(page_offset(0, 50), None, "pages are counted from one");
+        assert_eq!(
+            page_offset(u64::MAX, 1000),
+            None,
+            "an offset that does not fit"
         );
-        assert!(near_end(0.0, 1000.0, 500.0), "everything fits on screen");
     }
 
+    /// The page field: a number is a page, and anything else is not acted on.
     #[test]
-    fn never_two_fetches_and_none_after_the_end_a_stop_or_the_ceiling() {
-        let ready = PageState {
-            near_end: true,
-            ..PageState::default()
-        };
-        assert!(wants_next_page(ready));
-        assert!(!wants_next_page(PageState {
-            busy: true,
-            ..ready
-        }));
-        assert!(!wants_next_page(PageState {
-            exhausted: true,
-            ..ready
-        }));
-        assert!(!wants_next_page(PageState {
-            capped: true,
-            ..ready
-        }));
-        assert!(!wants_next_page(PageState {
-            stopped: true,
-            ..ready
-        }));
-        assert!(!wants_next_page(PageState {
-            failed: true,
-            ..ready
-        }));
-        assert!(!wants_next_page(PageState {
-            near_end: false,
-            ..ready
-        }));
+    fn the_page_field_takes_a_page_number_and_nothing_else() {
+        assert_eq!(typed_page("3", 50), Some(3));
+        assert_eq!(typed_page("  12 ", 50), Some(12));
+        for not_a_page in [
+            "",
+            "0",
+            "-1",
+            "two",
+            "1.5",
+            "3 4",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(typed_page(not_a_page, 50), None, "{not_a_page:?}");
+        }
+    }
+
+    /// Changing the page size keeps the first row on screen in the page that is read next.
+    #[test]
+    fn a_new_page_size_keeps_the_first_row_on_screen() {
+        assert_eq!(page_after_resize(1, 50, 100), 1);
+        assert_eq!(
+            page_after_resize(3, 50, 100),
+            2,
+            "row 101 is on page 2 of 100"
+        );
+        assert_eq!(
+            page_after_resize(2, 100, 50),
+            3,
+            "row 101 is on page 3 of 50"
+        );
+        assert_eq!(page_after_resize(2, 1000, 50), 21);
+        assert_eq!(page_after_resize(4, 50, 1000), 1);
     }
 
     #[test]
@@ -2198,28 +2270,47 @@ mod tests {
         assert_eq!(group_digits(1_000_000), "1,000,000");
     }
 
+    /// A count is only printed when it is the table's: on any other page the footer says which
+    /// rows these are, so nobody reads "50 rows" as the size of a table of a million.
     #[test]
-    fn the_counts_line_reads_as_the_brief_says() {
-        let mut s = StatusInfo {
-            rows: 12345,
-            exhausted: true,
-            millis: Some(87),
+    fn the_counts_line_counts_a_whole_table_and_names_the_rows_of_a_page() {
+        let whole = StatusInfo {
+            rows: 37,
+            millis: Some(12),
             ..StatusInfo::default()
         };
-        assert_eq!(counts_line(&s), "12,345 rows · 87 ms");
-        s.exhausted = false;
-        s.loading_more = true;
-        assert_eq!(counts_line(&s), "12,345+ rows · 87 ms · loading more…");
-        s.loading_more = false;
-        s.stopped = true;
-        assert!(counts_line(&s).ends_with(" · stopped"));
-        s.stopped = false;
-        s.rows = MAX_ROWS;
-        s.capped = true;
-        assert_eq!(
-            counts_line(&s),
-            "1,000,000 rows · first 1,000,000 rows · 87 ms"
-        );
+        assert_eq!(counts_line(&whole), "37 rows · 12 ms");
+        let first_of_many = StatusInfo {
+            rows: 50,
+            more: true,
+            ..whole.clone()
+        };
+        assert_eq!(counts_line(&first_of_many), "Rows 1–50 · 12 ms");
+        let second = StatusInfo {
+            offset: 50,
+            ..first_of_many.clone()
+        };
+        assert_eq!(counts_line(&second), "Rows 51–100 · 12 ms");
+        let last = StatusInfo {
+            rows: 20,
+            offset: 100,
+            more: false,
+            ..first_of_many.clone()
+        };
+        assert_eq!(counts_line(&last), "Rows 101–120 · 12 ms");
+        let far = StatusInfo {
+            rows: 1000,
+            offset: 12_000,
+            more: true,
+            millis: Some(87),
+        };
+        assert_eq!(counts_line(&far), "Rows 12,001–13,000 · 87 ms");
+        let past_the_end = StatusInfo {
+            rows: 0,
+            offset: 400,
+            ..whole.clone()
+        };
+        assert_eq!(counts_line(&past_the_end), "0 rows · 12 ms");
     }
 
     /// `1 rows` read as a typo in every footer that printed a single row.
@@ -2227,7 +2318,6 @@ mod tests {
     fn one_row_is_singular_wherever_a_count_meets_its_noun() {
         let one = StatusInfo {
             rows: 1,
-            exhausted: true,
             millis: Some(4),
             ..StatusInfo::default()
         };

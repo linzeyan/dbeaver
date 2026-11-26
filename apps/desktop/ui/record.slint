@@ -32,7 +32,9 @@ export component RecordView inherits Rectangle {
                 Text {
                     x: Theme.space-m;
                     width: parent.width - 2 * Theme.space-m;
-                    text: ContentState.sel-row >= 0 ? "Row " + (ContentState.sel-row + 1) + " of " + ContentState.rows.length : "Select a row";
+                    // On a later page the count would read as the size of the table, which nothing has
+                    // counted: the row says where it is and no more.
+                    text: ContentState.sel-row < 0 ? "Select a row" : "Row " + (ContentState.row-base + ContentState.sel-row + 1) + (ContentState.row-base == 0 ? " of " + ContentState.rows.length : "");
                     color: Theme.text-secondary;
                     font-size: 11px;
                     vertical-alignment: center;

@@ -23,8 +23,6 @@ pub struct GridData {
     pub batches: Vec<RecordBatch>,
     /// Rows retained, over all batches.
     pub rows: usize,
-    /// The cursor said there is nothing more.
-    pub exhausted: bool,
 }
 
 impl GridData {
@@ -33,7 +31,6 @@ impl GridData {
             schema: Arc::new(Schema::empty()),
             batches: Vec::new(),
             rows: 0,
-            exhausted: false,
         }
     }
 }
@@ -125,10 +122,6 @@ impl GridModel {
         self.data.borrow().rows + self.overlay.borrow().inserts.len()
     }
 
-    pub fn set_exhausted(&self, exhausted: bool) {
-        self.data.borrow_mut().exhausted = exhausted;
-    }
-
     pub fn schema(&self) -> SchemaRef {
         self.data.borrow().schema.clone()
     }
@@ -159,7 +152,6 @@ impl GridModel {
             schema,
             batches: Vec::new(),
             rows: 0,
-            exhausted: false,
         };
         self.starts.borrow_mut().clear();
         *self.overlay.borrow_mut() = Overlay::default();

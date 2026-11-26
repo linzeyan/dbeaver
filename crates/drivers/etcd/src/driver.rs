@@ -173,6 +173,7 @@ impl Driver for EtcdSource {
     /// `get <prefix> --prefix`, where the prefix is the group's name followed by `filter` (an
     /// additional key prefix inside the group). `(root)` adds `--root`; `(all)` has no prefix of its
     /// own. `order` and `keys` are dropped: a range is in key order and cannot be asked for another.
+    /// `offset` is dropped too: a range starts at a key, and `get` has no flag that skips rows.
     fn browse(&self, what: &Browse<'_>) -> String {
         statement_for(what)
     }
@@ -210,6 +211,8 @@ impl Driver for EtcdSource {
             server_processes: ServerProcesses::Unreported,
             reports_variables: false,
             writes_rows: true,
+            // A range starts at a key, not at a row number; the reader drops the rows before the page.
+            browse_skips_rows: false,
         }
     }
 
@@ -315,6 +318,15 @@ mod tests {
     use super::*;
 
     fn browse(relation: &str, filter: Option<&str>, limit: Option<u32>) -> String {
+        browse_from(relation, filter, limit, None)
+    }
+
+    fn browse_from(
+        relation: &str,
+        filter: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u64>,
+    ) -> String {
         let what = Browse {
             schema: SCHEMA,
             relation,
@@ -322,8 +334,18 @@ mod tests {
             order: None,
             keys: &[],
             limit,
+            offset,
         };
         statement_for(&what)
+    }
+
+    /// The offset changes nothing here, which is what the capability says.
+    #[test]
+    fn a_page_is_the_get_it_would_be_without_an_offset() {
+        assert_eq!(
+            browse_from("/registry/", None, None, Some(100)),
+            r#"get "/registry/" --prefix"#
+        );
     }
 
     #[test]

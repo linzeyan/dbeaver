@@ -158,6 +158,7 @@ impl Driver for Fake {
             server_processes: ServerProcesses::Unreported,
             reports_variables: false,
             writes_rows: false,
+            browse_skips_rows: false,
         }
     }
     async fn transaction(&self, _: &TxStep) -> DbResult<()> {

@@ -130,7 +130,7 @@ component FilterActions inherits HorizontalLayout {
         compact: root.compact;
         label: "Reload rows";
         clicked => {
-            ContentState.filter-apply();
+            ContentState.refresh();
         }
     }
 

@@ -2,15 +2,17 @@
 //! the size of a real table?
 //!
 //! Opens the file as a SQLite connection (creating the 100,000 × 20 fixture first if it does
-//! not exist), puts the first table in the Content tab of a headless window, scrolls the grid to
-//! the end one viewport at a time from a `slint::Timer`, and prints
-//! `frames=<n> mean_ms=<x> p95_ms=<y>`.
+//! not exist) and puts the first table in the Content tab of a headless window, with the largest
+//! page the Content tab reads (1000 rows). From a `slint::Timer` it scrolls the page to its end
+//! one viewport at a time, presses Next, and does the same with every page up to the last. It
+//! prints `frames=<n> mean_ms=<x> p95_ms=<y>`.
 //!
 //! A *frame* is one step: from the moment the timer sets the scroll position to the moment the
 //! software renderer has finished painting the window — change handlers, layout, formatting of
-//! the rows that came into view, and the paint. A step that finds the end of the loaded rows and
-//! more to come does not scroll; it is counted as a wait, and the time spent waiting for a page
-//! is not in the frame times.
+//! the rows that came into view, and the paint. So the frame times are those of scrolling the
+//! most rows the grid ever holds at once. A tick that finds a page still on its way does not
+//! scroll; it is counted as a wait, and neither the wait nor the paint of the page's arrival is
+//! in the frame times.
 //!
 //! This is the software renderer at 1280×800, as `--screenshot` uses, not the GPU renderer the
 //! window opens with. It is a conservative number for layout and row formatting and says nothing
@@ -30,12 +32,15 @@ use slint::{ComponentHandle, PhysicalSize, PlatformError, Rgb8Pixel, Timer, Time
 
 use crate::Args;
 use crate::app::{self, ContentState};
+use crate::content::{self, PageMove};
 use crate::state::ViewTab;
 use crate::state::navigator::SelectedObject;
 
 const ROWS: usize = 100_000;
 const COLUMNS: usize = 20;
 const SIZE: (u32, u32) = (1280, 800);
+/// The page the bench reads: the largest the Content tab offers, so the grid is as full as it gets.
+const PAGE_ROWS: u32 = 1000;
 /// The whole run is abandoned after this long; a hung paging loop must not hang the gate.
 const DEADLINE: Duration = Duration::from_secs(180);
 
@@ -274,6 +279,9 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
     .map_err(|e| format!("could not install the bench platform: {e}"))?;
 
     let started = app::start(args)?;
+    // Before the tab exists: a tab takes its page size from the settings when it is made.
+    // In memory only; the bench writes no settings file.
+    started.shell.settings.borrow_mut().content_page_size = PAGE_ROWS;
     window.set_size(PhysicalSize::new(SIZE.0, SIZE.1));
     started.ui.show()?;
 
@@ -296,6 +304,9 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
     started.shell.render();
 
     let waits = Rc::new(Cell::new(0usize));
+    // The last page whose rows were counted (0: none yet), and the rows of all pages so far.
+    let counted_page = Rc::new(Cell::new(0u64));
+    let rows_seen = Rc::new(Cell::new(0usize));
     let failure: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let wall = Instant::now();
 
@@ -304,6 +315,8 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
         let ui = started.ui.as_weak();
         let shell = started.shell.clone();
         let waits = waits.clone();
+        let counted_page = counted_page.clone();
+        let rows_seen = rows_seen.clone();
         move || {
             let Some(ui) = ui.upgrade() else { return };
             // The previous step has not been painted yet.
@@ -313,6 +326,15 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
             let Some(tc) = shell.content.get(tab) else {
                 return;
             };
+            // A page that failed never arrives.
+            if tc.error().is_some() {
+                slint::quit_event_loop().ok();
+                return;
+            }
+            if tc.loading() {
+                waits.set(waits.get() + 1);
+                return;
+            }
             let g = ui.global::<ContentState>();
             let (content, visible, y) = (
                 g.get_content_height(),
@@ -320,20 +342,26 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
                 g.get_viewport_y(),
             );
             if visible <= 0.0 || content <= 0.0 {
-                // Not laid out yet, or still opening. A failed open never will be.
-                if let Some(e) = tc.error() {
-                    slint::quit_event_loop().ok();
-                    let _ = e;
-                }
+                // Not laid out yet.
                 return;
             }
-            let furthest = (content - visible).max(0.0);
             let at = -y;
+            let (page, more) = tc.page();
+            if page != counted_page.get() {
+                // A new page is here. It is scrolled from its first row, so wait for the grid
+                // to be back there.
+                if at > 0.5 {
+                    return;
+                }
+                counted_page.set(page);
+                rows_seen.set(rows_seen.get() + tc.rows());
+            }
+            let furthest = (content - visible).max(0.0);
             if at >= furthest - 0.5 {
-                if tc.exhausted() || tc.error().is_some() {
-                    slint::quit_event_loop().ok();
+                if more {
+                    content::turn_page(&shell, PageMove::Next);
                 } else {
-                    waits.set(waits.get() + 1);
+                    slint::quit_event_loop().ok();
                 }
                 return;
             }
@@ -360,24 +388,25 @@ pub fn run(args: &Args, file: &Path) -> Result<String, Box<dyn std::error::Error
         .content
         .get(tab)
         .ok_or("the Content tab vanished")?;
+    let (rows, pages) = (rows_seen.get(), counted_page.get());
     if let Some(message) = failure.borrow().clone() {
-        return Err(format!("{message} (rows loaded: {})", tc.rows()).into());
+        return Err(format!("{message} (rows seen: {rows} in {pages} pages)").into());
     }
     if let Some(error) = tc.error() {
         return Err(format!("the browse failed: {error}").into());
     }
-    // The check that matters most: every row arrived and the view was told about each page. A
-    // ListView not notified of an append would stop scrolling at the first page and never get here.
-    if tc.rows() != ROWS && created {
-        return Err(format!("expected {ROWS} rows, the grid holds {}", tc.rows()).into());
+    // The check that matters most: the pages, one after another, are the whole table — none
+    // skipped, none read twice, and the last one known to be the last.
+    if rows != ROWS && created {
+        return Err(format!("expected {ROWS} rows, the pages held {rows} in {pages} pages").into());
     }
     let samples = SAMPLES.with(|s| s.borrow().clone());
     let (mean, p95) = summarize(&samples).ok_or("no frame was ever drawn")?;
     Ok(format!(
-        "bench-scroll: {fixture}; table {schema}.{relation}; rows={} waits_for_page={} wall_s={:.1}\n\
-         statement: {}\n\
+        "bench-scroll: {fixture}; table {schema}.{relation}; rows={rows} pages={pages} \
+         page_rows={PAGE_ROWS} waits_for_page={} wall_s={:.1}\n\
+         last statement: {}\n\
          frames={} mean_ms={mean:.2} p95_ms={p95:.2}",
-        tc.rows(),
         waits.get(),
         elapsed.as_secs_f64(),
         tc.statement(),

@@ -75,6 +75,15 @@ pub struct Dialect {
     pub identifier_quotes: (&'static str, &'static str),
     /// How a statement asks for at most so many rows.
     pub row_limit: RowLimit,
+    /// What stands where the row count would in `LIMIT … OFFSET n` when rows are
+    /// skipped and none are counted, or `None` where `OFFSET n` is written alone.
+    ///
+    /// A dialect fact for the reason `row_limit` is one. PostgreSQL takes a bare
+    /// `OFFSET`; SQLite and MySQL only read `OFFSET` after a `LIMIT`, and each has
+    /// its own way of writing a `LIMIT` that limits nothing. SQL Server never
+    /// reads this: its skip is `OFFSET n ROWS` after `ORDER BY`, with or without
+    /// a `FETCH`.
+    pub unbounded_limit: Option<&'static str>,
     /// How this database spells an insert of one row of nothing but its own
     /// defaults, written after `INSERT INTO <table>`.
     ///
@@ -213,6 +222,7 @@ const BASE: Dialect = Dialect {
     parameters: &[Parameter::Question],
     identifier_quotes: ("\"", "\""),
     row_limit: RowLimit::Limit,
+    unbounded_limit: None,
     default_row: Some("DEFAULT VALUES"),
     explain_prefix: Some("EXPLAIN"),
     like_escape: Some("\\"),
@@ -244,6 +254,9 @@ pub const MYSQL: Dialect = Dialect {
     string_prefixes: &['x', 'b', 'n'],
     hash_line_comments: true,
     identifier_quotes: ("`", "`"),
+    // The largest BIGINT UNSIGNED: MySQL has no keyword for "no limit", and its
+    // manual gives this number for reading from an offset to the end.
+    unbounded_limit: Some("18446744073709551615"),
     // MySQL rejects `DEFAULT VALUES` outright; the empty lists are its own way of
     // saying the same thing, and they are only valid as a pair.
     default_row: Some("() VALUES ()"),
@@ -275,6 +288,8 @@ pub const SQLITE: Dialect = Dialect {
     backtick_identifiers: true,
     bracket_identifiers: true,
     parameters: &[Parameter::Question, Parameter::ColonName, Parameter::AtName],
+    // A negative LIMIT is SQLite's "no upper bound".
+    unbounded_limit: Some("-1"),
     // Bare `EXPLAIN` on SQLite lists VDBE opcodes, which answers a question about
     // the interpreter rather than about the query. The plan is what this command
     // means.

@@ -40,6 +40,10 @@ impl Appearance {
 
 pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<u8> = 10..=18;
 
+/// The rows one page of the Content tab can hold. The last is the ceiling: more rows than that
+/// are reached by turning the page, never by one read.
+pub const PAGE_SIZES: [u32; 4] = [50, 100, 500, 1000];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     // General
@@ -52,6 +56,8 @@ pub struct Settings {
     pub keep_alive_seconds: u32,
     // Grid
     pub confirm_deletions: bool,
+    /// Rows a table opens with: one of [`PAGE_SIZES`]. A tab's own choice (its footer) wins.
+    pub content_page_size: u32,
     // Editor
     pub font_size: u8,
     /// 4 or 8.
@@ -79,6 +85,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             keep_alive_seconds: 60,
             confirm_deletions: true,
+            content_page_size: PAGE_SIZES[0],
             font_size: 13,
             tab_width: 4,
             indent_with_spaces: true,
@@ -96,12 +103,13 @@ impl Default for Settings {
 /// The panel's drag range, shared with the window so a stored width can never exceed it.
 pub const LIBRARY_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 260..=420;
 
-const KNOWN: [&str; 14] = [
+const KNOWN: [&str; 15] = [
     "reopen_tabs",
     "history_limit",
     "appearance",
     "keep_alive_seconds",
     "confirm_deletions",
+    "content_page_size",
     "font_size",
     "tab_width",
     "indent_with_spaces",
@@ -139,6 +147,7 @@ impl Settings {
                 .unwrap_or(d.appearance),
             keep_alive_seconds: uint(&map, "keep_alive_seconds", d.keep_alive_seconds),
             confirm_deletions: flag(&map, "confirm_deletions", d.confirm_deletions),
+            content_page_size: uint(&map, "content_page_size", d.content_page_size),
             font_size: uint(&map, "font_size", d.font_size),
             tab_width: uint(&map, "tab_width", d.tab_width),
             indent_with_spaces: flag(&map, "indent_with_spaces", d.indent_with_spaces),
@@ -169,6 +178,14 @@ impl Settings {
         if self.mcp_port == 0 {
             self.mcp_port = 8765;
         }
+        // The largest choice that is not more than what was asked for: a hand edit can neither
+        // go past the ceiling nor land between two sizes the menu could not show as chosen.
+        self.content_page_size = PAGE_SIZES
+            .iter()
+            .rev()
+            .copied()
+            .find(|size| *size <= self.content_page_size)
+            .unwrap_or(PAGE_SIZES[0]);
         self.sql_library_width = self
             .sql_library_width
             .clamp(*LIBRARY_WIDTH_RANGE.start(), *LIBRARY_WIDTH_RANGE.end());
@@ -182,6 +199,7 @@ impl Settings {
         map.insert("appearance".into(), self.appearance.word().into());
         map.insert("keep_alive_seconds".into(), self.keep_alive_seconds.into());
         map.insert("confirm_deletions".into(), self.confirm_deletions.into());
+        map.insert("content_page_size".into(), self.content_page_size.into());
         map.insert("font_size".into(), self.font_size.into());
         map.insert("tab_width".into(), self.tab_width.into());
         map.insert("indent_with_spaces".into(), self.indent_with_spaces.into());
@@ -237,6 +255,7 @@ mod tests {
         assert_eq!(s.appearance, Appearance::System);
         assert_eq!(s.keep_alive_seconds, 60);
         assert!(s.confirm_deletions);
+        assert_eq!(s.content_page_size, 50);
         assert_eq!((s.font_size, s.tab_width), (13, 4));
         assert!(s.indent_with_spaces);
         assert!(!s.show_system_schemas);
@@ -259,6 +278,31 @@ mod tests {
             wide.sql_library_width, 420,
             "a hand edit cannot push it off the window"
         );
+    }
+
+    /// A page is never larger than the ceiling, whatever the file says: the page size is what
+    /// bounds one read of a table.
+    #[test]
+    fn the_page_size_is_one_of_the_four_choices() {
+        let read = |value: serde_json::Value| {
+            let map = serde_json::json!({ "content_page_size": value });
+            Settings::from_map(map.as_object().unwrap().clone()).content_page_size
+        };
+        for size in PAGE_SIZES {
+            assert_eq!(read(size.into()), size);
+        }
+        assert_eq!(read(1_000_000.into()), 1000, "nothing above the ceiling");
+        assert_eq!(read(200.into()), 100, "between two choices: the one below");
+        assert_eq!(read(7.into()), 50);
+        assert_eq!(read(0.into()), 50);
+        assert_eq!(read("many".into()), 50, "wrong type: the default");
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            content_page_size: 500,
+            ..Settings::default()
+        };
+        save(dir.path(), &s).unwrap();
+        assert_eq!(load(dir.path()).content_page_size, 500);
     }
 
     #[test]

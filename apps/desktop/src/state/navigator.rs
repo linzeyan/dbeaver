@@ -810,6 +810,7 @@ mod tests {
             server_processes: ServerProcesses::Unreported,
             reports_variables: false,
             writes_rows: true,
+            browse_skips_rows: false,
         }
     }
 

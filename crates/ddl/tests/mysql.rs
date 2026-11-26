@@ -227,6 +227,7 @@ impl Driver for Fixture {
             // DDL is rendered from metadata; this double is never asked to
             // write a row.
             writes_rows: false,
+            browse_skips_rows: false,
         }
     }
 

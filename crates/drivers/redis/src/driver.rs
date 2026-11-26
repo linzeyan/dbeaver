@@ -117,7 +117,8 @@ impl Driver for RedisSource {
     /// pattern that already had them.
     ///
     /// `limit` becomes `COUNT`, which this driver reads as a row ceiling; the
-    /// reading and its cost are argued at `Scan`.
+    /// reading and its cost are argued at `Scan`. `offset` is not written: `SCAN` has no
+    /// argument that skips rows (`capabilities().browse_skips_rows` is false).
     ///
     /// **`keys` and `order` are dropped, and nothing can be done with them.**
     /// `SCAN` returns keys in the order the hash table happens to hold them,
@@ -129,15 +130,7 @@ impl Driver for RedisSource {
     /// repeatable in the way a browse of a table is, and the honest thing is to
     /// say so here rather than to emit a statement that looks ordered and is not.
     fn browse(&self, what: &Browse<'_>) -> String {
-        let mut scan = String::from("SCAN 0");
-        if let Some(pattern) = what.filter.map(str::trim).filter(|f| !f.is_empty()) {
-            scan.push_str(&format!(" MATCH {pattern}"));
-        }
-        scan.push_str(&format!(" TYPE {}", what.relation));
-        if let Some(rows) = what.limit {
-            scan.push_str(&format!(" COUNT {rows}"));
-        }
-        format!("SELECT {}\n{scan}", database_of(what.schema))
+        scan_statement(what)
     }
 
     /// The commands a grid's staged changes would take; see `edits.rs`.
@@ -211,6 +204,9 @@ impl Driver for RedisSource {
             // row, and it is written here because there is no grammar above the
             // driver that knows how to say it.
             writes_rows: true,
+            // `SCAN` takes a cursor the server hands out, not a row number: there is
+            // nowhere to write a skip, so the reader drops the rows before the page.
+            browse_skips_rows: false,
         }
     }
 
@@ -231,6 +227,19 @@ impl Driver for RedisSource {
              two answers QUEUED rather than a value"
         )))
     }
+}
+
+/// The `SELECT` and `SCAN` a browse is, without needing a connection.
+fn scan_statement(what: &Browse<'_>) -> String {
+    let mut scan = String::from("SCAN 0");
+    if let Some(pattern) = what.filter.map(str::trim).filter(|f| !f.is_empty()) {
+        scan.push_str(&format!(" MATCH {pattern}"));
+    }
+    scan.push_str(&format!(" TYPE {}", what.relation));
+    if let Some(rows) = what.limit {
+        scan.push_str(&format!(" COUNT {rows}"));
+    }
+    format!("SELECT {}\n{scan}", database_of(what.schema))
 }
 
 #[async_trait]
@@ -276,7 +285,8 @@ impl CursorCancelApi for CursorCancel {
 
 #[cfg(test)]
 mod tests {
-    use super::database_of;
+    use super::{database_of, scan_statement};
+    use dbconn::Browse;
 
     #[test]
     fn a_schema_name_becomes_the_number_select_wants() {
@@ -289,5 +299,28 @@ mod tests {
         // Better than a browse that quietly reads db0 because the name did not
         // parse: `SELECT public` fails and says so.
         assert_eq!(database_of("public"), "public");
+    }
+
+    /// The offset changes nothing here, which is what the capability says: a caller that
+    /// wants page three reads and drops the first two.
+    #[test]
+    fn a_page_is_the_scan_it_would_be_without_an_offset() {
+        let what = |offset| Browse {
+            schema: "db2",
+            relation: "string",
+            filter: Some("user:*"),
+            order: None,
+            keys: &[],
+            limit: None,
+            offset,
+        };
+        assert_eq!(
+            scan_statement(&what(Some(100))),
+            "SELECT 2\nSCAN 0 MATCH user:* TYPE string"
+        );
+        assert_eq!(
+            scan_statement(&what(Some(100))),
+            scan_statement(&what(None))
+        );
     }
 }

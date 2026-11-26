@@ -598,7 +598,7 @@ desktop-shot: ## Render the Slint window off-screen to $(SHOT) (PNG)
 # Every `--screenshot-scenario` (apps/desktop/src/scenarios.rs `NAMES`) in light and dark, as
 # `<scenario>-<light|dark>.png` in $(SHOTS). One process per image: Slint's platform is installed once.
 SHOTS ?= target/shots
-SHOT_SCENARIOS := empty-state two-connections connections navigator-grid filter edits save-preview query query-picker query-error plan structure value-pane history history-object create-table import-preview schema-diff quickopen quit-question readonly tabs-marks tabs-many tabs-list tabs-same-name script-results settings-general settings-connections settings-grid settings-editor settings-sidebar settings-mcp about
+SHOT_SCENARIOS := empty-state two-connections connections navigator-grid filter pager-first pager-middle pager-size-menu pager-empty edits save-preview query query-picker query-error plan structure value-pane history history-object create-table import-preview schema-diff quickopen quit-question readonly tabs-marks tabs-many tabs-list tabs-same-name script-results settings-general settings-connections settings-grid settings-editor settings-sidebar settings-mcp about
 # Each of these reads where its server is from an environment variable (SHOT_MONGO=127.0.0.1:57017) and
 # is skipped, with the reason printed, when that is unset.
 SHOT_SERVER_SCENARIOS := mongo-documents redis-keys elastic-documents broker-mqtt etcd-watch processes routine

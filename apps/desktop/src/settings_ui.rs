@@ -12,7 +12,7 @@ use slint::ComponentHandle;
 
 use crate::app::{AppWindow, QueryUi, SettingsWindow, Shell, Theme};
 use crate::store::history;
-use crate::store::settings::{self, Appearance, Settings};
+use crate::store::settings::{self, Appearance, PAGE_SIZES, Settings};
 
 fn appearance_index(a: Appearance) -> i32 {
     match a {
@@ -54,6 +54,13 @@ pub fn change_int(s: &mut Settings, key: &str, value: i32) -> bool {
         }
         // The window offers 4 and 8 as list positions.
         "tab_width" => s.tab_width = if value == 1 { 8 } else { 4 },
+        // And the page sizes as list positions too.
+        "content_page_size" => {
+            let Some(size) = usize::try_from(value).ok().and_then(|i| PAGE_SIZES.get(i)) else {
+                return false;
+            };
+            s.content_page_size = *size;
+        }
         "mcp_port" => s.mcp_port = u16::try_from(unsigned.min(65535)).unwrap_or(8765),
         "mcp_row_cap" => s.mcp_row_cap = unsigned.max(1),
         _ => return false,
@@ -125,6 +132,18 @@ pub(crate) fn set_show_system(shell: &Rc<Shell>, show: bool) {
     shell.render();
 }
 
+/// Sets `content_page_size` from outside the window (the Content footer's page-size menu).
+pub(crate) fn set_content_page_size(shell: &Rc<Shell>, size: u32) {
+    {
+        let mut s = shell.settings.borrow_mut();
+        s.content_page_size = size;
+        s.clamp();
+    }
+    persist(shell);
+    push_window(shell);
+    shell.render();
+}
+
 /// Writes the settings into the Settings window's controls.
 pub(crate) fn push_window(shell: &Rc<Shell>) {
     let slot = shell.settings_window.borrow();
@@ -135,6 +154,12 @@ pub(crate) fn push_window(shell: &Rc<Shell>) {
     w.set_appearance_choice(appearance_index(s.appearance));
     w.set_keep_alive_seconds(i32::try_from(s.keep_alive_seconds).unwrap_or(0));
     w.set_confirm_deletions(s.confirm_deletions);
+    w.set_page_size_index(
+        PAGE_SIZES
+            .iter()
+            .position(|size| *size == s.content_page_size)
+            .unwrap_or(0) as i32,
+    );
     w.set_font_size(i32::from(s.font_size));
     w.set_tab_width_index(if s.tab_width == 8 { 1 } else { 0 });
     w.set_indent_with_spaces(s.indent_with_spaces);
@@ -274,6 +299,13 @@ mod tests {
         assert_eq!(s.appearance, Appearance::Dark);
         assert!(change_int(&mut s, "mcp_row_cap", 0));
         assert_eq!(s.mcp_row_cap, 1);
+        assert!(change_int(&mut s, "content_page_size", 3));
+        assert_eq!(s.content_page_size, 1000, "the list's last position");
+        assert!(
+            !change_int(&mut s, "content_page_size", 4),
+            "not a position"
+        );
+        assert_eq!(s.content_page_size, 1000);
     }
 
     #[test]

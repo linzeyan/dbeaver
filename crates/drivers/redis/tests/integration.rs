@@ -145,6 +145,7 @@ async fn every_value_type_browses_with_the_columns_its_relation_declares() {
             order: None,
             keys: &[],
             limit: None,
+            offset: None,
         });
         let batches = run(&source, &statement).await;
         assert_eq!(
@@ -679,6 +680,7 @@ async fn the_count_on_a_browse_is_the_number_of_rows_it_stops_at() {
                 order: None,
                 keys: &[],
                 limit,
+                offset: None,
             });
             run(source, &statement)
                 .await
@@ -712,6 +714,7 @@ async fn the_filter_becomes_the_pattern_the_user_typed() {
         order: None,
         keys: &[],
         limit: None,
+        offset: None,
     });
     assert_eq!(statement, "SELECT 13\nSCAN 0 MATCH user:* TYPE string");
     let rows: usize = run(&source, &statement)
@@ -890,6 +893,7 @@ async fn staged_changes_are_written_read_back_expired_and_removed() {
         order: None,
         keys: &[],
         limit: None,
+        offset: None,
     };
     let apply = async |edits: RowEdits| {
         for statement in source.write_rows(&edits).await.expect("commands") {

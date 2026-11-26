@@ -216,6 +216,8 @@ impl Driver for MySqlSource {
             // Its edits are SQL, composed above this driver from the dialect
             // this build carries for it.
             writes_rows: false,
+            // `LIMIT … OFFSET`, from the dialect.
+            browse_skips_rows: true,
         }
     }
 

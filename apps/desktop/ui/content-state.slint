@@ -48,9 +48,31 @@ export global ContentState {
     // Why the headers do not sort, as a tooltip, when `sort-enabled` is false.
     in property <string> sort-tip;
 
-    // The footer under the grid: `48 rows · 8 ms`, and the statement that produced the page.
+    // How many rows of the table come before the first one in `rows`. The row-number column, the
+    // cells' accessible names and the record view count from it, so that they name the same rows
+    // as the footer's `Rows 51–100`. Zero for a Query result, which is not a page of anything.
+    in property <int> row-base;
+
+    // The footer under the grid: `48 rows · 8 ms` or `Rows 51–100 · 8 ms`, the statement that
+    // produced the page, and the pager.
+    in property <bool> footer-visible;
     in property <string> footer-counts;
     in property <string> footer-sql;
+    // The pager. `page` counts from 1. `page-text` is what the page field holds: the user types
+    // into it, and Rust writes `page` back whenever what it held was not acted on.
+    in property <int> page: 1;
+    in-out property <string> page-text: "1";
+    in property <bool> has-next;
+    in property <int> page-size: 50;
+    in property <int> default-page-size: 50;
+    in property <[int]> page-sizes;
+    in-out property <bool> size-menu-open;
+    callback page-first();
+    callback page-previous();
+    callback page-next();
+    callback page-jump(string);
+    callback page-size-chosen(int);
+    callback page-size-default();
 
     in property <bool> filter-visible;
     in property <[string]> filter-columns;
@@ -70,23 +92,23 @@ export global ContentState {
     in property <bool> watch-available;
     callback watch();
 
-    // Selected cell, and the viewport, which the grid writes and Rust reads (`--bench-scroll`).
+    // Selected cell, and the viewport, which the grid writes and Rust reads (where to put the
+    // grid back after a re-read of the page; `--bench-scroll`).
     in-out property <int> sel-row: -1;
     in-out property <int> sel-col: -1;
-    // `scroll-y` is what Rust asks the grid to scroll to (`--bench-scroll`); `viewport-y` is where the
+    // `scroll-y` is what Rust asks the grid to scroll to; `viewport-y` is where the
     // ListView actually is, after it has clamped the request.
     in-out property <length> scroll-y;
     in-out property <length> viewport-y;
     in-out property <length> content-height;
     in-out property <length> visible-height;
 
-    // The grid reports its viewport (content-y, visible height, content height); Rust decides
-    // whether the next page is wanted (`content::near_end`).
-    callback viewport-changed(length, length, length);
     callback sort-clicked(int);
     callback column-resized(int, length);
     callback stop();
     callback filter-apply();
+    // The Refresh button: the page on screen again, or the first page of what an edited bar asks for.
+    callback refresh();
     callback filter-add();
     callback filter-remove(int);
     callback filter-column-changed(int, int);

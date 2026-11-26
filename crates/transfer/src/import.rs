@@ -336,6 +336,7 @@ async fn table_schema(
         order: None,
         keys: &[],
         limit: Some(0),
+        offset: None,
     }
     .sql_named(dialect, table);
     let stream = target.query(&probe, 1).await?;

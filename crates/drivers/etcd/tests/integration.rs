@@ -158,6 +158,7 @@ async fn relations_cursor_and_browse() {
         order: None,
         keys: &["key".to_string()],
         limit: None,
+        offset: None,
     });
     let mut stream = db.query(&statement, 1000).await.unwrap();
     let batch = stream.next_batch().await.unwrap().unwrap();

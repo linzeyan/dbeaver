@@ -533,6 +533,34 @@ pub fn status(ui: &AppWindow) -> String {
         .unwrap_or_default()
 }
 
+/// The Content footer's counts: `37 rows · 4 ms` when the page is the whole table, otherwise the
+/// rows the page holds (`Rows 51–100 · 4 ms`).
+pub fn page_counts(ui: &AppWindow) -> String {
+    labels(ui)
+        .into_iter()
+        .find(|l| {
+            (l.starts_with("Rows ") && l.contains(" · "))
+                || l.contains(" rows ·")
+                || l.contains(" row ·")
+        })
+        .unwrap_or_default()
+}
+
+/// Waits for the footer to say the grid holds these rows (`"Rows 51–100"`, `"37 rows"`).
+pub fn wait_page(ui: &AppWindow, counts: &str) {
+    let want = format!("{counts} · ");
+    pump_until_with(
+        &|| format!("the footer to say {counts:?}; labels {:?}", labels(ui)),
+        || page_counts(ui).starts_with(&want),
+    );
+    settle();
+}
+
+/// Whether a pager control (or any button) can be pressed.
+pub fn enabled(ui: &AppWindow, label: &str) -> bool {
+    get(ui, label).accessible_enabled() == Some(true)
+}
+
 /// Waits for the grid to hold exactly `n` rows and the load to be finished.
 pub fn wait_rows(ui: &AppWindow, n: usize) {
     let why = || {

@@ -1896,6 +1896,7 @@ async fn browses_a_relation(subject: &Subject) {
         order: None,
         keys: &keys,
         limit: None,
+        offset: None,
     });
     let mut stream = driver
         .query(&statement, 10)
@@ -1926,6 +1927,7 @@ async fn browses_a_relation(subject: &Subject) {
         order: None,
         keys: &keys,
         limit: Some(3),
+        offset: None,
     });
     let mut stream = driver
         .query(&bounded, 10)
@@ -1939,6 +1941,67 @@ async fn browses_a_relation(subject: &Subject) {
         rows, 3,
         "a browse limited to three rows should read three: {bounded}"
     );
+    drop(stream);
+
+    // `browse` and `capabilities().browse_skips_rows` say the same thing. A front
+    // end pages by asking for an offset, and believes the answer: a driver that
+    // claimed the skip and wrote none would show the first page under every page
+    // number, and one that skipped while claiming not to would have its rows
+    // skipped a second time by whoever reads them.
+    let page = |limit: u32, offset: u64| {
+        driver.browse(&Browse {
+            schema: &subject.schema,
+            relation: &subject.relation,
+            filter: None,
+            order: None,
+            keys: &keys,
+            limit: Some(limit),
+            offset: Some(offset),
+        })
+    };
+    if driver.capabilities().browse_skips_rows {
+        // Both are pages, so both are cut from the same ordering: the second is
+        // the first without its first row.
+        let whole = key_values(subject, &page(3, 0)).await;
+        let shifted = key_values(subject, &page(2, 1)).await;
+        assert_eq!(whole.len(), 3, "the first page reads three rows: {whole:?}");
+        assert_eq!(
+            shifted,
+            whole[1..],
+            "an offset of one should skip exactly the first row: {}",
+            page(2, 1)
+        );
+    } else {
+        assert_eq!(
+            page(3, 1),
+            bounded,
+            "a driver that does not skip rows writes the statement it would without an offset"
+        );
+    }
+}
+
+/// The key column of every row `statement` produces, as text, in the order read.
+async fn key_values(subject: &Subject, statement: &str) -> Vec<String> {
+    let mut stream = subject
+        .driver
+        .query(statement, 10)
+        .await
+        .unwrap_or_else(|e| panic!("the page did not run: {statement}: {e}"));
+    let mut out = Vec::new();
+    while let Some(batch) = stream
+        .next_batch()
+        .await
+        .unwrap_or_else(|e| panic!("the page failed while running: {statement}: {e}"))
+    {
+        let column = batch
+            .column_by_name(&subject.key)
+            .unwrap_or_else(|| panic!("a page carries the key: {statement}"));
+        let options = arrow::util::display::FormatOptions::default();
+        let formatter = arrow::util::display::ArrayFormatter::try_new(column.as_ref(), &options)
+            .expect("a key that can be printed");
+        out.extend((0..batch.num_rows()).map(|row| formatter.value(row).to_string()));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

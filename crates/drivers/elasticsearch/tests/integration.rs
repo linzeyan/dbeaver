@@ -161,6 +161,7 @@ async fn a_browse_reads_typed_columns_and_keeps_what_the_mapping_lacks() {
         order: Some("n:desc"),
         keys: &[],
         limit: None,
+        offset: None,
     });
     let mut s = d.query(&statement, 10).await.unwrap();
     let batch = s.next_batch().await.unwrap().unwrap();
@@ -194,6 +195,7 @@ async fn a_cursor_pages_without_repeating_or_skipping() {
         order: Some("n:asc"),
         keys: &[],
         limit: None,
+        offset: None,
     });
     let mut cursor = d.cursor(&statement, 50).await.unwrap();
     let mut seen = Vec::new();

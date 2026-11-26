@@ -117,6 +117,18 @@ fn toolbars_fit_the_content_area_with_the_library_open() {
                 "Rollback",
             ],
         );
+        // The grid's footer: the pager at its right edge, whole and in dbx's order.
+        assert_row_fits(
+            ui,
+            &format!("content footer, {case}"),
+            &[
+                "Rows per page",
+                "First page",
+                "Previous page",
+                "Page",
+                "Next page",
+            ],
+        );
         // The scope chip ("main @ Fixture (SQLite)") keeps room for ~15 characters.
         let scope = i_slint_backend_testing::ElementQuery::from_root(ui)
             .match_descendants()

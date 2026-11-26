@@ -27,6 +27,10 @@ pub const NAMES: &[&str] = &[
     "navigator-grid",
     "two-connections",
     "filter",
+    "pager-first",
+    "pager-middle",
+    "pager-size-menu",
+    "pager-empty",
     "edits",
     "save-preview",
     "query",
@@ -425,6 +429,9 @@ fn nav_row_after(ui: &AppWindow, after: usize, label: &str) -> Option<usize> {
     (after + 1..rows.row_count()).find(|&i| rows.row_data(i).is_some_and(|r| r.label == label))
 }
 
+/// Rows of a table's first page: `customers` (200 rows) and `orders` (60) open on this many.
+const PAGE: usize = 50;
+
 fn rows_loaded(ui: &AppWindow, n: usize) -> bool {
     let c = ui.global::<ContentState>();
     !c.get_busy() && !c.get_veil() && c.get_rows().row_count() == n
@@ -539,7 +546,7 @@ fn tab_with_icon(ui: &AppWindow, icon: i32, not: bool) -> Option<i32> {
 fn open_both(started: &Started, id: Uuid) -> Result<(), String> {
     let ui = &started.ui;
     open_table(started, id, "customers", 1)?;
-    wait("200 rows", || rows_loaded(ui, 200))?;
+    wait("the first page", || rows_loaded(ui, PAGE))?;
     // Both trees hold a `main`; the archive's is the one below its own connection row.
     let row = conn_row(ui, ARCHIVE).ok_or("no Archive row")?;
     let nav = ui.global::<NavState>();
@@ -672,14 +679,14 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
         "two-connections" => open_both(started, id)?,
         "navigator-grid" => {
             open_table(started, id, "customers", 1)?;
-            wait("200 rows", || rows_loaded(ui, 200))?;
+            wait("the first page", || rows_loaded(ui, PAGE))?;
             let c = ui.global::<ContentState>();
             c.invoke_sort_clicked(column_index(ui, "city")?);
             wait("the sort to land", || {
                 let cols = c.get_columns();
                 cols.row_data(column_index(ui, "city").unwrap_or(0) as usize)
                     .is_some_and(|x| x.sort == 1)
-                    && rows_loaded(ui, 200)
+                    && rows_loaded(ui, PAGE)
             })?;
             settle();
             c.set_sel_row(2);
@@ -689,7 +696,7 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
         }
         "filter" => {
             open_table(started, id, "customers", 1)?;
-            wait("200 rows", || rows_loaded(ui, 200))?;
+            wait("the first page", || rows_loaded(ui, PAGE))?;
             let c = ui.global::<ContentState>();
             for (row, col, value) in [(0, "city", "Berlin"), (1, "tier", "pro")] {
                 c.invoke_filter_add();
@@ -702,8 +709,34 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
             c.invoke_filter_apply();
             wait("the filtered rows", || {
                 let n = c.get_rows().row_count();
-                !c.get_busy() && n > 0 && n < 200
+                !c.get_busy() && n > 0 && n < PAGE
             })?;
+            settle();
+        }
+        // The pager in the grid's footer: the first page of many (nothing before it), a middle
+        // page with the page-size menu closed and open, and a page past the end.
+        "pager-first" | "pager-middle" | "pager-size-menu" | "pager-empty" => {
+            open_table(started, id, "customers", 1)?;
+            wait("the first page", || rows_loaded(ui, PAGE))?;
+            let c = ui.global::<ContentState>();
+            match name {
+                "pager-first" => {}
+                "pager-empty" => {
+                    c.invoke_page_jump("9".into());
+                    wait("the empty page", || {
+                        !c.get_busy() && c.get_message() == "No rows on page 9"
+                    })?;
+                }
+                _ => {
+                    c.invoke_page_next();
+                    wait("the second page", || {
+                        c.get_page() == 2 && rows_loaded(ui, PAGE)
+                    })?;
+                    if name == "pager-size-menu" {
+                        c.set_size_menu_open(true);
+                    }
+                }
+            }
             settle();
         }
         "edits" | "save-preview" => {
@@ -803,7 +836,7 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
             ui.invoke_toggle_history();
             let nav = ui.global::<NavState>();
             nav.invoke_row_clicked(nav_row(ui, "orders").ok_or("no orders row")? as i32);
-            wait("the orders rows", || rows_loaded(ui, 60))?;
+            wait("the orders rows", || rows_loaded(ui, PAGE))?;
             let q = ui.global::<QueryUi>();
             wait("the history entries", || {
                 q.get_history_open() && q.get_hist_rows().row_count() >= 3
@@ -844,7 +877,7 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
         // ⇧⌘O with a few letters typed.
         "quickopen" => {
             open_table(started, id, "customers", 1)?;
-            wait("200 rows", || rows_loaded(ui, 200))?;
+            wait("the first page", || rows_loaded(ui, PAGE))?;
             let q = ui.global::<QuickOpenUi>();
             q.invoke_show();
             wait("the palette", || q.get_open())?;
@@ -876,14 +909,14 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
         // tab is both, the one before it only production, the first only neither.
         "tabs-marks" => {
             open_table(started, id, "customers", 1)?;
-            wait("200 rows", || rows_loaded(ui, 200))?;
+            wait("the first page", || rows_loaded(ui, PAGE))?;
             // Both trees hold these tables: the ones below the production row are the ones to open.
             let nav = ui.global::<NavState>();
             let row = conn_row(ui, PRODUCTION).ok_or("no production row")?;
             nav.invoke_row_double_clicked(row as i32);
             let main = wait_row_after(ui, row, "main")?;
             nav.invoke_row_toggled(main as i32);
-            for (table, rows) in [("products", 12), ("orders", 60)] {
+            for (table, rows) in [("products", 12), ("orders", PAGE)] {
                 let at = wait_row_after(ui, row, table)?;
                 nav.invoke_row_clicked(at as i32);
                 wait("the rows", || rows_loaded(ui, rows))?;
@@ -892,7 +925,7 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
         // More tabs than the strip holds: it scrolls to the newest, and ⌄ lists them all.
         "tabs-many" | "tabs-list" => {
             open_table(started, id, "customers", 1)?;
-            wait("200 rows", || rows_loaded(ui, 200))?;
+            wait("the first page", || rows_loaded(ui, PAGE))?;
             for _ in 0..12 {
                 ui.invoke_new_query_tab();
                 settle();
@@ -906,7 +939,7 @@ pub fn drive(started: &Started, name: &str, prep: &Prepared, dark: bool) -> Resu
         // The same table name on two connections: both tabs say whose.
         "tabs-same-name" => {
             open_table(started, id, "customers", 1)?;
-            wait("200 rows", || rows_loaded(ui, 200))?;
+            wait("the first page", || rows_loaded(ui, PAGE))?;
             let row = conn_row(ui, ARCHIVE).ok_or("no Archive row")?;
             let nav = ui.global::<NavState>();
             nav.invoke_row_double_clicked(row as i32);

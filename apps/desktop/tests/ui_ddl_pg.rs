@@ -106,8 +106,5 @@ fn column_type_index_and_constraint_sheets() {
         &|| format!("the constraint dropped; {:?}", labels(ui)),
         || psql("SELECT count(*) FROM pg_constraint WHERE conname='v6_t_pos'") == "0",
     );
-    // No DROP: the re-read in the Content tab leaves a cursor holding ACCESS SHARE on the table while
-    // the Structure tab is showing (measured: pg_locks on public.v6_t stayed non-zero while the app
-    // was pumped), and `psql` blocks the thread that pumps the app, so a DROP here waits for ever.
-    // Each run starts with DROP ... IF EXISTS on a throwaway server.
+    psql("DROP TABLE public.v6_t");
 }

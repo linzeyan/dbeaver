@@ -291,17 +291,12 @@ pub(crate) fn reapply(tc: &Rc<TabContent>, from: usize) {
     }
 }
 
-/// After a page: scroll back to where the user was before a re-browse, once it has loaded that far.
+/// After a re-read of the page: scroll back to the row the user was at.
 pub(crate) fn restore_scroll(shell: &Rc<Shell>, tab: TabId, tc: &Rc<TabContent>) {
-    let Some(row) = tc.edit.borrow().pending_scroll else {
+    let Some(row) = tc.edit.borrow_mut().pending_scroll.take() else {
         return;
     };
     let loaded = tc.model().rows();
-    if loaded <= row + 40 && content::can_fetch_more(tc) {
-        content::request_fetch(shell, tab, tc);
-        return;
-    }
-    tc.edit.borrow_mut().pending_scroll = None;
     if shell.state.borrow().tabs.active().id != tab {
         return;
     }

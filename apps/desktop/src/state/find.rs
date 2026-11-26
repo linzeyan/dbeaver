@@ -88,11 +88,13 @@ pub fn find(
     None
 }
 
-/// `row 42,000 · name`: the 1-based row and the column the hit is in.
-pub fn result_text(hit: Hit, column: &str) -> String {
+/// `row 42,000 · name`: the row and the column the hit is in. Rows count from one at the start
+/// of the table, so `before` is how many of them come before the first one searched (the rows
+/// of the earlier pages).
+pub fn result_text(hit: Hit, before: usize, column: &str) -> String {
     format!(
         "row {} · {}",
-        crate::content::group_digits(hit.row + 1),
+        crate::content::group_digits(before + hit.row + 1),
         column
     )
 }
@@ -240,9 +242,12 @@ mod tests {
                     row: 41_999,
                     col: 2
                 },
+                0,
                 "name"
             ),
             "row 42,000 · name"
         );
+        // A hit on a later page is numbered as the grid numbers that row.
+        assert_eq!(result_text(Hit { row: 2, col: 0 }, 50, "id"), "row 53 · id");
     }
 }

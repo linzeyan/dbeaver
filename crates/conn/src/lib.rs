@@ -441,6 +441,20 @@ pub struct Capabilities {
     /// the reason `routines` gives: the answer is forced next door, in a field
     /// with room for the sentence that says which kind of "no" it is.
     pub writes_rows: bool,
+
+    /// Whether `browse` writes [`Browse::offset`] into its statement, so that the
+    /// server is what skips the rows before a page.
+    ///
+    /// False is not a refusal to page. It says this database's statement language
+    /// has nowhere to put a skip — a Redis `SCAN` and an etcd range start where
+    /// they start — so `browse` writes the same statement whatever the offset,
+    /// and whoever reads the page drops the leading rows as they arrive
+    /// (`dbengine::ops::browse::read_page`). That costs a read of everything
+    /// before the page, which is why it is a fact a caller can ask for rather
+    /// than something each driver quietly does or does not do: a driver that
+    /// ignored the offset while a caller believed it honoured would show page
+    /// one under every page number.
+    pub browse_skips_rows: bool,
 }
 
 /// What a driver can report and do about the server's own activity.
@@ -1038,6 +1052,18 @@ pub struct Browse<'a> {
     /// rather than one to page through. The Content tab passes `None`: its
     /// bound is the cursor.
     pub limit: Option<u32>,
+    /// Rows to skip before the first one read, which makes this one page of a
+    /// browse that is read a page at a time.
+    ///
+    /// `Some(0)` is not `None`: every page of one browse is written the same way,
+    /// the first included, because the pages only agree with each other if they
+    /// are cut from the same ordering. Elasticsearch is where the difference is
+    /// real — a search with no `from` is read through a point in time, in an
+    /// order a `from` does not page in.
+    ///
+    /// Written only where `capabilities().browse_skips_rows` is true. The other
+    /// drivers write the statement they would without it.
+    pub offset: Option<u64>,
 }
 
 impl Browse<'_> {
@@ -1068,7 +1094,10 @@ impl Browse<'_> {
     /// schema with a dot in it, which is a different schema or none.
     pub fn sql_named(&self, dialect: &dbsql::Dialect, name: &str) -> String {
         let mut sql = String::from("SELECT ");
-        if let (Some(rows), dbsql::RowLimit::Top) = (self.limit, dialect.row_limit) {
+        // `TOP` cannot be combined with `OFFSET`; a page is `OFFSET … FETCH` below.
+        if let (Some(rows), None, dbsql::RowLimit::Top) =
+            (self.limit, self.offset, dialect.row_limit)
+        {
             sql.push_str(&format!("TOP ({rows}) "));
         }
         sql.push_str("* FROM ");
@@ -1092,8 +1121,28 @@ impl Browse<'_> {
             sql.push_str(&terms.join(", "));
         }
 
-        if let (Some(rows), dbsql::RowLimit::Limit) = (self.limit, dialect.row_limit) {
-            sql.push_str(&format!(" LIMIT {rows}"));
+        match (dialect.row_limit, self.limit, self.offset) {
+            (dbsql::RowLimit::Limit, Some(rows), None) => sql.push_str(&format!(" LIMIT {rows}")),
+            (dbsql::RowLimit::Limit, Some(rows), Some(skip)) => {
+                sql.push_str(&format!(" LIMIT {rows} OFFSET {skip}"));
+            }
+            (dbsql::RowLimit::Limit, None, Some(skip)) => match dialect.unbounded_limit {
+                Some(all) => sql.push_str(&format!(" LIMIT {all} OFFSET {skip}")),
+                None => sql.push_str(&format!(" OFFSET {skip}")),
+            },
+            (dbsql::RowLimit::Top, limit, Some(skip)) => {
+                // T-SQL's OFFSET is a clause of ORDER BY and is a syntax error without one.
+                // A relation with no key has no order to give, and this constant is the
+                // way to say so: it satisfies the grammar and sorts by nothing.
+                if terms.is_empty() {
+                    sql.push_str(" ORDER BY (SELECT NULL)");
+                }
+                sql.push_str(&format!(" OFFSET {skip} ROWS"));
+                if let Some(rows) = limit {
+                    sql.push_str(&format!(" FETCH NEXT {rows} ROWS ONLY"));
+                }
+            }
+            (dbsql::RowLimit::Top, _, None) | (dbsql::RowLimit::Limit, None, None) => {}
         }
         sql
     }
@@ -1208,6 +1257,7 @@ mod tests {
             order,
             keys,
             limit: None,
+            offset: None,
         }
     }
 
@@ -1278,7 +1328,84 @@ mod tests {
             order: None,
             keys: &[],
             limit: None,
+            offset: None,
         };
         assert_eq!(what.sql(&dbsql::POSTGRES), r#"SELECT * FROM "order""#);
+    }
+
+    /// A page is the same statement with a window on it, in each dialect's own
+    /// spelling. Page one says `OFFSET 0` rather than nothing, so that every page
+    /// of a browse is cut from the statement the others are.
+    #[test]
+    fn a_page_is_a_limit_and_an_offset_where_the_dialect_puts_them() {
+        let keys = ["id".to_string()];
+        let mut what = browse(Some("qty > 10"), None, &keys);
+        what.limit = Some(51);
+        what.offset = Some(100);
+        assert_eq!(
+            what.sql(&dbsql::POSTGRES),
+            "SELECT * FROM bench.orders WHERE qty > 10 ORDER BY id LIMIT 51 OFFSET 100"
+        );
+        assert_eq!(
+            what.sql(&dbsql::MYSQL),
+            "SELECT * FROM bench.orders WHERE qty > 10 ORDER BY id LIMIT 51 OFFSET 100"
+        );
+        assert_eq!(
+            what.sql(&dbsql::SQLITE),
+            "SELECT * FROM bench.orders WHERE qty > 10 ORDER BY id LIMIT 51 OFFSET 100"
+        );
+        assert_eq!(
+            what.sql(&dbsql::MSSQL),
+            "SELECT * FROM bench.orders WHERE qty > 10 ORDER BY id \
+             OFFSET 100 ROWS FETCH NEXT 51 ROWS ONLY"
+        );
+        what.offset = Some(0);
+        assert_eq!(
+            what.sql(&dbsql::POSTGRES),
+            "SELECT * FROM bench.orders WHERE qty > 10 ORDER BY id LIMIT 51 OFFSET 0"
+        );
+    }
+
+    /// SQL Server refuses `OFFSET` without `ORDER BY`. A relation with no key is
+    /// not given an order it does not have: the clause is there for the grammar.
+    #[test]
+    fn sql_server_pages_a_relation_with_no_key_without_inventing_an_order() {
+        let mut what = browse(None, None, &[]);
+        what.limit = Some(51);
+        what.offset = Some(50);
+        assert_eq!(
+            what.sql(&dbsql::MSSQL),
+            "SELECT * FROM bench.orders ORDER BY (SELECT NULL) \
+             OFFSET 50 ROWS FETCH NEXT 51 ROWS ONLY"
+        );
+        // The others have nothing to satisfy and add nothing.
+        assert_eq!(
+            what.sql(&dbsql::POSTGRES),
+            "SELECT * FROM bench.orders LIMIT 51 OFFSET 50"
+        );
+    }
+
+    /// A skip with no ceiling is still a statement each database runs: only
+    /// PostgreSQL reads `OFFSET` on its own.
+    #[test]
+    fn a_skip_with_no_ceiling_is_spelled_the_way_each_database_takes_it() {
+        let mut what = browse(None, None, &[]);
+        what.offset = Some(5);
+        assert_eq!(
+            what.sql(&dbsql::POSTGRES),
+            "SELECT * FROM bench.orders OFFSET 5"
+        );
+        assert_eq!(
+            what.sql(&dbsql::SQLITE),
+            "SELECT * FROM bench.orders LIMIT -1 OFFSET 5"
+        );
+        assert_eq!(
+            what.sql(&dbsql::MYSQL),
+            "SELECT * FROM bench.orders LIMIT 18446744073709551615 OFFSET 5"
+        );
+        assert_eq!(
+            what.sql(&dbsql::MSSQL),
+            "SELECT * FROM bench.orders ORDER BY (SELECT NULL) OFFSET 5 ROWS"
+        );
     }
 }

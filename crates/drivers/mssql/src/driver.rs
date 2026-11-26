@@ -184,6 +184,8 @@ impl Driver for MsSqlSource {
             // Its edits are SQL, composed above this driver from the dialect
             // this build carries for it.
             writes_rows: false,
+            // `OFFSET … ROWS FETCH NEXT`, from the dialect.
+            browse_skips_rows: true,
         }
     }
 

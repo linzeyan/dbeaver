@@ -103,32 +103,11 @@ impl Driver for MongoSource {
     /// sort document — and go in unaltered. Text that is not JSON produces a
     /// statement this driver refuses at `query`, pointing at the character it
     /// stopped on.
+    ///
+    /// `offset` becomes `skip`, which the server applies after the sort and
+    /// before the `limit`.
     fn browse(&self, what: &Browse<'_>) -> String {
-        let quoted = |text: &str| serde_json::Value::String(text.to_string()).to_string();
-        let mut parts = vec![
-            format!("\"find\": {}", quoted(what.relation)),
-            format!("\"$db\": {}", quoted(what.schema)),
-        ];
-        if let Some(filter) = what.filter.map(str::trim).filter(|f| !f.is_empty()) {
-            parts.push(format!("\"filter\": {filter}"));
-        }
-        // The user's sort document, or one built from the key columns. Not both:
-        // merging them would mean parsing the user's JSON in order to hand it
-        // back, and a sort this side rewrote is no longer the one they wrote.
-        if let Some(sort) = what.order.map(str::trim).filter(|o| !o.is_empty()) {
-            parts.push(format!("\"sort\": {sort}"));
-        } else if !what.keys.is_empty() {
-            let terms: Vec<String> = what
-                .keys
-                .iter()
-                .map(|key| format!("{}: 1", quoted(key)))
-                .collect();
-            parts.push(format!("\"sort\": {{{}}}", terms.join(", ")));
-        }
-        if let Some(rows) = what.limit {
-            parts.push(format!("\"limit\": {rows}"));
-        }
-        format!("{{{}}}", parts.join(", "))
+        find_command(what)
     }
 
     /// The collection's sampled shape is read first, because it is what says
@@ -192,6 +171,8 @@ impl Driver for MongoSource {
             // `find` for a browse writes the `update`, `insert` and `delete`
             // that go with it.
             writes_rows: true,
+            // `skip`, a field of the `find` command `browse` writes.
+            browse_skips_rows: true,
         }
     }
 
@@ -202,6 +183,38 @@ impl Driver for MongoSource {
             "MongoDB transactions need a replica set and a session this driver does not hold",
         ))
     }
+}
+
+/// The `find` a browse is, without needing a connection.
+fn find_command(what: &Browse<'_>) -> String {
+    let quoted = |text: &str| serde_json::Value::String(text.to_string()).to_string();
+    let mut parts = vec![
+        format!("\"find\": {}", quoted(what.relation)),
+        format!("\"$db\": {}", quoted(what.schema)),
+    ];
+    if let Some(filter) = what.filter.map(str::trim).filter(|f| !f.is_empty()) {
+        parts.push(format!("\"filter\": {filter}"));
+    }
+    // The user's sort document, or one built from the key columns. Not both:
+    // merging them would mean parsing the user's JSON in order to hand it
+    // back, and a sort this side rewrote is no longer the one they wrote.
+    if let Some(sort) = what.order.map(str::trim).filter(|o| !o.is_empty()) {
+        parts.push(format!("\"sort\": {sort}"));
+    } else if !what.keys.is_empty() {
+        let terms: Vec<String> = what
+            .keys
+            .iter()
+            .map(|key| format!("{}: 1", quoted(key)))
+            .collect();
+        parts.push(format!("\"sort\": {{{}}}", terms.join(", ")));
+    }
+    if let Some(skip) = what.offset {
+        parts.push(format!("\"skip\": {skip}"));
+    }
+    if let Some(rows) = what.limit {
+        parts.push(format!("\"limit\": {rows}"));
+    }
+    format!("{{{}}}", parts.join(", "))
 }
 
 #[async_trait]
@@ -242,5 +255,41 @@ impl CursorApi for Cursor {
 impl CursorCancelApi for CursorCancel {
     async fn cancel(&self) -> DbResult<()> {
         Ok(CursorCancel::cancel(self).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn browse<'a>(keys: &'a [String], limit: Option<u32>, offset: Option<u64>) -> Browse<'a> {
+        Browse {
+            schema: "shop",
+            relation: "orders",
+            filter: None,
+            order: None,
+            keys,
+            limit,
+            offset,
+        }
+    }
+
+    /// A page of a collection: the server sorts, then skips, then limits, whatever order the
+    /// fields are written in — and page one says `skip: 0` like every other page.
+    #[test]
+    fn a_page_is_a_find_with_a_skip_and_a_limit() {
+        let keys = ["_id".to_string()];
+        assert_eq!(
+            find_command(&browse(&keys, Some(51), Some(100))),
+            r#"{"find": "orders", "$db": "shop", "sort": {"_id": 1}, "skip": 100, "limit": 51}"#
+        );
+        assert_eq!(
+            find_command(&browse(&[], Some(51), Some(0))),
+            r#"{"find": "orders", "$db": "shop", "skip": 0, "limit": 51}"#
+        );
+        assert_eq!(
+            find_command(&browse(&[], Some(3), None)),
+            r#"{"find": "orders", "$db": "shop", "limit": 3}"#
+        );
     }
 }

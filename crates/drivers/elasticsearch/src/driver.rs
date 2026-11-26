@@ -168,38 +168,11 @@ impl Driver for ElasticSource {
     /// A `_search` in console form. The filter is a Lucene query string, sent as
     /// `query_string` (in the body, so nothing needs URL-encoding); the order is
     /// `field:asc|desc`, comma separated. `keys` are ignored: a paged read adds its own
-    /// tiebreaker.
+    /// tiebreaker. `offset` becomes `from`, zero included: a search that names its `from` is
+    /// read through the `from`/`size` window on every page (see `pager::Search::open`), so the
+    /// pages of one browse are all cut from the same ordering.
     fn browse(&self, what: &Browse<'_>) -> String {
-        let mut body = serde_json::Map::new();
-        if let Some(filter) = what.filter.map(str::trim).filter(|f| !f.is_empty()) {
-            body.insert("query".into(), json!({"query_string": {"query": filter}}));
-        }
-        if let Some(order) = what.order.map(str::trim).filter(|o| !o.is_empty()) {
-            let sort: Vec<Value> = order
-                .split(',')
-                .filter_map(|term| {
-                    let term = term.trim();
-                    let (field, dir) = term.rsplit_once(':').unwrap_or((term, "asc"));
-                    let dir = if dir.trim().eq_ignore_ascii_case("desc") {
-                        "desc"
-                    } else {
-                        "asc"
-                    };
-                    (!field.trim().is_empty()).then(|| json!({field.trim(): dir}))
-                })
-                .collect();
-            if !sort.is_empty() {
-                body.insert("sort".into(), Value::Array(sort));
-            }
-        }
-        if let Some(rows) = what.limit {
-            body.insert("size".into(), json!(rows));
-        }
-        format!(
-            "POST /{}/_search\n{}",
-            segment(what.relation),
-            Value::Object(body)
-        )
+        search_request(what)
     }
 
     async fn write_rows(&self, edits: &RowEdits) -> DbResult<Vec<String>> {
@@ -239,12 +212,51 @@ impl Driver for ElasticSource {
             server_processes: ServerProcesses::Unreported,
             reports_variables: false,
             writes_rows: true,
+            // `from`, in the body of the `_search` that `browse` writes.
+            browse_skips_rows: true,
         }
     }
 
     async fn transaction(&self, _step: &TxStep) -> DbResult<()> {
         Err(DbError::new("Elasticsearch has no transactions"))
     }
+}
+
+/// The `_search` a browse is, without needing a connection.
+fn search_request(what: &Browse<'_>) -> String {
+    let mut body = serde_json::Map::new();
+    if let Some(filter) = what.filter.map(str::trim).filter(|f| !f.is_empty()) {
+        body.insert("query".into(), json!({"query_string": {"query": filter}}));
+    }
+    if let Some(order) = what.order.map(str::trim).filter(|o| !o.is_empty()) {
+        let sort: Vec<Value> = order
+            .split(',')
+            .filter_map(|term| {
+                let term = term.trim();
+                let (field, dir) = term.rsplit_once(':').unwrap_or((term, "asc"));
+                let dir = if dir.trim().eq_ignore_ascii_case("desc") {
+                    "desc"
+                } else {
+                    "asc"
+                };
+                (!field.trim().is_empty()).then(|| json!({field.trim(): dir}))
+            })
+            .collect();
+        if !sort.is_empty() {
+            body.insert("sort".into(), Value::Array(sort));
+        }
+    }
+    if let Some(skip) = what.offset {
+        body.insert("from".into(), json!(skip));
+    }
+    if let Some(rows) = what.limit {
+        body.insert("size".into(), json!(rows));
+    }
+    format!(
+        "POST /{}/_search\n{}",
+        segment(what.relation),
+        Value::Object(body)
+    )
 }
 
 struct Stream {
@@ -298,5 +310,57 @@ impl CursorCancel for Canceller {
     async fn cancel(&self) -> DbResult<()> {
         self.0.cancel();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn browse(limit: Option<u32>, offset: Option<u64>) -> Browse<'static> {
+        Browse {
+            schema: "",
+            relation: "logs",
+            filter: Some("level:error"),
+            order: None,
+            keys: &[],
+            limit,
+            offset,
+        }
+    }
+
+    /// A page names its `from`, the first page included: that is what makes the pager read
+    /// every page of a browse through the same window rather than the first through a point
+    /// in time.
+    #[test]
+    fn a_page_is_a_search_with_a_from_and_a_size() {
+        let page = search_request(&browse(Some(51), Some(100)));
+        let (line, body) = page.split_once('\n').unwrap();
+        assert_eq!(line, "POST /logs/_search");
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["from"], 100);
+        assert_eq!(body["size"], 51);
+        assert_eq!(body["query"]["query_string"]["query"], "level:error");
+
+        let first: Value = serde_json::from_str(
+            search_request(&browse(Some(51), Some(0)))
+                .split_once('\n')
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(first["from"], 0, "page one is a window too");
+
+        let unpaged: Value = serde_json::from_str(
+            search_request(&browse(Some(3), None))
+                .split_once('\n')
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(
+            unpaged.get("from").is_none(),
+            "not a page: no window is named"
+        );
     }
 }

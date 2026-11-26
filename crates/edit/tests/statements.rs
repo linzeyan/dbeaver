@@ -160,6 +160,7 @@ impl Driver for Fake {
             // for, which is the whole subject here: its rows are written above
             // it, by the crate under test.
             writes_rows: false,
+            browse_skips_rows: false,
         }
     }
     async fn transaction(&self, _: &TxStep) -> DbResult<()> {
