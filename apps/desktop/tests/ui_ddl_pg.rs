@@ -38,6 +38,7 @@ fn column_type_index_and_constraint_sheets() {
         "{sql}"
     );
     click(ui, "Alter");
+    wait_sheet_closed(ui);
     pump_until_with(&|| format!("the type changed; {:?}", labels(ui)), || {
         psql(
             "SELECT data_type FROM information_schema.columns WHERE table_name='v6_t' AND column_name='a'",
@@ -55,6 +56,7 @@ fn column_type_index_and_constraint_sheets() {
         "{sql}"
     );
     click(ui, "Create");
+    wait_sheet_closed(ui);
     pump_until_with(&|| format!("the index exists; {:?}", labels(ui)), || {
         psql("SELECT count(*) FROM pg_indexes WHERE indexname='v6_t_b'") == "1"
     });
@@ -70,6 +72,7 @@ fn column_type_index_and_constraint_sheets() {
         "{sql}"
     );
     click(ui, "Drop");
+    wait_sheet_closed(ui);
     pump_until_with(&|| format!("the index dropped; {:?}", labels(ui)), || {
         psql("SELECT count(*) FROM pg_indexes WHERE indexname='v6_t_b'") == "0"
     });
@@ -81,6 +84,7 @@ fn column_type_index_and_constraint_sheets() {
     let sql = sheet_sql(ui);
     assert!(sql.contains("CHECK") && sql.contains("v6_t_pos"), "{sql}");
     click(ui, "Add");
+    wait_sheet_closed(ui);
     pump_until_with(
         &|| format!("the constraint exists; {:?}", labels(ui)),
         || psql("SELECT count(*) FROM pg_constraint WHERE conname='v6_t_pos'") == "1",
@@ -97,9 +101,13 @@ fn column_type_index_and_constraint_sheets() {
         "{sql}"
     );
     click(ui, "Drop");
+    wait_sheet_closed(ui);
     pump_until_with(
         &|| format!("the constraint dropped; {:?}", labels(ui)),
         || psql("SELECT count(*) FROM pg_constraint WHERE conname='v6_t_pos'") == "0",
     );
-    psql("DROP TABLE public.v6_t");
+    // No DROP: the re-read in the Content tab leaves a cursor holding ACCESS SHARE on the table while
+    // the Structure tab is showing (measured: pg_locks on public.v6_t stayed non-zero while the app
+    // was pumped), and `psql` blocks the thread that pumps the app, so a DROP here waits for ever.
+    // Each run starts with DROP ... IF EXISTS on a throwaway server.
 }

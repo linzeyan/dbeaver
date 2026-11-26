@@ -518,7 +518,10 @@ fn target(shell: &Rc<Shell>, tab: TabId) -> Option<Target> {
     let columns = match &data.columns {
         crate::state::structure::Loaded::Ready(all) => all.iter().map(|c| c.name.clone()).collect(),
         _ => {
-            if let Some(session) = shell.state.borrow().session_id(tab) {
+            // Bound first: a `borrow()` in the `if let` scrutinee lives through `say`, which
+            // borrows the state mutably (RefCell panic).
+            let session = shell.state.borrow().session_id(tab);
+            if let Some(session) = session {
                 navigator::say(
                     shell,
                     session,
@@ -798,13 +801,14 @@ fn apply(shell: &Rc<Shell>) {
     shell.render();
     let in_transaction = !input.needs_no_transaction();
     // The relation this tab is reading is about to change under its open cursor: close the cursor
-    // first, or the statement waits for the cursor's transaction (and its lock) for ever.
-    let slot = match &input {
-        Input::Relation { schema, name, .. } => {
-            crate::content::slot_showing(shell, tab, schema, name)
-        }
-        _ => None,
+    // first, or the statement waits for the cursor's transaction (and its lock) for ever. A
+    // Structure-tab sheet counts too: ALTER COLUMN needs ACCESS EXCLUSIVE, which the browse's
+    // ACCESS SHARE blocks whenever the cursor was not yet read to its end.
+    let target = match &input {
+        Input::Relation { schema, name, .. } => Some((schema.clone(), name.clone())),
+        other => structure_change(other).map(|(s, r, _)| (s, r)),
     };
+    let slot = target.and_then(|(s, r)| crate::content::slot_showing(shell, tab, &s, &r));
     let released = slot.is_some();
     bridge::spawn(
         &ui.as_weak(),
@@ -911,6 +915,11 @@ fn applied(
         }
     }
     if let Some((schema, relation, columns_changed)) = structure_change(&input) {
+        if released && !columns_changed {
+            // The cursor was closed for the statement; a column change reads the rows again
+            // anyway (identity_read), the others need it here so paging keeps working.
+            crate::content::rebrowse(shell, tab);
+        }
         structure_applied(shell, tab, &schema, &relation, columns_changed);
         return;
     }

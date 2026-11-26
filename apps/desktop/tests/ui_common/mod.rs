@@ -1290,10 +1290,24 @@ pub fn select_structure_row(ui: &AppWindow, section_id: &str, first_cell: &str) 
 
 /// Opens a Structure-tab menu action's sheet and waits until it is on screen.
 pub fn open_structure_sheet(ui: &AppWindow, action: &str) {
-    ui.global::<dbclient_desktop::app::StructureState>()
-        .invoke_menu_action(action.into());
+    // The pane reads the relation again after each change and refuses ("still loading; try again")
+    // until it has: ask again, as the user would, until the sheet is up.
     pump_until_with(&|| format!("the {action} sheet; {:?}", labels(ui)), || {
+        if find(ui, "SQL that will run").is_none() {
+            ui.global::<dbclient_desktop::app::StructureState>()
+                .invoke_menu_action(action.into());
+            settle();
+        }
         find(ui, "SQL that will run").is_some()
+    });
+}
+
+/// Waits until the open DDL sheet has closed, i.e. the app has handled the statement's answer.
+/// Waiting on the server's catalogue instead returns while the answer is still on its way, and
+/// the next sheet opened in that gap is closed by the late answer.
+pub fn wait_sheet_closed(ui: &AppWindow) {
+    pump_until_with(&|| format!("the sheet to close; {:?}", labels(ui)), || {
+        find(ui, "SQL that will run").is_none()
     });
 }
 
