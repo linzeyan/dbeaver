@@ -34,7 +34,33 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: tree:0
+      - name: Something to release since the previous tag
+        run: |
+          skip=(--exclude '*-*')
+          if [[ $GITHUB_REF_NAME == *-* ]]; then skip=(); fi
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*.*' "${skip[@]}" HEAD^ 2>/dev/null) || exit 0
+          diff=$(git diff --no-renames "$prev" HEAD -- . ':(exclude,glob)*.md' ':(exclude,glob)**/README*.md' \
+            ':(exclude,glob)LICENSE*' ':!docs' ':!site')
+          if ! awk '/^(\+\+\+|---) / { next }
+              /^Binary files / { found = 1 }
+              /^[+-]/ && tolower($0) !~ /^[+-][ \t]*(value )?[<"]?[a-z_]*version[a-z_]*[">]*[ \t,:=]*["v]*[0-9]|^[+-][ \t]*<string>[0-9.]+<\/string>/ { found = 1 }
+              END { exit !found }' <<<"$diff"; then
+            echo "::error::only documents, the website or the version number changed since $prev: nothing to release"
+            exit 1
+          fi
+
   macos:
+    needs: changes
+    if: ${{ !failure() && !cancelled() }}
     name: App (macOS, arm64)
     # Pinned for ci.yml's reason: the package's deployment target is macOS 15,
     # so a binary built on an older runner would not launch. arm64 because that
