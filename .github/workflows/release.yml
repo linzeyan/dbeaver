@@ -35,7 +35,6 @@ env:
 
 jobs:
   changes:
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -43,7 +42,17 @@ jobs:
         with:
           fetch-depth: 0
           filter: tree:0
+      - name: The macOS app can be signed and notarized
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash .github/scripts/macos-notarize.sh check
       - name: Something to release since the previous tag
+        if: github.ref_type == 'tag'
         run: |
           skip=(--exclude '*-*')
           if [[ $GITHUB_REF_NAME == *-* ]]; then skip=(); fi
@@ -60,7 +69,6 @@ jobs:
 
   macos:
     needs: changes
-    if: ${{ !failure() && !cancelled() }}
     name: App (macOS, arm64)
     # Pinned for ci.yml's reason: the package's deployment target is macOS 15,
     # so a binary built on an older runner would not launch. arm64 because that
@@ -104,6 +112,18 @@ jobs:
             apps/macos/Resources/Info.plist)"
           echo "version=$declared" >> "$GITHUB_ENV"
 
+      # Before the build, so a certificate or an Apple ID that no longer works
+      # costs a minute rather than the whole build.
+      - name: Import the Developer ID certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash .github/scripts/macos-notarize.sh import
+
       - name: Format
         run: make fmt-check
 
@@ -120,12 +140,20 @@ jobs:
               .replace('%', '%25').replace('\n', '%0A').replace('\r', '%0D'))"
           exit 1
 
-      # Ad-hoc signed, because that is what an unset CODESIGN_IDENTITY means and
-      # this repository has no Developer ID to give it. What that costs the
-      # person downloading it is stated in the notes below rather than left for
-      # Gatekeeper to phrase as "damaged".
       - name: Package
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: make package
+
+      - name: Notarize and staple
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          ditto -c -k --keepParent dist/DbClient.app "$RUNNER_TEMP/DbClient.zip"
+          bash .github/scripts/macos-notarize.sh submit "$RUNNER_TEMP/DbClient.zip"
+          xcrun stapler staple dist/DbClient.app
 
       # `ditto`, not `zip`. The bundle carries a code signature over its own
       # layout, and zip flattens the symlinks and extended attributes that
@@ -136,6 +164,7 @@ jobs:
         run: |
           asset="DbClient-${version}-macos-arm64.zip"
           ditto -c -k --keepParent dist/DbClient.app "$asset"
+          bash .github/scripts/macos-notarize.sh verify "$asset"
           shasum -a 256 "$asset" | tee "$asset.sha256"
           echo "asset=$asset" >> "$GITHUB_ENV"
 
@@ -180,16 +209,8 @@ jobs:
           ## The download
 
           `DbClient-*-macos-arm64.zip` is the app, built and checked by the run
-          that produced this release. Apple Silicon, macOS 15 or later.
-
-          It carries an **ad-hoc signature**, not a Developer ID, so macOS
-          quarantines it and refuses the first launch with "damaged". It is not
-          damaged — that is the message Gatekeeper uses for a signature it
-          cannot trace to a developer account. To open it:
-
-          ```
-          xattr -dr com.apple.quarantine /Applications/DbClient.app
-          ```
+          that produced this release, signed and notarized. Apple Silicon,
+          macOS 15 or later.
 
           `.sha256` beside the archive is what the run computed for it.
           EOF
