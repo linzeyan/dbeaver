@@ -256,15 +256,17 @@ jobs:
     if: needs.changes.outputs.core == 'true'
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: taiki-e/install-action@nextest
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: nextest
       # A shared key rather than the default one, which is derived from the job
       # name and so gave each of the twelve jobs a cache of its own. Twelve
       # caches of a gigabyte or so do not fit in the ten this repository is
       # allowed, so they evicted each other and most jobs started cold. One key
       # for every Linux job building the dev profile — which, now that the
       # container jobs compile nothing, means this one and the next run of it.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux-dev
 
@@ -356,7 +358,9 @@ jobs:
       RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: nextest
       - uses: actions/download-artifact@v4
         with:
           name: test-payload
@@ -411,7 +415,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       # Its own key, and it writes: this job builds the release profile on a
       # different host, so it shares nothing with the Linux jobs above and there
       # is no second macOS job to race it.
@@ -420,7 +424,7 @@ jobs:
       # dependencies, so all that directory holds is this app's own objects, and
       # llbuild decides what to rebuild from each source file's timestamp — which
       # a checkout has just set to now. Restoring it would buy a relink at best.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: macos-release
 
@@ -500,10 +504,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       # Its own key for the same reason the macOS job has one: a different host
       # builds different artifacts, and there is no second Windows job to race.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows-dev
 
@@ -599,7 +603,7 @@ jobs:
       # build after this step dies inside `libduckdb-sys` with `/usr/bin/link:
       # extra operand`, which reads like a DuckDB problem and is a PATH problem.
       # Only `cl` needs what this sets up.
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       - name: Use the core from C++, and draw with it
         shell: bash
         run: |
